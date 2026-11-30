@@ -1227,3 +1227,129 @@ func TestWave39_1_ExportTrackerCLIResolution(t *testing.T) {
 		t.Fatalf("W39-1 expected DATA.tracker_cli=\"bd\", got %q", payload.TrackerCLI)
 	}
 }
+
+func TestWave40_StandaloneGraphNodeActionsPriorityAndNotReady(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	mkOrigin := func(localID string) *model.IssueOrigin {
+		return &model.IssueOrigin{
+			Tracker:          "br",
+			Database:         "/repo/.beads/beads.db",
+			Executable:       "/usr/local/bin/br",
+			WorkingDirectory: "/repo",
+			TrackerDirectory: "/repo/.beads",
+			LocalID:          localID,
+			SupportsClaim:    true,
+		}
+	}
+	issues := []model.Issue{
+		{ID: "OK-1", Title: "Ready core hub", Status: model.StatusOpen, Priority: 4, IssueType: model.TypeTask, CreatedAt: now, UpdatedAt: now, Origin: mkOrigin("OK-1")},
+		{ID: "NR-1", Title: "Not ready task", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeTask, Labels: []string{"wip"}, CreatedAt: now, UpdatedAt: now, Origin: mkOrigin("NR-1")},
+		{ID: "TPL-1", Title: "Template task with wip", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeTask, IsTemplate: true, Labels: []string{"wip"}, CreatedAt: now, UpdatedAt: now, Origin: mkOrigin("TPL-1")},
+		{ID: "D-1", Title: "Dep 1", Status: model.StatusOpen, Priority: 0, IssueType: model.TypeTask, CreatedAt: now, UpdatedAt: now,
+			Dependencies: []*model.Dependency{{IssueID: "D-1", DependsOnID: "OK-1", Type: model.DepBlocks}}, Origin: mkOrigin("D-1")},
+		{ID: "D-2", Title: "Dep 2", Status: model.StatusOpen, Priority: 0, IssueType: model.TypeTask, CreatedAt: now, UpdatedAt: now,
+			Dependencies: []*model.Dependency{{IssueID: "D-2", DependsOnID: "OK-1", Type: model.DepBlocks}}, Origin: mkOrigin("D-2")},
+		{ID: "D-3", Title: "Dep 3", Status: model.StatusOpen, Priority: 0, IssueType: model.TypeTask, CreatedAt: now, UpdatedAt: now,
+			Dependencies: []*model.Dependency{{IssueID: "D-3", DependsOnID: "OK-1", Type: model.DepBlocks}}, Origin: mkOrigin("D-3")},
+	}
+	readiness := model.NewReadinessIndex(issues).WithNotReadyLabels([]string{"wip"})
+	an := analysis.NewAnalyzer(issues)
+	an.SetNow(now)
+	an.SetReadinessScope(readiness, nil)
+	stats := an.Analyze()
+
+	extractNodes := func(t *testing.T, opts InteractiveGraphOptions) map[string]graphNode {
+		t.Helper()
+		outPath, err := GenerateInteractiveGraphHTML(opts)
+		if err != nil {
+			t.Fatalf("GenerateInteractiveGraphHTML: %v", err)
+		}
+		raw, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		html := string(raw)
+		prefix := "const DATA = "
+		start := strings.Index(html, prefix)
+		end := strings.Index(html[start+len(prefix):], ";\n")
+		var payload struct {
+			Nodes []graphNode `json:"nodes"`
+		}
+		if err := json.Unmarshal([]byte(html[start+len(prefix):start+len(prefix)+end]), &payload); err != nil {
+			t.Fatalf("unmarshal DATA: %v", err)
+		}
+		byID := make(map[string]graphNode, len(payload.Nodes))
+		for _, n := range payload.Nodes {
+			byID[n.ID] = n
+		}
+		return byID
+	}
+
+	// 1. Live authoritative export: OK-1 gets Claim+Show+PriorityActionCommand; NR-1 gets not_ready=true, Show, NO Claim; TPL-1 gets not_ready=false.
+	liveNodes := extractNodes(t, InteractiveGraphOptions{
+		Issues:     issues,
+		Stats:      &stats,
+		Readiness:  readiness,
+		ExportedAt: now,
+		Title:      "Wave 40 Live Graph",
+		Path:       filepath.Join(t.TempDir(), "live.html"),
+	})
+	okNode := liveNodes["OK-1"]
+	if !okNode.IsClaimable || okNode.NotReady || okNode.Actions == nil || okNode.Actions.Claim == nil || okNode.Actions.Show == nil {
+		t.Fatalf("W40-3 expected OK-1 claimable with Claim & Show actions, got %+v", okNode)
+	}
+	if okNode.SuggestedPriority == nil || !strings.Contains(okNode.PriorityActionCommand, "--priority=") {
+		t.Fatalf("W40-3 expected OK-1 SuggestedPriority != nil and PriorityActionCommand with --priority=, got %+v", okNode)
+	}
+	nrNode := liveNodes["NR-1"]
+	if !nrNode.NotReady || nrNode.IsClaimable || nrNode.Actions == nil || nrNode.Actions.Claim != nil || nrNode.Actions.Show == nil {
+		t.Fatalf("W40-3 expected NR-1 not_ready=true, is_claimable=false, Claim=nil, Show!=nil, got %+v", nrNode)
+	}
+	if liveNodes["TPL-1"].NotReady {
+		t.Fatalf("A36-P2-10 template issue must not emit not_ready=true, got %+v", liveNodes["TPL-1"])
+	}
+
+	// 2. Historical export (--as-of): strips all node actions and priority_action_command.
+	histNodes := extractNodes(t, InteractiveGraphOptions{
+		Issues:        issues,
+		Stats:         &stats,
+		Readiness:     readiness,
+		ExportedAt:    now,
+		Title:         "Wave 40 Hist Graph",
+		Path:          filepath.Join(t.TempDir(), "hist.html"),
+		RobotEnvelope: map[string]json.RawMessage{"as_of": json.RawMessage(`"HEAD"`)},
+	})
+	if histNodes["OK-1"].IsClaimable || histNodes["OK-1"].Actions != nil || histNodes["OK-1"].PriorityActionCommand != "" {
+		t.Fatalf("W40-3 historical graph leaked node actions/priority cmd: %+v", histNodes["OK-1"])
+	}
+
+	// 3. Provisional export (claim_safe=false): strips Claim & PriorityActionCommand while keeping Show.
+	provNodes := extractNodes(t, InteractiveGraphOptions{
+		Issues:        issues,
+		Stats:         &stats,
+		Readiness:     readiness,
+		ExportedAt:    now,
+		Title:         "Wave 40 Prov Graph",
+		Path:          filepath.Join(t.TempDir(), "prov.html"),
+		RobotEnvelope: map[string]json.RawMessage{"source_authority": json.RawMessage(`{"state":"provisional_jsonl","claim_safe":false}`)},
+	})
+	if provNodes["OK-1"].IsClaimable || provNodes["OK-1"].PriorityActionCommand != "" ||
+		provNodes["OK-1"].Actions == nil || provNodes["OK-1"].Actions.Claim != nil || provNodes["OK-1"].Actions.Show == nil {
+		t.Fatalf("W40-3 provisional graph expected Claim & Priority withheld with Show kept, got %+v", provNodes["OK-1"])
+	}
+
+	// 4. A36-P2-11: RobotEnvelope omitting source_authority must fail closed (no Claim / PriorityActionCommand, Show kept).
+	missingAuthNodes := extractNodes(t, InteractiveGraphOptions{
+		Issues:        issues,
+		Stats:         &stats,
+		Readiness:     readiness,
+		ExportedAt:    now,
+		Title:         "Wave 40 Missing Authority Graph",
+		Path:          filepath.Join(t.TempDir(), "missing_auth.html"),
+		RobotEnvelope: map[string]json.RawMessage{"data_hash": json.RawMessage(`"abc123"`)},
+	})
+	if missingAuthNodes["OK-1"].IsClaimable || missingAuthNodes["OK-1"].PriorityActionCommand != "" ||
+		missingAuthNodes["OK-1"].Actions == nil || missingAuthNodes["OK-1"].Actions.Claim != nil || missingAuthNodes["OK-1"].Actions.Show == nil {
+		t.Fatalf("A36-P2-11 RobotEnvelope omitting source_authority must fail closed, got %+v", missingAuthNodes["OK-1"])
+	}
+}

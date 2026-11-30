@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -71,21 +72,24 @@ type graphNode struct {
 	Notes              string `json:"notes,omitempty"`
 
 	// Metadata
-	Status           string   `json:"status"`
-	Priority         int      `json:"priority"`
-	Type             string   `json:"type"`
-	Labels           []string `json:"labels"`
-	Assignee         string   `json:"assignee,omitempty"`
-	SourceRepo       string   `json:"source_repo,omitempty"`
-	EstimatedMinutes *int     `json:"estimated_minutes,omitempty"`
-	CreatedBy        string   `json:"created_by,omitempty"`
-	CloseReason      string   `json:"close_reason,omitempty"`
-	IsActionable     bool     `json:"is_actionable"`
-	DependencyState  string   `json:"dependency_state"`
-	BlockerCount     int      `json:"blocker_count"`
-	IsTemplate       bool     `json:"is_template,omitempty"`
-	Pinned           bool     `json:"pinned,omitempty"`
-	Ephemeral        bool     `json:"ephemeral,omitempty"`
+	Status           string              `json:"status"`
+	Priority         int                 `json:"priority"`
+	Type             string              `json:"type"`
+	Labels           []string            `json:"labels"`
+	Assignee         string              `json:"assignee,omitempty"`
+	SourceRepo       string              `json:"source_repo,omitempty"`
+	EstimatedMinutes *int                `json:"estimated_minutes,omitempty"`
+	CreatedBy        string              `json:"created_by,omitempty"`
+	CloseReason      string              `json:"close_reason,omitempty"`
+	IsActionable     bool                `json:"is_actionable"`
+	IsClaimable      bool                `json:"is_claimable,omitempty"`
+	NotReady         bool                `json:"not_ready,omitempty"`
+	DependencyState  string              `json:"dependency_state"`
+	BlockerCount     int                 `json:"blocker_count"`
+	Actions          *model.IssueActions `json:"actions,omitempty"`
+	IsTemplate       bool                `json:"is_template,omitempty"`
+	Pinned           bool                `json:"pinned,omitempty"`
+	Ephemeral        bool                `json:"ephemeral,omitempty"`
 
 	// Timestamps & external reference
 	CreatedAt   string `json:"created_at,omitempty"`
@@ -106,14 +110,16 @@ type graphNode struct {
 	Commits     []correlation.CorrelatedCommit `json:"commits,omitempty"`
 
 	// Forecasts, operational risk, & priority hints (active issues only)
-	ETADays           *float64 `json:"eta_days,omitempty"`
-	ETADate           string   `json:"eta_date,omitempty"`
-	ETAConfidence     *float64 `json:"eta_confidence,omitempty"`
-	RiskScore         float64  `json:"risk_score,omitempty"`
-	RiskExplanation   string   `json:"risk_explanation,omitempty"`
-	SuggestedPriority *int     `json:"suggested_priority,omitempty"`
-	PriorityDirection string   `json:"priority_direction,omitempty"`
-	PriorityReason    string   `json:"priority_reason,omitempty"`
+	ETADays               *float64            `json:"eta_days,omitempty"`
+	ETADate               string              `json:"eta_date,omitempty"`
+	ETAConfidence         *float64            `json:"eta_confidence,omitempty"`
+	RiskScore             float64             `json:"risk_score,omitempty"`
+	RiskExplanation       string              `json:"risk_explanation,omitempty"`
+	SuggestedPriority     *int                `json:"suggested_priority,omitempty"`
+	PriorityDirection     string              `json:"priority_direction,omitempty"`
+	PriorityReason        string              `json:"priority_reason,omitempty"`
+	PriorityAction        *model.IssueCommand `json:"priority_action,omitempty"`
+	PriorityActionCommand string              `json:"priority_action_command,omitempty"`
 
 	// Graph metrics
 	PageRank        float64  `json:"pagerank"`
@@ -739,12 +745,50 @@ func GenerateInteractiveGraphHTML(opts InteractiveGraphOptions) (string, error) 
 		}
 	}
 
+	// Determine authority & historical gates from RobotEnvelope before building node actions (W40-3).
+	// Fail closed when a RobotEnvelope is supplied without proven source_authority.claim_safe == true.
+	isHistoricalExport := false
+	claimsProven := true
+	if opts.RobotEnvelope != nil {
+		claimsProven = false
+		var asOfStr, asOfCommitStr string
+		if raw, ok := opts.RobotEnvelope["as_of"]; ok {
+			_ = json.Unmarshal(raw, &asOfStr)
+		}
+		if raw, ok := opts.RobotEnvelope["as_of_commit"]; ok {
+			_ = json.Unmarshal(raw, &asOfCommitStr)
+		}
+		if strings.TrimSpace(asOfStr) != "" || strings.TrimSpace(asOfCommitStr) != "" {
+			isHistoricalExport = true
+		}
+		if raw, ok := opts.RobotEnvelope["source_authority"]; ok {
+			var sa struct {
+				ClaimSafe *bool `json:"claim_safe"`
+			}
+			if json.Unmarshal(raw, &sa) == nil && sa.ClaimSafe != nil && *sa.ClaimSafe {
+				claimsProven = true
+			}
+		}
+	}
+
 	// Build nodes with full bead data
 	for _, iss := range opts.Issues {
 		isActionable := readiness.Ready(iss.ID, exportTime)
+		isNotReady := isActiveIssue(iss.ID) && !iss.IsTemplate && !iss.Pinned && iss.Status != model.StatusPinned && !iss.Ephemeral && readiness.IsNotReady(iss.ID)
+		isClaimable := !isHistoricalExport && claimsProven && isActiveIssue(iss.ID) && readiness.Claimable(iss.ID, exportTime)
 		depState := string(readiness.DependencyState(iss.ID))
 		blockedBy := readiness.Blockers(iss.ID)
 		blockerCount := len(blockedBy)
+		var nodeActions *model.IssueActions
+		if !isHistoricalExport && iss.Origin != nil {
+			acts := iss.Actions(isClaimable)
+			if !claimsProven {
+				acts.Claim = nil
+			}
+			if acts.Claim != nil || acts.Show != nil {
+				nodeActions = &acts
+			}
+		}
 
 		// Format timestamps
 		createdAt := ""
@@ -810,8 +854,11 @@ func GenerateInteractiveGraphHTML(opts InteractiveGraphOptions) (string, error) 
 			CreatedBy:        iss.CreatedBy,
 			CloseReason:      iss.CloseReason,
 			IsActionable:     isActionable,
+			IsClaimable:      isClaimable,
+			NotReady:         isNotReady,
 			DependencyState:  depState,
 			BlockerCount:     blockerCount,
+			Actions:          nodeActions,
 			IsTemplate:       iss.IsTemplate,
 			Pinned:           iss.Pinned,
 			Ephemeral:        iss.Ephemeral,
@@ -878,6 +925,12 @@ func GenerateInteractiveGraphHTML(opts InteractiveGraphOptions) (string, error) 
 				node.PriorityDirection = hint.Direction
 				if len(hint.Reasoning) > 0 {
 					node.PriorityReason = hint.Reasoning[0]
+				}
+				if !isHistoricalExport && claimsProven {
+					if cmd, _ := iss.MutationAction(model.MutationSetPriority, nil, strconv.Itoa(hint.SuggestedPriority)); cmd != nil {
+						node.PriorityAction = cmd
+						node.PriorityActionCommand = cmd.Shell
+					}
 				}
 			}
 		}

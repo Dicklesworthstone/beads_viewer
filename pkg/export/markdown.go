@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"text/template"
 	"time"
@@ -133,6 +134,10 @@ func (opts ReportOptions) includeActions() bool {
 		return opts.IncludeActionPlan
 	}
 	return true
+}
+
+func (opts ReportOptions) allowMutationCommands() bool {
+	return opts.includeActions() && opts.AuthorityComplete && opts.AsOf == "" && opts.AsOfCommit == ""
 }
 
 func ResolveReportOptions(defaults recipe.ExportConfig, explicit ReportOverrides) (ReportOptions, error) {
@@ -1398,8 +1403,30 @@ func buildReportDecisionIntel(issues []model.Issue, opts ReportOptions) *reportD
 			if !visibleSet[rec.IssueID] || rec.SuggestedPriority == rec.CurrentPriority {
 				continue
 			}
-			if iss, ok := issueMap[rec.IssueID]; ok && isDecisionIneligibleIssue(iss) {
+			iss, hasIss := issueMap[rec.IssueID]
+			if hasIss && isDecisionIneligibleIssue(iss) {
 				continue
+			}
+			if opts.allowMutationCommands() {
+				if rec.ActionCommand == "" && hasIss {
+					if cmd, reason := iss.MutationAction(model.MutationSetPriority, nil, strconv.Itoa(rec.SuggestedPriority)); cmd != nil {
+						rec.Action = cmd
+						rec.ActionCommand = cmd.Shell
+						rec.ActionUnavailableReason = ""
+					} else if reason != "" {
+						rec.ActionUnavailableReason = reason
+					}
+				}
+			} else {
+				rec.Action = nil
+				rec.ActionCommand = ""
+				if opts.AsOf != "" || opts.AsOfCommit != "" {
+					rec.ActionUnavailableReason = "historical snapshot is read-only"
+				} else if !opts.includeActions() {
+					rec.ActionUnavailableReason = "export actions disabled"
+				} else {
+					rec.ActionUnavailableReason = "source authority is incomplete or stale"
+				}
 			}
 			di.priorityByID[rec.IssueID] = rec
 			di.priorityHints = append(di.priorityHints, rec)
@@ -1471,6 +1498,17 @@ func buildReportDecisionIntel(issues []model.Issue, opts ReportOptions) *reportD
 					for _, cb := range adv.CycleBreak.Suggestions {
 						if !visibleSet[cb.EdgeFrom] || !visibleSet[cb.EdgeTo] {
 							continue
+						}
+						if !opts.allowMutationCommands() {
+							cb.Action = nil
+							cb.ActionCommand = ""
+							if opts.AsOf != "" || opts.AsOfCommit != "" {
+								cb.ActionUnavailableReason = "historical snapshot is read-only"
+							} else if !opts.includeActions() {
+								cb.ActionUnavailableReason = "export actions disabled"
+							} else {
+								cb.ActionUnavailableReason = "source authority is incomplete or stale"
+							}
 						}
 						di.cycleBreaks = append(di.cycleBreaks, cb)
 						if len(di.cycleBreaks) >= 5 {
@@ -1579,12 +1617,16 @@ func (di *reportDecisionIntel) attachExternalIntel(issues []model.Issue, opts Re
 		di.capacity = &capCopy
 	}
 	if len(opts.Suggestions) > 0 {
+		allowMut := opts.allowMutationCommands()
 		for _, sug := range opts.Suggestions {
 			if sug.TargetBead == "" || !visibleSet[sug.TargetBead] {
 				continue
 			}
 			if sug.RelatedBead != "" && !visibleSet[sug.RelatedBead] {
 				continue
+			}
+			if !allowMut {
+				sug = sug.WithAction(nil)
 			}
 			di.suggestions = append(di.suggestions, sug)
 			if len(di.suggestions) >= 5 {
@@ -1881,7 +1923,18 @@ func writeMarkdownDecisionIntel(sb *strings.Builder, di *reportDecisionIntel) {
 	}
 	if len(di.priorityHints) > 0 {
 		sb.WriteString("### Priority Alignment Hints\n\n")
-		sb.WriteString("| Issue | Change | Confidence | Reasoning |\n|-------|--------|------------|-----------|\n")
+		hasPrioCmd := false
+		for _, ph := range di.priorityHints {
+			if strings.TrimSpace(ph.ActionCommand) != "" {
+				hasPrioCmd = true
+				break
+			}
+		}
+		if hasPrioCmd {
+			sb.WriteString("| Issue | Change | Confidence | Reasoning | Command |\n|-------|--------|------------|-----------|---------|\n")
+		} else {
+			sb.WriteString("| Issue | Change | Confidence | Reasoning |\n|-------|--------|------------|-----------|\n")
+		}
 		for _, ph := range di.priorityHints {
 			arrow := "↓"
 			if ph.Direction == "increase" {
@@ -1891,17 +1944,46 @@ func writeMarkdownDecisionIntel(sb *strings.Builder, di *reportDecisionIntel) {
 			if len(ph.Reasoning) > 0 {
 				reason = ph.Reasoning[0]
 			}
-			sb.WriteString(fmt.Sprintf("| `%s` | %s P%d → P%d | %.0f%% | %s |\n",
-				escapeTableCodeSpan(ph.IssueID), arrow, ph.CurrentPriority, ph.SuggestedPriority, ph.Confidence*100, escapeTableText(reason)))
+			if hasPrioCmd {
+				cmdCell := "-"
+				if strings.TrimSpace(ph.ActionCommand) != "" {
+					cmdCell = "`" + escapeTableCodeSpan(ph.ActionCommand) + "`"
+				}
+				sb.WriteString(fmt.Sprintf("| `%s` | %s P%d → P%d | %.0f%% | %s | %s |\n",
+					escapeTableCodeSpan(ph.IssueID), arrow, ph.CurrentPriority, ph.SuggestedPriority, ph.Confidence*100, escapeTableText(reason), cmdCell))
+			} else {
+				sb.WriteString(fmt.Sprintf("| `%s` | %s P%d → P%d | %.0f%% | %s |\n",
+					escapeTableCodeSpan(ph.IssueID), arrow, ph.CurrentPriority, ph.SuggestedPriority, ph.Confidence*100, escapeTableText(reason)))
+			}
 		}
 		sb.WriteString("\n")
 	}
 	if len(di.cycleBreaks) > 0 {
 		sb.WriteString("### Cycle-Break Suggestions\n\n")
-		sb.WriteString("| Remove Edge | Cycles Broken | Collateral | Rationale |\n|-------------|---------------|------------|-----------|\n")
+		hasCycleCmd := false
 		for _, cb := range di.cycleBreaks {
-			sb.WriteString(fmt.Sprintf("| `%s` → `%s` | %d | %d | %s |\n",
-				escapeTableCodeSpan(cb.EdgeFrom), escapeTableCodeSpan(cb.EdgeTo), cb.Impact, cb.Collateral, escapeTableText(cb.Rationale)))
+			if strings.TrimSpace(cb.ActionCommand) != "" {
+				hasCycleCmd = true
+				break
+			}
+		}
+		if hasCycleCmd {
+			sb.WriteString("| Remove Edge | Cycles Broken | Collateral | Rationale | Command |\n|-------------|---------------|------------|-----------|---------|\n")
+		} else {
+			sb.WriteString("| Remove Edge | Cycles Broken | Collateral | Rationale |\n|-------------|---------------|------------|-----------|\n")
+		}
+		for _, cb := range di.cycleBreaks {
+			if hasCycleCmd {
+				cmdCell := "-"
+				if strings.TrimSpace(cb.ActionCommand) != "" {
+					cmdCell = "`" + escapeTableCodeSpan(cb.ActionCommand) + "`"
+				}
+				sb.WriteString(fmt.Sprintf("| `%s` → `%s` | %d | %d | %s | %s |\n",
+					escapeTableCodeSpan(cb.EdgeFrom), escapeTableCodeSpan(cb.EdgeTo), cb.Impact, cb.Collateral, escapeTableText(cb.Rationale), cmdCell))
+			} else {
+				sb.WriteString(fmt.Sprintf("| `%s` → `%s` | %d | %d | %s |\n",
+					escapeTableCodeSpan(cb.EdgeFrom), escapeTableCodeSpan(cb.EdgeTo), cb.Impact, cb.Collateral, escapeTableText(cb.Rationale)))
+			}
 		}
 		sb.WriteString("\n")
 	}
@@ -1951,14 +2033,34 @@ func writeMarkdownDecisionIntel(sb *strings.Builder, di *reportDecisionIntel) {
 	}
 	if len(di.suggestions) > 0 {
 		sb.WriteString("### Hygiene Suggestions\n\n")
-		sb.WriteString("| Type | Target | Confidence | Summary |\n|------|--------|------------|---------|\n")
+		hasSugCmd := false
+		for _, sug := range di.suggestions {
+			if strings.TrimSpace(sug.ActionCommand) != "" {
+				hasSugCmd = true
+				break
+			}
+		}
+		if hasSugCmd {
+			sb.WriteString("| Type | Target | Confidence | Summary | Command |\n|------|--------|------------|---------|---------|\n")
+		} else {
+			sb.WriteString("| Type | Target | Confidence | Summary |\n|------|--------|------------|---------|\n")
+		}
 		for _, sug := range di.suggestions {
 			target := "`" + escapeTableCodeSpan(sug.TargetBead) + "`"
 			if sug.RelatedBead != "" {
 				target += " ↔ `" + escapeTableCodeSpan(sug.RelatedBead) + "`"
 			}
-			sb.WriteString(fmt.Sprintf("| %s | %s | %.0f%% | %s |\n",
-				escapeTableText(string(sug.Type)), target, sug.Confidence*100, escapeTableText(sug.Summary)))
+			if hasSugCmd {
+				cmdCell := "-"
+				if strings.TrimSpace(sug.ActionCommand) != "" {
+					cmdCell = "`" + escapeTableCodeSpan(sug.ActionCommand) + "`"
+				}
+				sb.WriteString(fmt.Sprintf("| %s | %s | %.0f%% | %s | %s |\n",
+					escapeTableText(string(sug.Type)), target, sug.Confidence*100, escapeTableText(sug.Summary), cmdCell))
+			} else {
+				sb.WriteString(fmt.Sprintf("| %s | %s | %.0f%% | %s |\n",
+					escapeTableText(string(sug.Type)), target, sug.Confidence*100, escapeTableText(sug.Summary)))
+			}
 		}
 		sb.WriteString("\n")
 	}
@@ -2171,7 +2273,18 @@ func writeHTMLDecisionIntel(sb *strings.Builder, di *reportDecisionIntel) {
 		sb.WriteString("</tbody></table>\n")
 	}
 	if len(di.priorityHints) > 0 {
-		sb.WriteString("<h3>Priority Alignment Hints</h3>\n<table><thead><tr><th>Issue</th><th>Change</th><th>Confidence</th><th>Reasoning</th></tr></thead><tbody>\n")
+		hasPrioCmd := false
+		for _, ph := range di.priorityHints {
+			if strings.TrimSpace(ph.ActionCommand) != "" {
+				hasPrioCmd = true
+				break
+			}
+		}
+		if hasPrioCmd {
+			sb.WriteString("<h3>Priority Alignment Hints</h3>\n<table><thead><tr><th>Issue</th><th>Change</th><th>Confidence</th><th>Reasoning</th><th>Command</th></tr></thead><tbody>\n")
+		} else {
+			sb.WriteString("<h3>Priority Alignment Hints</h3>\n<table><thead><tr><th>Issue</th><th>Change</th><th>Confidence</th><th>Reasoning</th></tr></thead><tbody>\n")
+		}
 		for _, ph := range di.priorityHints {
 			arrow := "↓"
 			if ph.Direction == "increase" {
@@ -2181,16 +2294,45 @@ func writeHTMLDecisionIntel(sb *strings.Builder, di *reportDecisionIntel) {
 			if len(ph.Reasoning) > 0 {
 				reason = ph.Reasoning[0]
 			}
-			sb.WriteString(fmt.Sprintf("<tr><td><code>%s</code></td><td>%s P%d → P%d</td><td>%.0f%%</td><td>%s</td></tr>\n",
-				html.EscapeString(ph.IssueID), arrow, ph.CurrentPriority, ph.SuggestedPriority, ph.Confidence*100, html.EscapeString(reason)))
+			if hasPrioCmd {
+				cmdCell := "-"
+				if strings.TrimSpace(ph.ActionCommand) != "" {
+					cmdCell = "<code>" + html.EscapeString(ph.ActionCommand) + "</code>"
+				}
+				sb.WriteString(fmt.Sprintf("<tr><td><code>%s</code></td><td>%s P%d → P%d</td><td>%.0f%%</td><td>%s</td><td>%s</td></tr>\n",
+					html.EscapeString(ph.IssueID), arrow, ph.CurrentPriority, ph.SuggestedPriority, ph.Confidence*100, html.EscapeString(reason), cmdCell))
+			} else {
+				sb.WriteString(fmt.Sprintf("<tr><td><code>%s</code></td><td>%s P%d → P%d</td><td>%.0f%%</td><td>%s</td></tr>\n",
+					html.EscapeString(ph.IssueID), arrow, ph.CurrentPriority, ph.SuggestedPriority, ph.Confidence*100, html.EscapeString(reason)))
+			}
 		}
 		sb.WriteString("</tbody></table>\n")
 	}
 	if len(di.cycleBreaks) > 0 {
-		sb.WriteString("<h3>Cycle-Break Suggestions</h3>\n<table><thead><tr><th>Remove Edge</th><th>Cycles Broken</th><th>Collateral</th><th>Rationale</th></tr></thead><tbody>\n")
+		hasCycleCmd := false
 		for _, cb := range di.cycleBreaks {
-			sb.WriteString(fmt.Sprintf("<tr><td><code>%s</code> → <code>%s</code></td><td>%d</td><td>%d</td><td>%s</td></tr>\n",
-				html.EscapeString(cb.EdgeFrom), html.EscapeString(cb.EdgeTo), cb.Impact, cb.Collateral, html.EscapeString(cb.Rationale)))
+			if strings.TrimSpace(cb.ActionCommand) != "" {
+				hasCycleCmd = true
+				break
+			}
+		}
+		if hasCycleCmd {
+			sb.WriteString("<h3>Cycle-Break Suggestions</h3>\n<table><thead><tr><th>Remove Edge</th><th>Cycles Broken</th><th>Collateral</th><th>Rationale</th><th>Command</th></tr></thead><tbody>\n")
+		} else {
+			sb.WriteString("<h3>Cycle-Break Suggestions</h3>\n<table><thead><tr><th>Remove Edge</th><th>Cycles Broken</th><th>Collateral</th><th>Rationale</th></tr></thead><tbody>\n")
+		}
+		for _, cb := range di.cycleBreaks {
+			if hasCycleCmd {
+				cmdCell := "-"
+				if strings.TrimSpace(cb.ActionCommand) != "" {
+					cmdCell = "<code>" + html.EscapeString(cb.ActionCommand) + "</code>"
+				}
+				sb.WriteString(fmt.Sprintf("<tr><td><code>%s</code> → <code>%s</code></td><td>%d</td><td>%d</td><td>%s</td><td>%s</td></tr>\n",
+					html.EscapeString(cb.EdgeFrom), html.EscapeString(cb.EdgeTo), cb.Impact, cb.Collateral, html.EscapeString(cb.Rationale), cmdCell))
+			} else {
+				sb.WriteString(fmt.Sprintf("<tr><td><code>%s</code> → <code>%s</code></td><td>%d</td><td>%d</td><td>%s</td></tr>\n",
+					html.EscapeString(cb.EdgeFrom), html.EscapeString(cb.EdgeTo), cb.Impact, cb.Collateral, html.EscapeString(cb.Rationale)))
+			}
 		}
 		sb.WriteString("</tbody></table>\n")
 	}
@@ -2237,14 +2379,34 @@ func writeHTMLDecisionIntel(sb *strings.Builder, di *reportDecisionIntel) {
 		sb.WriteString("</tbody></table>\n")
 	}
 	if len(di.suggestions) > 0 {
-		sb.WriteString("<h3>Hygiene Suggestions</h3>\n<table><thead><tr><th>Type</th><th>Target</th><th>Confidence</th><th>Summary</th></tr></thead><tbody>\n")
+		hasSugCmd := false
+		for _, sug := range di.suggestions {
+			if strings.TrimSpace(sug.ActionCommand) != "" {
+				hasSugCmd = true
+				break
+			}
+		}
+		if hasSugCmd {
+			sb.WriteString("<h3>Hygiene Suggestions</h3>\n<table><thead><tr><th>Type</th><th>Target</th><th>Confidence</th><th>Summary</th><th>Command</th></tr></thead><tbody>\n")
+		} else {
+			sb.WriteString("<h3>Hygiene Suggestions</h3>\n<table><thead><tr><th>Type</th><th>Target</th><th>Confidence</th><th>Summary</th></tr></thead><tbody>\n")
+		}
 		for _, sug := range di.suggestions {
 			target := "<code>" + html.EscapeString(sug.TargetBead) + "</code>"
 			if sug.RelatedBead != "" {
 				target += " ↔ <code>" + html.EscapeString(sug.RelatedBead) + "</code>"
 			}
-			sb.WriteString(fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%.0f%%</td><td>%s</td></tr>\n",
-				html.EscapeString(string(sug.Type)), target, sug.Confidence*100, html.EscapeString(sug.Summary)))
+			if hasSugCmd {
+				cmdCell := "-"
+				if strings.TrimSpace(sug.ActionCommand) != "" {
+					cmdCell = "<code>" + html.EscapeString(sug.ActionCommand) + "</code>"
+				}
+				sb.WriteString(fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%.0f%%</td><td>%s</td><td>%s</td></tr>\n",
+					html.EscapeString(string(sug.Type)), target, sug.Confidence*100, html.EscapeString(sug.Summary), cmdCell))
+			} else {
+				sb.WriteString(fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%.0f%%</td><td>%s</td></tr>\n",
+					html.EscapeString(string(sug.Type)), target, sug.Confidence*100, html.EscapeString(sug.Summary)))
+			}
 		}
 		sb.WriteString("</tbody></table>\n")
 	}
@@ -4396,22 +4558,49 @@ func GeneratePriorityBriefFromTriageJSON(triageJSON []byte, config PriorityBrief
 	// Cycle Break Suggestions
 	if len(config.CycleBreaks) > 0 {
 		sb.WriteString("## ↻ Cycle Break Suggestions\n\n")
-		sb.WriteString("| Remove Edge | Cycles Broken | Collateral | Rationale |\n")
-		sb.WriteString("|-------------|:-------------:|:----------:|-----------|\n")
 		maxBreaks := config.MaxCycleBreaks
 		if maxBreaks <= 0 {
 			maxBreaks = 5
 		}
 		limit := min(len(config.CycleBreaks), maxBreaks)
+		hasCycleCmd := false
+		for i := 0; i < limit; i++ {
+			if strings.TrimSpace(config.CycleBreaks[i].ActionCommand) != "" {
+				hasCycleCmd = true
+				break
+			}
+		}
+		if hasCycleCmd {
+			sb.WriteString("| Remove Edge | Cycles Broken | Collateral | Rationale | Command |\n")
+			sb.WriteString("|-------------|:-------------:|:----------:|-----------|---------|\n")
+		} else {
+			sb.WriteString("| Remove Edge | Cycles Broken | Collateral | Rationale |\n")
+			sb.WriteString("|-------------|:-------------:|:----------:|-----------|\n")
+		}
 		for i := 0; i < limit; i++ {
 			cb := config.CycleBreaks[i]
-			sb.WriteString(fmt.Sprintf("| `%s` → `%s` | %d | %d | %s |\n",
-				escapeTableCodeSpan(cb.EdgeFrom),
-				escapeTableCodeSpan(cb.EdgeTo),
-				cb.Impact,
-				cb.Collateral,
-				escapeTableText(truncateString(cb.Rationale, 45)),
-			))
+			if hasCycleCmd {
+				cmdCell := "-"
+				if strings.TrimSpace(cb.ActionCommand) != "" {
+					cmdCell = "`" + escapeTableCodeSpan(cb.ActionCommand) + "`"
+				}
+				sb.WriteString(fmt.Sprintf("| `%s` → `%s` | %d | %d | %s | %s |\n",
+					escapeTableCodeSpan(cb.EdgeFrom),
+					escapeTableCodeSpan(cb.EdgeTo),
+					cb.Impact,
+					cb.Collateral,
+					escapeTableText(truncateString(cb.Rationale, 45)),
+					cmdCell,
+				))
+			} else {
+				sb.WriteString(fmt.Sprintf("| `%s` → `%s` | %d | %d | %s |\n",
+					escapeTableCodeSpan(cb.EdgeFrom),
+					escapeTableCodeSpan(cb.EdgeTo),
+					cb.Impact,
+					cb.Collateral,
+					escapeTableText(truncateString(cb.Rationale, 45)),
+				))
+			}
 		}
 		sb.WriteString("\n")
 	}
@@ -4502,28 +4691,54 @@ func GeneratePriorityBriefFromTriageJSON(triageJSON []byte, config PriorityBrief
 		}
 	}
 
-	// Hygiene Suggestions (W32-5)
+	// Hygiene Suggestions (W32-5, W40-6: conditional verified Command column)
 	if len(config.Suggestions) > 0 {
 		sb.WriteString("## 🧹 Hygiene Suggestions\n\n")
-		sb.WriteString("| Type | Target | Confidence | Summary |\n")
-		sb.WriteString("|------|--------|:----------:|---------|\n")
 		maxSug := config.MaxSuggestions
 		if maxSug <= 0 {
 			maxSug = 5
 		}
 		limit := min(len(config.Suggestions), maxSug)
+		hasSugCmd := false
+		for i := 0; i < limit; i++ {
+			if strings.TrimSpace(config.Suggestions[i].ActionCommand) != "" {
+				hasSugCmd = true
+				break
+			}
+		}
+		if hasSugCmd {
+			sb.WriteString("| Type | Target | Confidence | Summary | Command |\n")
+			sb.WriteString("|------|--------|:----------:|---------|---------|\n")
+		} else {
+			sb.WriteString("| Type | Target | Confidence | Summary |\n")
+			sb.WriteString("|------|--------|:----------:|---------|\n")
+		}
 		for i := 0; i < limit; i++ {
 			sug := config.Suggestions[i]
 			target := "`" + escapeTableCodeSpan(sug.TargetBead) + "`"
 			if sug.RelatedBead != "" {
 				target += " ↔ `" + escapeTableCodeSpan(sug.RelatedBead) + "`"
 			}
-			sb.WriteString(fmt.Sprintf("| %s | %s | %.0f%% | %s |\n",
-				escapeTableText(string(sug.Type)),
-				target,
-				sug.Confidence*100,
-				escapeTableText(truncateString(sug.Summary, 55)),
-			))
+			if hasSugCmd {
+				cmdCell := "-"
+				if strings.TrimSpace(sug.ActionCommand) != "" {
+					cmdCell = "`" + escapeTableCodeSpan(sug.ActionCommand) + "`"
+				}
+				sb.WriteString(fmt.Sprintf("| %s | %s | %.0f%% | %s | %s |\n",
+					escapeTableText(string(sug.Type)),
+					target,
+					sug.Confidence*100,
+					escapeTableText(truncateString(sug.Summary, 55)),
+					cmdCell,
+				))
+			} else {
+				sb.WriteString(fmt.Sprintf("| %s | %s | %.0f%% | %s |\n",
+					escapeTableText(string(sug.Type)),
+					target,
+					sug.Confidence*100,
+					escapeTableText(truncateString(sug.Summary, 55)),
+				))
+			}
 		}
 		sb.WriteString("\n")
 	}

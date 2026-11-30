@@ -4470,6 +4470,9 @@ func main() {
 					}
 					reloaded.TombstoneIDs = tombstoneIDs
 					reloaded.Readiness = model.NewReadinessIndex(issuesWithTombstones(reloaded.Issues, tombstoneIDs))
+					if nrLabels := resolveNotReadyLabels(phaseThreeRobotHandlerConfig{NotReadyLabels: robotNotReadyLabels}); len(nrLabels) > 0 {
+						reloaded.Readiness = reloaded.Readiness.WithNotReadyLabels(nrLabels)
+					}
 					// The previous hash and candidate IDs describe the old source.
 					// Scope the fresh rows with the same pipeline as startup below.
 					reloaded.DataHash = ""
@@ -8543,6 +8546,9 @@ func runPagesWizard(beadsPath string, dispatchCtx RobotContext, activeRecipe *re
 			return err
 		}
 	}
+	if nrLabels := resolveNotReadyLabels(phaseThreeRobotHandlerConfig{NotReadyLabels: &notReadyLabels}); len(nrLabels) > 0 && source.Readiness != nil {
+		source.Readiness = source.Readiness.WithNotReadyLabels(nrLabels)
+	}
 
 	scopedSourceCtx := RobotContext{
 		Issues:            source.Issues,
@@ -10571,14 +10577,23 @@ func generateHistoryForExportContext(ctx RobotContext) (*TimeTravelHistory, erro
 				orphanBaseReport = fullRep
 			}
 		}
-		orphanDetector := correlation.NewOrphanDetectorAt(orphanBaseReport, orphanGitRoot, relNow).
-			WithStoreDirs(orphanStoreDirs...)
-		if enforceScope {
-			orphanDetector.WithScopeFilter(exportedIDSet)
-		}
-		if rep, oErr := orphanDetector.
-			DetectOrphans(correlation.ExtractOptions{Limit: commitLimit, Revision: ctx.AsOfCommit}); oErr == nil && rep != nil {
-			rawOrphanReport = rep
+		if enforceScope && len(exportedIDSet) == 0 {
+			// P35-A1-4: Explicit scope matching 0 issues emits 0 orphans and 0 orphan ratio.
+			rawOrphanReport = &correlation.OrphanReport{
+				GeneratedAt: relNow,
+				Candidates:  []correlation.OrphanCandidate{},
+				ByBead:      map[string][]string{},
+			}
+		} else {
+			orphanDetector := correlation.NewOrphanDetectorAt(orphanBaseReport, orphanGitRoot, relNow).
+				WithStoreDirs(orphanStoreDirs...)
+			if enforceScope {
+				orphanDetector.WithScopeFilter(exportedIDSet)
+			}
+			if rep, oErr := orphanDetector.
+				DetectOrphans(correlation.ExtractOptions{Limit: commitLimit, Revision: ctx.AsOfCommit}); oErr == nil && rep != nil {
+				rawOrphanReport = rep
+			}
 		}
 	}
 	if rawOrphanReport != nil {
@@ -11429,6 +11444,7 @@ func robotCommandDocs() map[string]robotCommandDoc {
 		"robot-plan": {
 			Flag: "--robot-plan", Description: "Dependency-respecting execution plan with parallel tracks.",
 			KeyFields:   []string{"plan.tracks", "plan.total_actionable", "plan.total_blocked", "plan.summary"},
+			Params:      []string{"--robot-not-ready-labels <csv>"},
 			NeedsIssues: true,
 		},
 		"robot-insights": {
@@ -11458,7 +11474,7 @@ func robotCommandDocs() map[string]robotCommandDoc {
 		"robot-alerts": {
 			Flag: "--robot-alerts", Description: "Stale issues, blocking cascades, priority mismatches.",
 			KeyFields:   []string{"alerts", "summary", "usage_hints"},
-			Params:      []string{"--severity info|warning|critical", "--alert-type <type>", "--alert-label <label>"},
+			Params:      []string{"--severity info|warning|critical", "--alert-type <type>", "--alert-label <label>", "--robot-not-ready-labels <csv>"},
 			NeedsIssues: true,
 		},
 		"robot-suggest": {
@@ -11548,7 +11564,7 @@ func robotCommandDocs() map[string]robotCommandDoc {
 		},
 		"robot-search": {
 			Flag: "--robot-search", Description: "Hashed keyword or graph-weighted hybrid search over issue text.",
-			Params:      []string{"--search <query>", "--search-limit <n>", "--search-min-score SCORE", "--search-mode text|hybrid"},
+			Params:      []string{"--search <query>", "--search-limit <n>", "--search-min-score SCORE", "--search-mode text|hybrid", "--robot-not-ready-labels <csv>"},
 			NeedsIssues: true,
 		},
 		"robot-label-health": {
@@ -11624,12 +11640,14 @@ func robotCommandDocs() map[string]robotCommandDoc {
 			Flag:        "--robot-blocker-chain <id>",
 			Description: "Full blocker chain analysis for an issue.",
 			KeyFields:   []string{"result.target_id", "result.is_blocked", "result.root_blockers", "result.chain", "result.has_cycle"},
+			Params:      []string{"--robot-not-ready-labels <csv>"},
 			NeedsIssues: true,
 		},
 		"robot-whatif": {
 			Flag:        "--robot-whatif <id>",
 			Description: "Simulate completing one or more comma-separated issues and report direct/transitive downstream unblocks (single result or batch_result with synergy).",
 			KeyFields:   []string{"result.issue_id", "result.delta.direct_unblocks", "result.delta.transitive_unblocks", "result.delta.blocked_reduction", "result.delta.parallelization_gain", "result.delta.unblocked_issue_ids"},
+			Params:      []string{"--robot-not-ready-labels <csv>"},
 			NeedsIssues: true,
 		},
 		"robot-check-dep": {
@@ -11670,6 +11688,7 @@ func robotCommandDocs() map[string]robotCommandDoc {
 			Flag:        "--robot-sprint-show <id>",
 			Description: "Show enriched details, burndown summary, at-risk items, Graham capacity, mid-sprint scope changes, and bead breakdown for a specific sprint.",
 			KeyFields:   []string{"sprint", "status", "is_active", "summary", "at_risk", "beads"},
+			Params:      []string{"--robot-not-ready-labels <csv>"},
 			NeedsIssues: true,
 			NeedsSprint: true,
 		},
@@ -11680,7 +11699,7 @@ func robotCommandDocs() map[string]robotCommandDoc {
 		},
 		"robot-capacity": {
 			Flag: "--robot-capacity", Description: "Capacity simulation and completion projections.",
-			Params:      []string{"--agents <n>", "--capacity-label <label>"},
+			Params:      []string{"--agents <n>", "--capacity-label <label>", "--robot-not-ready-labels <csv>"},
 			NeedsIssues: true,
 		},
 		"robot-burndown": {
@@ -11693,7 +11712,7 @@ func robotCommandDocs() map[string]robotCommandDoc {
 			Flag:          "--robot-drift",
 			Description:   "Drift detection from saved baseline.",
 			KeyFields:     []string{"has_drift", "exit_code", "summary", "alerts", "skipped_checks", "baseline"},
-			Params:        []string{"--check-drift", "--severity info|warning|critical", "--alert-type <type>", "--alert-label <label>", "--robot-max-results <n>"},
+			Params:        []string{"--check-drift", "--severity info|warning|critical", "--alert-type <type>", "--alert-label <label>", "--robot-not-ready-labels <csv>", "--robot-max-results <n>"},
 			NeedsIssues:   true,
 			NeedsBaseline: true,
 		},
@@ -12924,6 +12943,11 @@ func generateRobotSchemas() RobotSchemas {
 							"assignee":          map[string]interface{}{"type": "string"},
 							"estimated_minutes": map[string]interface{}{"type": "integer"},
 							"is_blocked":        map[string]interface{}{"type": "boolean"},
+							"claimable":         map[string]interface{}{"type": "boolean"},
+							"not_ready":         map[string]interface{}{"type": "boolean"},
+							"eta_days":          map[string]interface{}{"type": "number"},
+							"risk_score":        map[string]interface{}{"type": "number"},
+							"actions":           issueActionsSchema(),
 						},
 					},
 				},
@@ -12956,6 +12980,7 @@ func generateRobotSchemas() RobotSchemas {
 				"critical_path_length":     map[string]interface{}{"type": "integer"},
 				"critical_path":            map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
 				"actionable_count":         map[string]interface{}{"type": "integer"},
+				"claimable_count":          map[string]interface{}{"type": "integer"},
 				"actionable":               map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
 				"bottlenecks":              map[string]interface{}{"type": "array", "items": capacityBottleneckSchema()},
 			},
@@ -13318,21 +13343,24 @@ func alertSchema() map[string]interface{} {
 	return map[string]interface{}{
 		"type": "object",
 		"properties": map[string]interface{}{
-			"type":                    map[string]interface{}{"type": "string"},
-			"severity":                map[string]interface{}{"type": "string", "enum": []string{"critical", "warning", "info"}},
-			"message":                 map[string]interface{}{"type": "string"},
-			"baseline_value":          map[string]interface{}{"type": "number"},
-			"current_value":           map[string]interface{}{"type": "number"},
-			"delta":                   map[string]interface{}{"type": "number"},
-			"details":                 map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
-			"issue_id":                map[string]interface{}{"type": "string"},
-			"related_issue_id":        map[string]interface{}{"type": "string"},
-			"label":                   map[string]interface{}{"type": "string"},
-			"labels":                  map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
-			"suggested_action":        map[string]interface{}{"type": "string"},
-			"detected_at":             map[string]interface{}{"type": "string", "format": "date-time"},
-			"unblocks_count":          map[string]interface{}{"type": "integer"},
-			"downstream_priority_sum": map[string]interface{}{"type": "integer"},
+			"type":                      map[string]interface{}{"type": "string"},
+			"severity":                  map[string]interface{}{"type": "string", "enum": []string{"critical", "warning", "info"}},
+			"message":                   map[string]interface{}{"type": "string"},
+			"baseline_value":            map[string]interface{}{"type": "number"},
+			"current_value":             map[string]interface{}{"type": "number"},
+			"delta":                     map[string]interface{}{"type": "number"},
+			"details":                   map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
+			"issue_id":                  map[string]interface{}{"type": "string"},
+			"related_issue_id":          map[string]interface{}{"type": "string"},
+			"label":                     map[string]interface{}{"type": "string"},
+			"labels":                    map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
+			"suggested_action":          map[string]interface{}{"type": "string"},
+			"action":                    issueCommandSchema(),
+			"action_command":            map[string]interface{}{"type": "string"},
+			"action_unavailable_reason": map[string]interface{}{"type": "string"},
+			"detected_at":               map[string]interface{}{"type": "string", "format": "date-time"},
+			"unblocks_count":            map[string]interface{}{"type": "integer"},
+			"downstream_priority_sum":   map[string]interface{}{"type": "integer"},
 		},
 		"required": []string{"type", "severity", "message"},
 	}
@@ -13433,6 +13461,9 @@ func capacityBottleneckSchema() map[string]interface{} {
 			"title":        map[string]interface{}{"type": "string"},
 			"blocks_count": map[string]interface{}{"type": "integer"},
 			"blocks":       map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
+			"claimable":    map[string]interface{}{"type": "boolean"},
+			"not_ready":    map[string]interface{}{"type": "boolean"},
+			"actions":      issueActionsSchema(),
 		},
 		"required": []string{"id", "title", "blocks_count"},
 	}
@@ -13902,6 +13933,7 @@ func robotBlockerChainEntrySchema() map[string]interface{} {
 			"claimable":    map[string]interface{}{"type": "boolean"},
 			"not_ready":    map[string]interface{}{"type": "boolean"},
 			"blocks_count": map[string]interface{}{"type": "integer"},
+			"actions":      issueActionsSchema(),
 		},
 	}
 }
@@ -13911,19 +13943,37 @@ func robotWhatIfOutputSchema() map[string]interface{} {
 		"result": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
-				"issue_id": map[string]interface{}{"type": "string"},
-				"title":    map[string]interface{}{"type": "string"},
-				"status":   map[string]interface{}{"type": "string"},
-				"priority": map[string]interface{}{"type": "integer"},
-				"delta":    whatIfDeltaSchema(),
+				"issue_id":  map[string]interface{}{"type": "string"},
+				"title":     map[string]interface{}{"type": "string"},
+				"status":    map[string]interface{}{"type": "string"},
+				"priority":  map[string]interface{}{"type": "integer"},
+				"claimable": map[string]interface{}{"type": "boolean"},
+				"not_ready": map[string]interface{}{"type": "boolean"},
+				"actions":   issueActionsSchema(),
+				"delta":     whatIfDeltaSchema(),
 			},
 			"required": []string{"issue_id", "title", "status", "priority", "delta"},
 		},
 		"batch_result": map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
-				"issue_ids":         map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
-				"issues":            map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "object"}},
+				"issue_ids": map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
+				"issues": map[string]interface{}{
+					"type": "array",
+					"items": map[string]interface{}{
+						"type": "object",
+						"properties": map[string]interface{}{
+							"issue_id":       map[string]interface{}{"type": "string"},
+							"title":          map[string]interface{}{"type": "string"},
+							"status":         map[string]interface{}{"type": "string"},
+							"priority":       map[string]interface{}{"type": "integer"},
+							"already_closed": map[string]interface{}{"type": "boolean"},
+							"claimable":      map[string]interface{}{"type": "boolean"},
+							"not_ready":      map[string]interface{}{"type": "boolean"},
+							"actions":        issueActionsSchema(),
+						},
+					},
+				},
 				"missing_ids":       map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
 				"active_count":      map[string]interface{}{"type": "integer"},
 				"synergy_unblocks":  map[string]interface{}{"type": "integer"},
@@ -14513,7 +14563,8 @@ func cliModifierFlagRules(isNonTUICLIInvocation bool) []modifierFlagRule {
 			"export-pages", "pages", "emit-script", "priority-brief", "agent-brief",
 		}},
 		{modifier: "robot-not-ready-labels", requires: []string{
-			"robot-triage", "robot-triage-by-track", "robot-triage-by-label", "robot-next", "robot-plan", "robot-blocker-chain",
+			"robot-triage", "robot-triage-by-track", "robot-triage-by-label", "robot-next", "robot-plan",
+			"robot-alerts", "robot-drift", "check-drift", "robot-blocker-chain", "robot-whatif", "robot-sprint-show", "robot-capacity",
 			"search", "robot-search",
 			"emit-script", "priority-brief", "agent-brief", "export", "export-md", "export-pages", "pages", "export-graph",
 		}},
@@ -14700,14 +14751,19 @@ func mustGetwd() string {
 }
 
 type exportSprintBead struct {
-	ID               string `json:"id"`
-	Title            string `json:"title"`
-	Status           string `json:"status"`
-	Priority         int    `json:"priority"`
-	IssueType        string `json:"issue_type"`
-	Assignee         string `json:"assignee,omitempty"`
-	EstimatedMinutes *int   `json:"estimated_minutes,omitempty"`
-	IsBlocked        bool   `json:"is_blocked"`
+	ID               string              `json:"id"`
+	Title            string              `json:"title"`
+	Status           string              `json:"status"`
+	Priority         int                 `json:"priority"`
+	IssueType        string              `json:"issue_type"`
+	Assignee         string              `json:"assignee,omitempty"`
+	EstimatedMinutes *int                `json:"estimated_minutes,omitempty"`
+	IsBlocked        bool                `json:"is_blocked"`
+	Claimable        bool                `json:"claimable"`
+	NotReady         bool                `json:"not_ready,omitempty"`
+	ETADays          *float64            `json:"eta_days,omitempty"`
+	RiskScore        float64             `json:"risk_score,omitempty"`
+	Actions          *model.IssueActions `json:"actions,omitempty"`
 }
 
 type exportSprintCapacity struct {
@@ -15042,8 +15098,12 @@ func buildExportSprintsPayload(ctx RobotContext, workDir string, exportIssues []
 	capStatsResolved := stats != nil && (!(scopeFiltered || len(exportIssues) < len(velocityIssues)) ||
 		stats.NodeCount >= countUniqueIssueIDs(graphIssues))
 
+	historical := ctx.AsOf != "" || ctx.AsOfCommit != ""
 	entries := make([]exportSprintEntry, 0, len(sprints))
 	activeSprintID := ""
+	var sprintETACtx *analysis.ETAContext
+	var sprintRiskMap map[string]analysis.RiskSignals
+	telemetryComputed := false
 	for i := range sprints {
 		sp := sprints[i]
 		var sprintIssues []model.Issue
@@ -15067,6 +15127,18 @@ func buildExportSprintsPayload(ctx RobotContext, workDir string, exportIssues []
 				openSprintIssues = append(openSprintIssues, iss)
 			}
 			isBlocked := !isClosed && (iss.Status == model.StatusBlocked || len(readiness.Blockers(iss.ID)) > 0)
+			isNotReady := !isClosed && readiness.IsNotReady(iss.ID)
+			isClaimable := !historical && ctx.claimsProven() && !isClosed && readiness.Claimable(iss.ID, now)
+			var beadActions *model.IssueActions
+			if !historical && iss.Origin != nil {
+				acts := iss.Actions(isClaimable)
+				if !ctx.claimsProven() {
+					acts.Claim = nil
+				}
+				if acts.Claim != nil || acts.Show != nil {
+					beadActions = &acts
+				}
+			}
 			beads = append(beads, exportSprintBead{
 				ID:               iss.ID,
 				Title:            iss.Title,
@@ -15076,6 +15148,9 @@ func buildExportSprintsPayload(ctx RobotContext, workDir string, exportIssues []
 				Assignee:         iss.Assignee,
 				EstimatedMinutes: iss.EstimatedMinutes,
 				IsBlocked:        isBlocked,
+				Claimable:        isClaimable,
+				NotReady:         isNotReady,
+				Actions:          beadActions,
 			})
 		}
 		if len(sprintIssues) == 0 && (len(sp.BeadIDs) > 0 || scopeFiltered) {
@@ -15136,15 +15211,37 @@ func buildExportSprintsPayload(ctx RobotContext, workDir string, exportIssues []
 					Days4AgentsMax:      g4.GrahamMaxDays,
 				}
 			}
+			if capStats != nil {
+				if !telemetryComputed {
+					sprintETACtx = analysis.NewETAContext(velocityIssues, capStats, now)
+					sprintRiskMap = analysis.ComputeAllRiskSignalsWithReadiness(graphIssueMap, capStats, readiness, now)
+					telemetryComputed = true
+				}
+				for j := range beads {
+					iss, ok := issueByID[beads[j].ID]
+					if !ok || iss.Status.IsClosed() || iss.Status.IsTombstone() || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned {
+						continue
+					}
+					if est := sprintETACtx.EstimateForIssue(iss, 1); !est.ETADate.IsZero() && est.EstimatedDays > 0 {
+						d := math.Round(est.EstimatedDays*10) / 10
+						beads[j].ETADays = &d
+					}
+					if sig, ok := sprintRiskMap[iss.ID]; ok && sig.CompositeRisk > 0 {
+						beads[j].RiskScore = math.Round(sig.CompositeRisk*1000) / 1000
+					}
+				}
+			}
 		}
 		isActive := sp.IsActiveAt(now)
 		if activeSprintID == "" && isActive {
 			activeSprintID = sp.ID
 		}
 		status := "active"
-		if !sp.StartDate.IsZero() && now.Before(sp.StartDate) {
+		if sp.StartDate.IsZero() || sp.EndDate.IsZero() {
+			status = "unscheduled"
+		} else if now.Before(sp.StartDate) {
 			status = "upcoming"
-		} else if !sp.EndDate.IsZero() && now.After(sp.EndDate) {
+		} else if now.After(sp.EndDate) {
 			status = "completed"
 		}
 		entries = append(entries, exportSprintEntry{
@@ -15663,6 +15760,7 @@ func populatePriorityBriefExecutiveData(config *export.PriorityBriefConfig, ctx 
 		advCfg.CycleBreakLimit = max(limit, totalEdges)
 	}
 	if adv := analyzer.GenerateAdvancedInsightsFromStats(&stats, advCfg); adv != nil {
+		gateCycleBreakActions(adv.CycleBreak, ctx)
 		if adv.CycleBreak != nil {
 			for _, cb := range adv.CycleBreak.Suggestions {
 				if visibleIDs[cb.EdgeFrom] && visibleIDs[cb.EdgeTo] {
@@ -15763,8 +15861,12 @@ func populatePriorityBriefExecutiveData(config *export.PriorityBriefConfig, ctx 
 		sugCfg.MaxSuggestions = max(limit*3, 15)
 		sugCfg.CandidateIDs = visibleIDs
 		if sugSet := analysis.GenerateAllSuggestionsAt(graphIssues, sugCfg, ctx.DataHash, now.UTC()); len(sugSet.Suggestions) > 0 {
+			stripSugActions := !ctx.claimsProven() || ctx.AsOf != "" || ctx.AsOfCommit != ""
 			for _, sug := range sugSet.Suggestions {
 				if visibleIDs[sug.TargetBead] && (sug.RelatedBead == "" || visibleIDs[sug.RelatedBead]) {
+					if stripSugActions {
+						sug = sug.WithAction(nil)
+					}
 					config.Suggestions = append(config.Suggestions, sug)
 					if len(config.Suggestions) >= limit {
 						break

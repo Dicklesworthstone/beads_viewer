@@ -1554,11 +1554,15 @@ func (g *GraphModel) renderMetricsPanel(id string, width int, t Theme) string {
 				prioHint = h
 			}
 		}
-		if (whatIf != nil && (whatIf.Delta.DirectUnblocks > 0 || whatIf.Delta.TransitiveUnblocks > 0)) || hasRootBlockers || etaErr == nil || prioHint != nil {
+		isNotReady := etaEligible && !selIssue.Ephemeral && g.analyzer.Readiness() != nil && g.analyzer.Readiness().IsNotReady(id)
+		if isNotReady || (whatIf != nil && (whatIf.Delta.DirectUnblocks > 0 || whatIf.Delta.TransitiveUnblocks > 0)) || hasRootBlockers || etaErr == nil || prioHint != nil {
 			rows = append(rows, "")
 			rows = append(rows, sectionStyle.Render("What-If & Forecast"))
 			detailStyle := t.Renderer.NewStyle().Foreground(ColorText)
 			mutedStyle := t.Renderer.NewStyle().Foreground(ColorMuted)
+			if isNotReady {
+				rows = append(rows, mutedStyle.Render(truncateRunesHelper("  Readiness: [not-ready] (withheld from claim recommendations)", max(20, width-4), "…")))
+			}
 			if prioHint != nil {
 				arrow := "↓"
 				if prioHint.Direction == "increase" {
@@ -1578,7 +1582,10 @@ func (g *GraphModel) renderMetricsPanel(id string, width int, t Theme) string {
 							break
 						}
 						tag := rb.ID
-						if rb.Actionable {
+						switch {
+						case rb.NotReady:
+							tag += " [not-ready]"
+						case rb.Actionable:
 							tag += " ✓"
 						}
 						rootLabels = append(rootLabels, tag)

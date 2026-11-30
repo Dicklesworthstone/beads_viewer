@@ -1946,3 +1946,89 @@ func TestGenerateCoverageSet_ExcludesWithheldAndSelfLoops(t *testing.T) {
 		t.Fatalf("unexpected vertex selected in coverage set: %q", picked)
 	}
 }
+
+func TestWave40_CycleBreakVerifiedDepRemoveActions(t *testing.T) {
+	mkOrigin := func(repo, localID string) *model.IssueOrigin {
+		return &model.IssueOrigin{
+			Tracker:          "br",
+			Database:         repo + "/.beads/beads.db",
+			Executable:       "/usr/local/bin/br",
+			WorkingDirectory: repo,
+			TrackerDirectory: repo + "/.beads",
+			LocalID:          localID,
+			SupportsClaim:    true,
+		}
+	}
+
+	// 1. Same live tracker directed 3-cycle (CYC-A -> CYC-B -> CYC-C -> CYC-A) emits verified MutationRemoveDependency
+	//    command matching exact directed edge EdgeFrom -> EdgeTo (never reversed).
+	sameRepo := []model.Issue{
+		{
+			ID: "CYC-A", Title: "Cycle A", Status: model.StatusOpen,
+			Dependencies: []*model.Dependency{{IssueID: "CYC-A", DependsOnID: "CYC-B", Type: model.DepBlocks}},
+			Origin:       mkOrigin("/repo", "CYC-A"),
+		},
+		{
+			ID: "CYC-B", Title: "Cycle B", Status: model.StatusOpen,
+			Dependencies: []*model.Dependency{{IssueID: "CYC-B", DependsOnID: "CYC-C", Type: model.DepBlocks}},
+			Origin:       mkOrigin("/repo", "CYC-B"),
+		},
+		{
+			ID: "CYC-C", Title: "Cycle C", Status: model.StatusOpen,
+			Dependencies: []*model.Dependency{{IssueID: "CYC-C", DependsOnID: "CYC-A", Type: model.DepBlocks}},
+			Origin:       mkOrigin("/repo", "CYC-C"),
+		},
+		{
+			ID: "CLOSED-NR", Title: "Closed with wip label", Status: model.StatusClosed, Labels: []string{"wip"},
+			Origin: mkOrigin("/repo", "CLOSED-NR"),
+		},
+	}
+	anSame := NewAnalyzer(sameRepo)
+	anSame.SetReadinessScope(model.NewReadinessIndex(sameRepo).WithNotReadyLabels([]string{"wip"}), nil)
+	advSame := anSame.GenerateAdvancedInsights(DefaultAdvancedInsightsConfig())
+	if advSame.CycleBreak == nil || len(advSame.CycleBreak.Suggestions) == 0 {
+		t.Fatalf("W40-6 expected cycle break suggestions, got %+v", advSame.CycleBreak)
+	}
+	top := advSame.CycleBreak.Suggestions[0]
+	validDirected := (top.EdgeFrom == "CYC-A" && top.EdgeTo == "CYC-B") ||
+		(top.EdgeFrom == "CYC-B" && top.EdgeTo == "CYC-C") ||
+		(top.EdgeFrom == "CYC-C" && top.EdgeTo == "CYC-A")
+	if !validDirected {
+		t.Fatalf("W40-6 expected directed 3-cycle edge, got %s -> %s", top.EdgeFrom, top.EdgeTo)
+	}
+	wantTail := fmt.Sprintf("'dep' 'remove' '--json' '--' '%s' '%s'", top.EdgeFrom, top.EdgeTo)
+	if top.Action == nil || !strings.Contains(top.ActionCommand, wantTail) {
+		t.Fatalf("W40-6 expected verified dep-remove command containing %q, got cmd=%q action=%+v reason=%q",
+			wantTail, top.ActionCommand, top.Action, top.ActionUnavailableReason)
+	}
+	// A36-P2-5: GetBlockerChain must NOT report NotReady=true on a closed issue carrying a not-ready label.
+	closedChain := anSame.GetBlockerChain("CLOSED-NR")
+	if closedChain == nil || len(closedChain.Chain) != 1 || closedChain.Chain[0].NotReady {
+		t.Fatalf("A36-P2-5 closed issue carrying wip label must have NotReady=false in GetBlockerChain, got %+v", closedChain)
+	}
+
+	// 2. Cross-tracker cycle withholds command and explains why.
+	crossRepo := []model.Issue{
+		{
+			ID: "api:CYC-A", Title: "API cycle", Status: model.StatusOpen,
+			Dependencies: []*model.Dependency{{IssueID: "api:CYC-A", DependsOnID: "web:CYC-B", Type: model.DepBlocks}},
+			Origin:       mkOrigin("/ws/api", "CYC-A"),
+		},
+		{
+			ID: "web:CYC-B", Title: "Web cycle", Status: model.StatusOpen,
+			Dependencies: []*model.Dependency{{IssueID: "web:CYC-B", DependsOnID: "api:CYC-A", Type: model.DepBlocks}},
+			Origin:       mkOrigin("/ws/web", "CYC-B"),
+		},
+	}
+	advCross := NewAnalyzer(crossRepo).GenerateAdvancedInsights(DefaultAdvancedInsightsConfig())
+	if advCross.CycleBreak == nil || len(advCross.CycleBreak.Suggestions) == 0 {
+		t.Fatalf("W40-6 expected cross-repo cycle break suggestions, got %+v", advCross.CycleBreak)
+	}
+	crossTop := advCross.CycleBreak.Suggestions[0]
+	if crossTop.Action != nil || crossTop.ActionCommand != "" {
+		t.Fatalf("W40-6 cross-tracker cycle must withhold ActionCommand, got %+v", crossTop)
+	}
+	if !strings.Contains(crossTop.ActionUnavailableReason, "different trackers") {
+		t.Fatalf("W40-6 cross-tracker cycle expected 'different trackers' reason, got %q", crossTop.ActionUnavailableReason)
+	}
+}

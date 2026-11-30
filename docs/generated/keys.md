@@ -48,6 +48,7 @@
 |  | `N` | Previous changed issue (time travel) |
 | **list,detail** | `x` | Export to markdown |
 | **list,detail,board,graph,insights,tree,actionable,flow,sprint** | `y` | Copy issue ID |
+| **list,detail,board,graph,insights,tree,actionable,flow,history,sprint** | `Y` | Copy verified tracker command (claim/priority/show) |
 | **list,detail,insights** | `+` | Accept triage recommendation (tune weights) |
 |  | `-` | Ignore triage recommendation (tune weights) |
 | **list,detail,board,graph,insights,tree,actionable,flow,history,sprint** | `C` | Copy full issue |

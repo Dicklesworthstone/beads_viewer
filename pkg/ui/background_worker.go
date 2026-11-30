@@ -1705,7 +1705,9 @@ func (w *BackgroundWorker) buildSnapshotResultContext(ctx context.Context, force
 			authorityHash = analysis.ComputeDataHash(res.Issues)
 			authority = res.Authority
 			if authority == nil {
-				authority = model.NewReadinessIndex(res.Issues)
+				authority = newTUIReadinessIndex(res.Issues)
+			} else {
+				authority = applyTUINotReadyLabels(authority)
 			}
 			issues = issuesWithoutTombstones(res.Issues)
 			sourceLineCount = len(res.Issues)

@@ -4204,16 +4204,17 @@ func sortedUniqueIssueIDs(ids []string) []string {
 
 // BlockerChainEntry represents a single entry in a blocker chain.
 type BlockerChainEntry struct {
-	ID          string `json:"id"`
-	Title       string `json:"title"`
-	Status      string `json:"status"`
-	Priority    int    `json:"priority"`
-	Depth       int    `json:"depth"`      // 0 = target, 1 = direct blocker, 2 = blocker's blocker, etc.
-	IsRoot      bool   `json:"is_root"`    // True if this is the root blocker (has no open blockers)
-	Actionable  bool   `json:"actionable"` // True if this can be worked on (no open blockers)
-	Claimable   bool   `json:"claimable"`  // True if actionable and not withheld by not-ready labels
-	NotReady    bool   `json:"not_ready,omitempty"`
-	BlocksCount int    `json:"blocks_count"` // Number of issues this blocks
+	ID          string              `json:"id"`
+	Title       string              `json:"title"`
+	Status      string              `json:"status"`
+	Priority    int                 `json:"priority"`
+	Depth       int                 `json:"depth"`      // 0 = target, 1 = direct blocker, 2 = blocker's blocker, etc.
+	IsRoot      bool                `json:"is_root"`    // True if this is the root blocker (has no open blockers)
+	Actionable  bool                `json:"actionable"` // True if this can be worked on (no open blockers)
+	Claimable   bool                `json:"claimable"`  // True if actionable and not withheld by not-ready labels
+	NotReady    bool                `json:"not_ready,omitempty"`
+	BlocksCount int                 `json:"blocks_count"` // Number of issues this blocks
+	Actions     *model.IssueActions `json:"actions,omitempty"`
 }
 
 // BlockerChainResult contains the full blocker chain analysis.
@@ -4267,7 +4268,7 @@ func (a *Analyzer) GetBlockerChain(issueID string) *BlockerChainResult {
 		IsRoot:      false,
 		Actionable:  isActionable(issueID),
 		Claimable:   a.IsCandidate(issueID) && readiness.Claimable(issueID, now),
-		NotReady:    readiness.IsNotReady(issueID),
+		NotReady:    !isClosedLikeStatus(issue.Status) && !isWithheldIssue(&issue) && readiness.IsNotReady(issueID),
 		BlocksCount: blocksCount(issueID),
 	}
 	result.Chain = append(result.Chain, targetEntry)
@@ -4339,7 +4340,7 @@ func (a *Analyzer) GetBlockerChain(issueID string) *BlockerChainResult {
 				IsRoot:      isRoot,
 				Actionable:  isActionable(id),
 				Claimable:   a.IsCandidate(id) && readiness.Claimable(id, now),
-				NotReady:    readiness.IsNotReady(id),
+				NotReady:    !isClosedLikeStatus(blocker.Status) && !isWithheldIssue(&blocker) && readiness.IsNotReady(id),
 				BlocksCount: blocksCount(id),
 			}
 			result.Chain = append(result.Chain, entry)

@@ -1457,11 +1457,45 @@ function checkProposedDependency(fromIdRaw, toIdRaw, opts = {}) {
 
 function extractTrackerCLIFromArgv(argv) {
   if (!Array.isArray(argv)) return '';
+  let sawEnv = false;
+  let sawFirstToken = false;
+  let envOptsEnded = false;
   for (let i = 0; i < argv.length; i++) {
     const tok = String(argv[i] || '').trim();
     if (!tok) continue;
-    if (i === 0 && /(^|[\\/])env(\.exe)?$/i.test(tok)) continue;
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) continue;
+    if (!sawFirstToken) {
+      sawFirstToken = true;
+      if (/(^|[\\/])env(\.exe)?$/i.test(tok)) {
+        sawEnv = true;
+        continue;
+      }
+    }
+    if (sawEnv && !envOptsEnded) {
+      if (tok === '--') {
+        envOptsEnded = true;
+        continue;
+      }
+      if (tok === '-i' || tok === '-0' || tok === '--ignore-environment' || tok === '--null') {
+        continue;
+      }
+      if (tok === '-u' || tok === '--unset' || tok === '-C' || tok === '--chdir') {
+        i++;
+        continue;
+      }
+      if (tok.startsWith('--unset=') || tok.startsWith('--chdir=')) {
+        continue;
+      }
+      if (tok === '-S' || tok === '--split-string') {
+        const splitArg = String(argv[i + 1] || '').trim();
+        if (splitArg) {
+          const nested = extractTrackerCLIFromArgv(['env', ...splitArg.split(/\s+/)]);
+          if (nested) return nested;
+        }
+        i++;
+        continue;
+      }
+    }
+    if (sawEnv && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) continue;
     if (/(^|[\\/])bd(\.exe)?$/i.test(tok)) return 'bd';
     if (/(^|[\\/])br(\.exe)?$/i.test(tok)) return 'br';
     break;
@@ -1477,6 +1511,8 @@ function resolveTrackerCLI(meta, triageData) {
   const pools = [
     Array.isArray(triageData?.recommendations) && triageData.recommendations.length > 0 ? triageData.recommendations : [],
     Array.isArray(triageData?.triage?.recommendations) && triageData.triage.recommendations.length > 0 ? triageData.triage.recommendations : [],
+    Array.isArray(triageData?.quick_ref?.top_picks) && triageData.quick_ref.top_picks.length > 0 ? triageData.quick_ref.top_picks : [],
+    Array.isArray(triageData?.triage?.quick_ref?.top_picks) && triageData.triage.quick_ref.top_picks.length > 0 ? triageData.triage.quick_ref.top_picks : [],
   ];
   for (const recs of pools) {
     for (const r of recs) {
@@ -1491,6 +1527,32 @@ function resolveTrackerCLI(meta, triageData) {
     }
   }
   return 'br';
+}
+
+async function writeClipboardText(value) {
+  const text = String(value ?? '');
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch (_) {
+      // Fall through to synchronous compatibility path when Clipboard API rejects.
+    }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    if (!document.execCommand('copy')) {
+      throw new Error('copy command rejected');
+    }
+  } finally {
+    ta.remove();
+  }
 }
 
 if (typeof window !== 'undefined') {
@@ -8974,6 +9036,10 @@ function beadsApp() {
           message: item?.message || item?.summary || item?.description || String(item?.type || 'Alert'),
           issue_id: issueIds[0] || null,
           issue_ids: issueIds,
+          suggested_action: item?.suggested_action || '',
+          action: item?.action || null,
+          action_command: item?.action_command || '',
+          delta: item?.delta ?? null,
           _idx: idx,
         };
       }).sort((a, b) => {
@@ -9067,11 +9133,17 @@ function beadsApp() {
         const message = String(raw.message || raw.summary || type).trim();
         if (!message) return;
         const suggestedAction = typeof raw.suggested_action === 'string' ? raw.suggested_action.trim() : '';
+        const actionCommand = typeof raw.action_command === 'string' ? raw.action_command.trim() : '';
+        const actionObj = raw.action && typeof raw.action === 'object' ? raw.action : null;
         const delta = raw.delta ?? null;
         const key = `${severity}\0${type}\0${message}`;
         if (seenByKey.has(key)) {
           const existing = seenByKey.get(key);
           if (!existing.suggested_action && suggestedAction) existing.suggested_action = suggestedAction;
+          if (!existing.action_command && actionCommand) {
+            existing.action_command = actionCommand;
+            existing.action = actionObj;
+          }
           if (existing.delta === null && delta !== null) existing.delta = delta;
           return;
         }
@@ -9081,6 +9153,8 @@ function beadsApp() {
           severity,
           message,
           suggested_action: suggestedAction,
+          action: actionObj,
+          action_command: actionCommand,
           delta,
           _idx: out.length,
         };
@@ -9130,24 +9204,16 @@ function beadsApp() {
     },
 
     async copySuggestionCommand(cmd) {
-      if (!cmd) return;
+      const text = String(cmd || '').trim();
+      if (!text) return false;
+      this.copiedCommandText = text;
       try {
-        if (navigator.clipboard && window.isSecureContext) {
-          await navigator.clipboard.writeText(cmd);
-        } else {
-          const ta = document.createElement('textarea');
-          ta.value = cmd;
-          ta.setAttribute('readonly', '');
-          ta.style.position = 'fixed';
-          ta.style.opacity = '0';
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand('copy');
-          ta.remove();
-        }
-        showToast('Copied command: ' + cmd, 'success');
+        await writeClipboardText(text);
+        showToast('Copied command: ' + text, 'success');
+        return true;
       } catch {
         showToast('Could not copy command', 'warning');
+        return false;
       }
     },
 
@@ -9412,23 +9478,32 @@ function beadsApp() {
       return Array.isArray(raw) ? raw : [];
     },
 
-    getIssueActionCommands(issueId, issueStatus = null) {
-      if (!issueId || this.isHistoricalSnapshot()) return null;
-      const pools = [
-        this.getTriageRecommendations(),
-        Array.isArray(this.triageData?.quick_ref?.top_picks) ? this.triageData.quick_ref.top_picks : [],
-        Array.isArray(this.triageData?.triage?.quick_ref?.top_picks) ? this.triageData.triage.quick_ref.top_picks : [],
-      ];
-      let actions = null;
-      for (const pool of pools) {
-        const rec = pool.find(r => r && r.id === issueId && r.actions);
-        if (rec) {
-          actions = rec.actions;
-          break;
+    getRoutedAlertCommand(al) {
+      if (!al || typeof al !== 'object' || this.isHistoricalSnapshot()) return '';
+      const raw = typeof al.action_command === 'string' ? al.action_command.trim() : '';
+      if (!raw) return '';
+      const t = String(al.type || '').toLowerCase();
+      if (t === 'stale_issue' || t === 'abandoned_claim') {
+        const isWorkspace = this.meta?.source_kind === 'workspace' || this.triageData?.source_kind === 'workspace';
+        if (isWorkspace) {
+          const hasWd = Boolean(al.action && typeof al.action.working_directory === 'string' && al.action.working_directory.trim());
+          if (!hasWd && !/^cd\s+--\s+/.test(raw)) return '';
         }
+        return raw;
       }
-      if (!actions) return null;
-      const statusOkForClaim = !issueStatus || this.isActiveNodeStatus(issueStatus);
+      return this.getRoutedActionCommand(raw, al.action);
+    },
+
+    resolveActionsForDisplay(actions, issueStatus = null, readiness = null) {
+      if (!actions || this.isHistoricalSnapshot()) return null;
+      const readinessOkForClaim = !readiness || (
+        !readiness.not_ready &&
+        !readiness.notReady &&
+        !readiness.is_blocked &&
+        !readiness.isBlocked &&
+        readiness.claimable !== false
+      );
+      const statusOkForClaim = (!issueStatus || this.isActiveNodeStatus(issueStatus)) && readinessOkForClaim;
       const claimShell = statusOkForClaim
         ? this.getRoutedActionCommand(actions.claim?.shell, actions.claim)
         : '';
@@ -9443,12 +9518,40 @@ function beadsApp() {
       return out;
     },
 
+    getIssueActionCommands(issueId, issueStatus = null) {
+      if (!issueId || this.isHistoricalSnapshot()) return null;
+      const pools = [
+        this.getTriageRecommendations(),
+        Array.isArray(this.triageData?.quick_ref?.top_picks) ? this.triageData.quick_ref.top_picks : [],
+        Array.isArray(this.triageData?.triage?.quick_ref?.top_picks) ? this.triageData.triage.quick_ref.top_picks : [],
+      ];
+      for (const group of this.getTriageRecommendationsByTrack()) {
+        if (Array.isArray(group?.recommendations) && group.recommendations.length > 0) {
+          pools.push(group.recommendations);
+        }
+      }
+      for (const group of this.getTriageRecommendationsByLabel()) {
+        if (Array.isArray(group?.recommendations) && group.recommendations.length > 0) {
+          pools.push(group.recommendations);
+        }
+      }
+      let actions = null;
+      for (const pool of pools) {
+        const rec = pool.find(r => r && r.id === issueId && r.actions);
+        if (rec) {
+          actions = rec.actions;
+          break;
+        }
+      }
+      return this.resolveActionsForDisplay(actions, issueStatus);
+    },
+
     async copyShellCommand(cmd, toastMsg = 'Command copied') {
       const text = String(cmd || '').trim();
       if (!text) return false;
       this.copiedCommandText = text;
       try {
-        await navigator.clipboard.writeText(text);
+        await writeClipboardText(text);
         showToast(toastMsg || 'Command copied', 'info');
         return true;
       } catch {

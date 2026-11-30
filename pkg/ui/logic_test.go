@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"encoding/csv"
 	"encoding/json"
@@ -13481,6 +13482,374 @@ func TestPass33_And_Wave39_TUI(t *testing.T) {
 		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 		if m.focused != focusList || m.isSprintView {
 			t.Fatalf("W39-6 2nd Esc in Sprint should exit to focusList, got focused=%v isSprint=%v", m.focused, m.isSprintView)
+		}
+	})
+}
+
+func TestPass35_And_Wave40_TUI(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	mkOrigin := func(localID string) *model.IssueOrigin {
+		return &model.IssueOrigin{
+			Tracker:          "br",
+			Database:         "/repo/.beads/beads.db",
+			Executable:       "/usr/local/bin/br",
+			WorkingDirectory: "/repo",
+			TrackerDirectory: "/repo/.beads",
+			LocalID:          localID,
+			SupportsClaim:    true,
+		}
+	}
+
+	t.Run("P35_A1_2_And_A1_3_GroupedRecipeBatchAndPhase2Telemetry", func(t *testing.T) {
+		issues := []model.Issue{
+			{ID: "G-1", Title: "Alpha root", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeFeature, CreatedAt: now.AddDate(0, 0, -5), UpdatedAt: now, Origin: mkOrigin("G-1")},
+			{ID: "G-2", Title: "Beta leaf", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeBug, CreatedAt: now.AddDate(0, 0, -4), UpdatedAt: now,
+				Dependencies: []*model.Dependency{{IssueID: "G-2", DependsOnID: "G-1", Type: model.DepBlocks}}, Origin: mkOrigin("G-2")},
+			{ID: "G-3", Title: "Gamma closed", Status: model.StatusClosed, Priority: 2, IssueType: model.TypeTask, CreatedAt: now.AddDate(0, 0, -3), UpdatedAt: now, Origin: mkOrigin("G-3")},
+		}
+		groupedRec := &recipe.Recipe{
+			Name: "grouped-test",
+			View: recipe.ViewConfig{GroupBy: "priority"},
+		}
+		m := NewModel(copyIssues(issues), groupedRec, "", ReadinessScope{Authority: model.NewReadinessIndex(issues), ReferenceNow: now})
+		m.width = 120
+		m.height = 40
+		m.setActiveRecipe(groupedRec)
+		m.applyRecipe(groupedRec)
+		if !m.recipeGroupingActive() || len(m.recipeListItems) == 0 {
+			t.Fatalf("expected active grouped recipe items")
+		}
+		// Add G-2 to Batch What-If, then collapse its group header ("P2") and verify syncListWhatIfBatch preserves G-2!
+		m.listWhatIfBatchIDs = []string{"G-2"}
+		m.listWhatIfBatchSet = map[string]bool{"G-2": true}
+		m.recipeCollapsed["P2"] = true
+		m.setListItems(m.recipeListItems)
+		m.syncListWhatIfBatch()
+		if !m.listWhatIfBatchSet["G-2"] {
+			t.Fatalf("P35-A1-2 regression: collapsed grouped-recipe member G-2 was pruned from Batch What-If")
+		}
+		// P35-A1-3: Phase 2 refresh must update collapsed items in m.recipeListItems across ALL sort modes (SortDefault).
+		// Clear G-2's telemetry first, then run refreshListItemsPhase2() and assert G-2 was updated (non-vacuous!).
+		for idx, it := range m.recipeListItems {
+			if ii, ok := it.(IssueItem); ok && ii.Issue.ID == "G-2" {
+				ii.GraphScore = 0
+				ii.HasETA = false
+				ii.HasRisk = false
+				m.recipeListItems[idx] = ii
+			}
+		}
+		m.sortMode = SortDefault
+		m.refreshListItemsPhase2()
+		foundCollapsed := false
+		for _, it := range m.recipeListItems {
+			if ii, ok := it.(IssueItem); ok && ii.Issue.ID == "G-2" {
+				foundCollapsed = true
+				if !ii.HasETA && !ii.HasRisk && ii.GraphScore == 0 {
+					t.Fatalf("P35-A1-3 expected Phase 2 refresh to stamp telemetry on collapsed G-2, got score=%v eta=%v risk=%v", ii.GraphScore, ii.HasETA, ii.HasRisk)
+				}
+			}
+			if ii, ok := it.(IssueItem); ok && ii.Issue.ID == "G-1" && ii.GraphScore == 0 {
+				t.Fatalf("P35-A1-3 expected Phase 2 refresh to stamp GraphScore on grouped item G-1")
+			}
+		}
+		if !foundCollapsed {
+			t.Fatalf("expected G-2 in m.recipeListItems")
+		}
+
+		// P35-A1-2: Sprint view exit (Esc) must prune out-of-filter batch IDs via syncListWhatIfBatch().
+		m.setActiveRecipe(nil)
+		m.currentFilter = "open"
+		m.applyFilter()
+		m.sprints = []model.Sprint{{ID: "sp-1", Name: "Sprint 1", StartDate: now.AddDate(0, 0, -2), EndDate: now.AddDate(0, 0, 5), BeadIDs: []string{"G-1", "G-3"}}}
+		m.openSprintView()
+		m.listWhatIfBatchIDs = []string{"G-1", "G-3"} // G-3 is closed -> hidden by "open" list filter!
+		m.listWhatIfBatchSet = map[string]bool{"G-1": true, "G-3": true}
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
+		if m.isSprintView {
+			t.Fatalf("expected 'q' to exit sprint view")
+		}
+		if m.listWhatIfBatchSet["G-3"] || !m.listWhatIfBatchSet["G-1"] {
+			t.Fatalf("P35-A1-2 exiting Sprint view must prune hidden G-3 while keeping visible G-1, got %v", m.listWhatIfBatchIDs)
+		}
+	})
+
+	t.Run("P35_A2_3_NarrowDelegateShedsTelemetryBadges", func(t *testing.T) {
+		iss := model.Issue{ID: "LONG-ISSUE-ID-1234567890", Title: "Important narrow terminal title", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeTask, CreatedAt: now}
+		m := NewModel([]model.Issue{iss}, nil, "", ReadinessScope{ReferenceNow: now})
+		m.list.SetSize(72, 20)
+		d := IssueDelegate{
+			Theme:        m.theme,
+			ReferenceNow: now,
+			SortMode:     SortRisk,
+			RiskByID:     map[string]analysis.RiskSignals{iss.ID: {CompositeRisk: 0.85}},
+			Columns:      []string{"id", "status", "priority", "title"},
+		}
+		var buf bytes.Buffer
+		item := IssueItem{Issue: iss, HasRisk: true, RiskScore: 0.85, HasETA: true, ETADays: 3.5}
+		d.Render(&buf, m.list, 0, item)
+		plain := ansi.Strip(buf.String())
+		if !strings.Contains(plain, "Important") {
+			t.Fatalf("P35-A2-3 narrow configured row clipped title:\n%q", plain)
+		}
+	})
+
+	t.Run("W40_1_AlertsPanelPrefersVerifiedActionCommand", func(t *testing.T) {
+		iss := model.Issue{ID: "AL-1", Title: "Core blocker", Status: model.StatusOpen, Priority: 3, IssueType: model.TypeTask, CreatedAt: now, UpdatedAt: now, Origin: mkOrigin("AL-1")}
+		m := NewModel([]model.Issue{iss}, nil, "/repo/.beads/beads.db", ReadinessScope{ReferenceNow: now})
+		m.width = 120
+		m.height = 40
+		prioCmd, _ := iss.MutationAction(model.MutationSetPriority, nil, "1")
+		showCmd := iss.Actions(false).Show
+		m.alerts = []drift.Alert{
+			{Type: drift.AlertPriorityMismatch, Severity: drift.SeverityWarning, IssueID: "AL-1", Message: "P3 -> P1", SuggestedAction: "Set P1", Action: prioCmd, ActionCommand: prioCmd.Shell},
+			{Type: drift.AlertStaleIssue, Severity: drift.SeverityWarning, IssueID: "AL-1", Message: "Stale", SuggestedAction: "Review", Action: showCmd, ActionCommand: showCmd.Shell},
+		}
+		m.recomputeVisibleAlertCounts()
+		m.showAlertsPanel = true
+		m.alertsTab = 0
+		m.alertsCursor = 0
+
+		gotCmd, label, ok := m.alertCopyCommand(m.alerts[0])
+		if !ok || gotCmd != prioCmd.Shell || !strings.Contains(label, "alert command") {
+			t.Fatalf("W40-1 expected verified ActionCommand %q, got ok=%v cmd=%q label=%q", prioCmd.Shell, ok, gotCmd, label)
+		}
+		// A36-P2-6: Tab 0 renders the copyable command explicitly ('Cmd (c to copy):').
+		panelOut := ansi.Strip(m.renderAlertsPanel())
+		if !strings.Contains(panelOut, "Cmd (c to copy):") {
+			t.Fatalf("A36-P2-6 Alerts panel tab 0 must render verified command line before c/y copies it:\n%s", panelOut)
+		}
+		// Provisional authority withholds mutating priority_mismatch alert, while keeping read-only stale_issue show!
+		m.authorityIncomplete = true
+		if _, _, okMut := m.alertCopyCommand(m.alerts[0]); okMut {
+			t.Fatalf("W40-1 provisional source must withhold mutating alert ActionCommand")
+		}
+		if gotShow, _, okShow := m.alertCopyCommand(m.alerts[1]); !okShow || gotShow != showCmd.Shell {
+			t.Fatalf("W40-1 provisional live source should keep read-only show alert command, got ok=%v cmd=%q", okShow, gotShow)
+		}
+		// Time-Travel mode withholds ALL alert commands (even read-only show).
+		m.authorityIncomplete = false
+		m.timeTravelMode = true
+		if _, _, okHist := m.alertCopyCommand(m.alerts[1]); okHist {
+			t.Fatalf("W40-1 time-travel mode must withhold all alert commands")
+		}
+	})
+
+	t.Run("W40_2_UniversalYVerifiedTrackerCommandAcrossViews", func(t *testing.T) {
+		clipOut := filepath.Join(t.TempDir(), "clip.txt")
+		fakeBin := t.TempDir()
+		if err := os.WriteFile(filepath.Join(fakeBin, "xclip"), []byte("#!/usr/bin/env bash\ncat > \""+clipOut+"\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("DISPLAY", ":99")
+		t.Setenv("WAYLAND_DISPLAY", "")
+		t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		issues := []model.Issue{
+			{ID: "ACT-1", Title: "Actionable claimable root", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeTask, Labels: []string{"api"}, CreatedAt: now, UpdatedAt: now, Origin: mkOrigin("ACT-1")},
+			{ID: "ACT-2", Title: "Blocked dependent", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeTask, Labels: []string{"web"}, CreatedAt: now, UpdatedAt: now,
+				Dependencies: []*model.Dependency{
+					{IssueID: "ACT-2", DependsOnID: "ACT-1", Type: model.DepBlocks},
+				}, Origin: mkOrigin("ACT-2")},
+		}
+		m := NewModel(copyIssues(issues), nil, "/repo/.beads/beads.db", ReadinessScope{Authority: model.NewReadinessIndex(issues), ReferenceNow: now})
+		m.width = 140
+		m.height = 40
+		m.sprints = []model.Sprint{{ID: "sp-y", Name: "Sprint Y", StartDate: now.AddDate(0, 0, -1), EndDate: now.AddDate(0, 0, 5), BeadIDs: []string{"ACT-1"}}}
+		m.applyFilter()
+
+		checkViewY := func(name string, f focus, wantSubstr string) {
+			t.Helper()
+			m.focused = f
+			m.statusMsg = ""
+			prevClip := m.clipboardRequestID
+			_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("Y")})
+			if cmd == nil || m.clipboardRequestID != prevClip+1 {
+				t.Fatalf("W40-2 view %s: pressing 'Y' did not copy verified tracker command (cmd=%v status=%q)", name, cmd != nil, m.statusMsg)
+			}
+			msg := cmd()
+			cs, ok := msg.(clipboardStatusMsg)
+			if !ok || cs.err != nil {
+				t.Fatalf("W40-2 view %s: unexpected clipboard msg %#v", name, msg)
+			}
+			copiedRaw, _ := os.ReadFile(clipOut)
+			copied := string(copiedRaw)
+			if !strings.Contains(copied, wantSubstr) {
+				t.Fatalf("W40-2 view %s: copied command %q missing %q (status=%q)", name, copied, wantSubstr, cs.success)
+			}
+		}
+		checkViewY("list", focusList, "'--claim' '--' 'ACT-1'")
+		checkViewY("detail", focusDetail, "'--claim' '--' 'ACT-1'")
+		m.focused = focusList
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
+		checkViewY("actionable", focusActionable, "'--claim' '--' 'ACT-1'")
+		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("b")})
+		checkViewY("board", focusBoard, "'--claim' '--' 'ACT-1'")
+		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
+		checkViewY("tree", focusTree, "'--claim' '--' 'ACT-1'")
+		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("g")})
+		checkViewY("graph", focusGraph, "'--claim' '--' 'ACT-1'")
+		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		m.openSprintView()
+		checkViewY("sprint", focusSprint, "'--claim' '--' 'ACT-1'")
+		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("i")})
+		// A36-P1-4: Toggling heatmap ON in PanelPriority and switching to PanelKeystones must NOT break 'Y'!
+		m.insightsPanel.showHeatmap = true
+		m.insightsPanel.heatmapDrill = false
+		m.insightsPanel.focusedPanel = PanelKeystones
+		checkViewY("insights_keystones_with_heatmap_flag", focusInsights, "'--claim' '--' 'ACT-1'")
+		m.insightsPanel.showHeatmap = false
+		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+		// A36-P2-7: FlowMatrix with closed drilldown & stale drilldownIssues must NOT copy; open drilldown MUST copy!
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("f")})
+		m.flowDetailID = ""
+		m.flowMatrix.drilldownIssues = []model.Issue{issues[0]}
+		m.flowMatrix.drilldownCursor = 0
+		m.flowMatrix.showDrilldown = false
+		m.flowMatrix.focusPanel = 0
+		m.focused = focusFlowMatrix
+		if _, staleCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("Y")}); staleCmd != nil {
+			t.Fatalf("A36-P2-7 FlowMatrix with closed drilldown must not copy stale drilldown issue")
+		}
+		m.flowMatrix.showDrilldown = true
+		checkViewY("flow_drilldown", focusFlowMatrix, "'--claim' '--' 'ACT-1'")
+		m.flowMatrix.showDrilldown = false
+		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+		// History view with loaded report targeting ACT-1.
+		m.historyReportDataGeneration = m.semanticDataGeneration
+		m.historyView.SetReportAndIssues(&correlation.HistoryReport{
+			Histories: map[string]correlation.BeadHistory{
+				"ACT-1": {
+					BeadID: "ACT-1", Title: "Actionable claimable root", Status: "open",
+					Commits: []correlation.CorrelatedCommit{{SHA: "abc1234567890", ShortSHA: "abc1234", Message: "feat: ACT-1", Timestamp: now}},
+				},
+			},
+		}, m.issues)
+		m.isHistoryView = true
+		checkViewY("history", focusHistory, "'--claim' '--' 'ACT-1'")
+		m.isHistoryView = false
+
+		// Negative control: read-only / time-travel mode must withhold 'Y'.
+		m.focused = focusList
+		m.timeTravelMode = true
+		m.statusMsg = ""
+		_, blockedCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("Y")})
+		if blockedCmd != nil || !strings.Contains(strings.ToLower(m.statusMsg), "disabled") {
+			t.Fatalf("W40-2 time-travel must block 'Y', got cmd=%v status=%q", blockedCmd != nil, m.statusMsg)
+		}
+	})
+
+	t.Run("W40_5_NotReadyLabelsSurviveReloadAndBadgeAllViews", func(t *testing.T) {
+		t.Setenv("BV_ROBOT_NOT_READY_LABELS", "wip")
+		issues := []model.Issue{
+			{ID: "NR-ROOT", Title: "Draft spec root", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeTask, Labels: []string{"wip"}, CreatedAt: now, UpdatedAt: now, Origin: mkOrigin("NR-ROOT")},
+			{ID: "NR-DEP", Title: "Blocked child", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeTask, CreatedAt: now, UpdatedAt: now,
+				Dependencies: []*model.Dependency{{IssueID: "NR-DEP", DependsOnID: "NR-ROOT", Type: model.DepBlocks}}, Origin: mkOrigin("NR-DEP")},
+			{ID: "TPL-NR", Title: "Template with wip label", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeTask, IsTemplate: true, Labels: []string{"wip"}, CreatedAt: now, UpdatedAt: now, Origin: mkOrigin("TPL-NR")},
+		}
+		// 1. Even if caller supplies a bare ReadinessIndex, NewModel + NewSnapshotBuilder apply BV_ROBOT_NOT_READY_LABELS!
+		m := NewModel(copyIssues(issues), nil, "/repo/.beads/beads.db", ReadinessScope{Authority: model.NewReadinessIndex(issues), ReferenceNow: now})
+		m.width = 140
+		m.height = 40
+		if !m.exportReadiness().IsNotReady("NR-ROOT") || m.exportReadiness().Claimable("NR-ROOT", now) {
+			t.Fatalf("W40-5 NewModel ReadinessIndex lost BV_ROBOT_NOT_READY_LABELS")
+		}
+		sb := NewSnapshotBuilder(copyIssues(issues), model.NewReadinessIndex(issues))
+		if !sb.analyzer.Readiness().IsNotReady("NR-ROOT") {
+			t.Fatalf("W40-5 NewSnapshotBuilder lost BV_ROBOT_NOT_READY_LABELS on reload")
+		}
+
+		// 2. Detail Pane shows [not-ready] on NR-ROOT, hides it on template TPL-NR, and says 'not-ready' on NR-DEP's root blocker!
+		selectID := func(id string) int {
+			for idx, raw := range m.list.Items() {
+				if ii, ok := raw.(IssueItem); ok && ii.Issue.ID == id {
+					m.list.Select(idx)
+					return idx
+				}
+			}
+			t.Fatalf("missing list item %s", id)
+			return -1
+		}
+		nrIdx := selectID("NR-ROOT")
+		m.updateViewportContent()
+		detailNR := ansi.Strip(m.viewport.View())
+		if !strings.Contains(detailNR, "[not-ready]") {
+			t.Fatalf("W40-5 Detail pane missing [not-ready] for NR-ROOT:\n%s", detailNR)
+		}
+		selectID("TPL-NR")
+		m.updateViewportContent()
+		if strings.Contains(ansi.Strip(m.viewport.View()), "[not-ready]") {
+			t.Fatalf("A36-P2-10 Detail pane must not render [not-ready] for template TPL-NR")
+		}
+		selectID("NR-DEP")
+		m.updateViewportContent()
+		detailDep := ansi.Strip(m.viewport.View())
+		if !strings.Contains(detailDep, "not-ready") || strings.Contains(detailDep, "actionable now") {
+			t.Fatalf("W40-5 Detail pane root blocker must say 'not-ready' (not 'actionable now'):\n%s", detailDep)
+		}
+
+		// 3. Main List delegate renders [not-ready] for NR-ROOT.
+		m.updateListDelegate()
+		var listBuf bytes.Buffer
+		m.list.SetSize(120, 20)
+		if item0, ok := m.list.Items()[nrIdx].(IssueItem); ok {
+			IssueDelegate{Theme: m.theme, ReferenceNow: now, Readiness: m.exportReadiness()}.Render(&listBuf, m.list, nrIdx, item0)
+		}
+		if !strings.Contains(ansi.Strip(listBuf.String()), "[not-ready]") {
+			t.Fatalf("W40-5 Main List delegate missing [not-ready]: %q", ansi.Strip(listBuf.String()))
+		}
+
+		// 4. Board card & Board detail root blocker render [not-ready] / not-ready (never 'actionable now').
+		boardCard := ansi.Strip(m.board.renderCard(issues[0], 44, false, 0, 0))
+		if !strings.Contains(boardCard, "[not-ready]") {
+			t.Fatalf("W40-5 Board card missing [not-ready]:\n%s", boardCard)
+		}
+		m.board.SetAnalyzer(m.analyzer)
+		if !m.board.SelectIssueByID("NR-DEP") {
+			t.Fatalf("expected NR-DEP on board")
+		}
+		m.board.ShowDetail()
+		boardDet := ansi.Strip(m.board.renderDetailPanel(80, 30))
+		if !strings.Contains(boardDet, "not-ready") || strings.Contains(boardDet, "actionable now") {
+			t.Fatalf("W40-5 Board detail root blocker must say 'not-ready':\n%s", boardDet)
+		}
+
+		// 5. Tree row renders [not-ready].
+		m.tree.SetSize(120, 20)
+		m.tree.Build(m.issues)
+		m.tree.SetTelemetry(m.analyzer, m.analysis, nil)
+		treeOut := ansi.Strip(m.tree.View())
+		if !strings.Contains(treeOut, "[not-ready]") {
+			t.Fatalf("W40-5 Tree view missing [not-ready]:\n%s", treeOut)
+		}
+
+		// 6. Graph detail renders [not-ready] on NR-ROOT (truncated on narrow width 45, A36-P2-8) AND on NR-DEP's Start Here root blocker!
+		m.graphView.SetAnalyzer(m.analyzer, m.analysisReferenceTime)
+		graphDetNR := ansi.Strip(m.graphView.renderMetricsPanel("NR-ROOT", 80, m.theme))
+		if !strings.Contains(graphDetNR, "[not-ready]") {
+			t.Fatalf("W40-5 Graph detail missing [not-ready] for NR-ROOT:\n%s", graphDetNR)
+		}
+		graphDetNarrow := ansi.Strip(m.graphView.renderMetricsPanel("NR-ROOT", 45, m.theme))
+		for _, line := range strings.Split(graphDetNarrow, "\n") {
+			if strings.Contains(line, "Readiness:") && lipgloss.Width(line) > 45 {
+				t.Fatalf("A36-P2-8 Graph detail narrow [not-ready] line overflowed 45 cols (w=%d): %q", lipgloss.Width(line), line)
+			}
+		}
+		graphDetDep := ansi.Strip(m.graphView.renderMetricsPanel("NR-DEP", 80, m.theme))
+		if !strings.Contains(graphDetDep, "NR-ROOT [not-ready]") || strings.Contains(graphDetDep, "NR-ROOT ✓") {
+			t.Fatalf("W40-5 Graph Start Here root blocker must show 'NR-ROOT [not-ready]' (not '✓'):\n%s", graphDetDep)
+		}
+
+		// 7. Sprint dashboard renders not-ready badge on NR-ROOT (A35-P2-2 + W40-5).
+		m.sprints = []model.Sprint{{ID: "sp-nr", Name: "Sprint NR", StartDate: now.AddDate(0, 0, -1), EndDate: now.AddDate(0, 0, 5), BeadIDs: []string{"NR-ROOT", "NR-DEP"}}}
+		m.openSprintView()
+		if !strings.Contains(ansi.Strip(m.sprintViewText), "not-ready") {
+			t.Fatalf("W40-5 / A35-P2-2 Sprint dashboard missing not-ready badge:\n%s", ansi.Strip(m.sprintViewText))
 		}
 	})
 }

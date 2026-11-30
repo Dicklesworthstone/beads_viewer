@@ -1503,7 +1503,12 @@ func (t *TreeModel) renderNode(node *IssueTreeNode, isSelected bool) string {
 	graphSeg := ""
 	etaSeg := ""
 	riskSeg := ""
+	notReadySeg := ""
 	if !isClosedLikeStatus(issue.Status) && issue.Status != model.StatusTombstone {
+		if !issue.IsTemplate && !issue.Pinned && issue.Status != model.StatusPinned && !issue.Ephemeral &&
+			t.analyzer != nil && t.analyzer.Readiness() != nil && t.analyzer.Readiness().IsNotReady(issue.ID) {
+			notReadySeg = " " + r.NewStyle().Foreground(t.theme.Muted).Render("[not-ready]")
+		}
 		if !issue.IsTemplate && !issue.Pinned && issue.Status != model.StatusPinned && t.riskByID != nil {
 			if sig, ok := t.riskByID[issue.ID]; ok && sig.CompositeRisk >= 0.50 {
 				riskColor := t.theme.InProgress
@@ -1549,7 +1554,7 @@ func (t *TreeModel) renderNode(node *IssueTreeNode, isSelected bool) string {
 		}
 		buildParts := func() (string, string, int) {
 			lp := leftBase + repoSeg
-			rp := rollupSeg + prioHintSeg + riskSeg + graphSeg + etaSeg + statusPart
+			rp := rollupSeg + prioHintSeg + notReadySeg + riskSeg + graphSeg + etaSeg + statusPart
 			return lp, rp, availRowWidth - lipgloss.Width(lp) - lipgloss.Width(rp)
 		}
 		leftPart, rightPart, maxTitleLen := buildParts()
@@ -1560,6 +1565,10 @@ func (t *TreeModel) renderNode(node *IssueTreeNode, isSelected bool) string {
 		}
 		if maxTitleLen < 12 && riskSeg != "" {
 			riskSeg = ""
+			leftPart, rightPart, maxTitleLen = buildParts()
+		}
+		if maxTitleLen < 12 && notReadySeg != "" {
+			notReadySeg = ""
 			leftPart, rightPart, maxTitleLen = buildParts()
 		}
 		if maxTitleLen < 12 && graphSeg != "" {

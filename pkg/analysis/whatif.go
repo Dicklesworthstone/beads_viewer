@@ -267,20 +267,26 @@ type WhatIfEntry struct {
 
 // WhatIfResult represents the single-issue completion simulation result for --robot-whatif.
 type WhatIfResult struct {
-	IssueID  string      `json:"issue_id"`
-	Title    string      `json:"title"`
-	Status   string      `json:"status"`
-	Priority int         `json:"priority"`
-	Delta    WhatIfDelta `json:"delta"`
+	IssueID   string              `json:"issue_id"`
+	Title     string              `json:"title"`
+	Status    string              `json:"status"`
+	Priority  int                 `json:"priority"`
+	Claimable bool                `json:"claimable"`
+	NotReady  bool                `json:"not_ready,omitempty"`
+	Actions   *model.IssueActions `json:"actions,omitempty"`
+	Delta     WhatIfDelta         `json:"delta"`
 }
 
 // WhatIfBatchItem summarizes one input issue in a multi-issue batch what-if simulation (W31-2).
 type WhatIfBatchItem struct {
-	IssueID       string `json:"issue_id"`
-	Title         string `json:"title"`
-	Status        string `json:"status"`
-	Priority      int    `json:"priority"`
-	AlreadyClosed bool   `json:"already_closed,omitempty"`
+	IssueID       string              `json:"issue_id"`
+	Title         string              `json:"title"`
+	Status        string              `json:"status"`
+	Priority      int                 `json:"priority"`
+	AlreadyClosed bool                `json:"already_closed,omitempty"`
+	Claimable     bool                `json:"claimable"`
+	NotReady      bool                `json:"not_ready,omitempty"`
+	Actions       *model.IssueActions `json:"actions,omitempty"`
 }
 
 // WhatIfBatchResult represents the joint completion simulation result for multiple issues (W31-2).

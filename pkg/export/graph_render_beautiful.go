@@ -1672,6 +1672,7 @@ function populatePanelContent(prefix, node) {
     addBadge('', 'P' + node.priority);
     if (isActiveNodeStatus(node.status) && node.is_articulation) addBadge('badge-articulation', 'Cut Vertex');
     if (node.slack_available !== false && isActiveNodeStatus(node.status) && node.slack === 0) addBadge('badge-critical', 'Critical Path');
+    if (isActiveNodeStatus(node.status) && node.not_ready) addBadge('badge-type', '[not-ready]');
     if (node.diff_status) {
         const diffLabels = { added: '+ Added', closed: '✓ Closed', reopened: '↺ Reopened', modified: '~ Modified' };
         let diffText = diffLabels[node.diff_status] || ('Δ ' + node.diff_status);
@@ -1712,10 +1713,20 @@ function populatePanelContent(prefix, node) {
 
     // Metadata
     const metaEl = document.getElementById(prefix + 'meta');
-    metaEl.innerHTML = '';
+    metaEl.replaceChildren();
     const addMeta = (label, value) => {
         if (!value) return;
-        metaEl.innerHTML += '<div class="hover-meta-item"><span class="hover-meta-label">' + escapeHTML(label) + '</span><span class="hover-meta-value">' + escapeHTML(value) + '</span></div>';
+        const item = document.createElement('div');
+        item.className = 'hover-meta-item';
+        const lblEl = document.createElement('span');
+        lblEl.className = 'hover-meta-label';
+        lblEl.textContent = String(label);
+        const valEl = document.createElement('span');
+        valEl.className = 'hover-meta-value';
+        valEl.textContent = String(value);
+        item.appendChild(lblEl);
+        item.appendChild(valEl);
+        metaEl.appendChild(item);
     };
     const formatEstimate = (mins) => {
         const m = Number(mins);
@@ -1739,7 +1750,35 @@ function populatePanelContent(prefix, node) {
     if (isActiveNodeStatus(node.status) && node.suggested_priority != null && node.suggested_priority !== node.priority) {
         const arrow = node.priority_direction === 'increase' ? '↑ ' : '↓ ';
         const reasonPart = node.priority_reason ? (' · ' + node.priority_reason) : '';
-        addMeta('Priority Hint', arrow + 'P' + node.priority + ' → P' + node.suggested_priority + reasonPart);
+        const prioItem = document.createElement('div');
+        prioItem.className = 'hover-meta-item';
+        prioItem.style.gridColumn = '1 / -1';
+        const prioLbl = document.createElement('span');
+        prioLbl.className = 'hover-meta-label';
+        prioLbl.textContent = 'Priority Hint';
+        const prioRow = document.createElement('div');
+        prioRow.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:2px;';
+        const prioVal = document.createElement('span');
+        prioVal.className = 'hover-meta-value';
+        prioVal.textContent = arrow + 'P' + node.priority + ' → P' + node.suggested_priority + reasonPart;
+        prioRow.appendChild(prioVal);
+        const prioCmd = getStandalonePriorityActionCommand(node);
+        if (prioCmd) {
+            const prioBtn = document.createElement('button');
+            prioBtn.type = 'button';
+            prioBtn.setAttribute('data-standalone-priority-cmd', prioCmd);
+            prioBtn.textContent = '📋 Fix Prio';
+            prioBtn.title = prioCmd;
+            prioBtn.style.cssText = 'background:rgba(255,184,108,0.16);color:var(--orange);border:1px solid rgba(255,184,108,0.45);border-radius:6px;padding:2px 7px;font-size:11px;cursor:pointer;';
+            prioBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                copyContextField(prioCmd, 'Priority command');
+            });
+            prioRow.appendChild(prioBtn);
+        }
+        prioItem.appendChild(prioLbl);
+        prioItem.appendChild(prioRow);
+        metaEl.appendChild(prioItem);
     }
     addMeta('Created By', node.created_by);
     addMeta('Created', node.created_at);
@@ -1753,8 +1792,8 @@ function populatePanelContent(prefix, node) {
     if (node.commit_count > 0) addMeta('Commits', String(node.commit_count));
     if (DATA.git_range) addMeta('Git Range', DATA.git_range);
 
-    // Verified tracker action buttons (claim / show) from embedded triage payload
-    const nodeActions = getStandaloneIssueActions(node.id, node.status);
+    // Verified tracker action buttons (claim / show) from node actions or embedded triage payload (W40-3)
+    const nodeActions = getStandaloneIssueActions(node, node.status);
     if (nodeActions) {
         const actionItem = document.createElement('div');
         actionItem.className = 'hover-meta-item';
@@ -1811,9 +1850,11 @@ function populatePanelContent(prefix, node) {
             }
             const chips = rbInfo.roots.slice(0, 8).map(r => {
                 const depthSuffix = r.depth > 1 ? (' · d' + r.depth) : '';
-                const actPrefix = r.actionable ? '▶ ' : '';
-                const titleAttr = escapeHTML((r.title || r.id) + ' (P' + (r.priority ?? 2) + ', ' + (r.actionable ? 'actionable' : r.status) + ')');
-                return '<span class="hover-dep-chip" data-id="' + escapeHTML(r.id) + '" title="' + titleAttr + '">' + actPrefix + escapeHTML(r.id) + escapeHTML(depthSuffix) + '</span>';
+                const nrSuffix = r.notReady ? ' [not-ready]' : '';
+                const actPrefix = (r.actionable && !r.notReady) ? '▶ ' : '';
+                const stateLabel = r.notReady ? 'not-ready' : (r.actionable ? 'actionable' : r.status);
+                const titleAttr = escapeHTML((r.title || r.id) + ' (P' + (r.priority ?? 2) + ', ' + stateLabel + ')');
+                return '<span class="hover-dep-chip" data-id="' + escapeHTML(r.id) + '" title="' + titleAttr + '">' + actPrefix + escapeHTML(r.id) + escapeHTML(depthSuffix) + escapeHTML(nrSuffix) + '</span>';
             });
             if (rbInfo.hasCycle) {
                 chips.push('<span class="badge badge-blocked" title="Dependency cycle prevents full unblocking">⚠ cycle</span>');
@@ -2603,6 +2644,7 @@ function computeStandaloneRootBlockers(targetId) {
                     priority: typeof n?.priority === 'number' ? n.priority : 2,
                     depth: d,
                     actionable: isWhatIfUnlockableNode(n),
+                    notReady: Boolean(n?.not_ready),
                 });
             }
         } else {
@@ -2642,6 +2684,7 @@ function computeStandaloneRootBlockers(targetId) {
         }
     }
     roots.sort((a, b) =>
+        (Number(b.actionable && !b.notReady) - Number(a.actionable && !a.notReady)) ||
         (Number(b.actionable) - Number(a.actionable)) ||
         (a.priority - b.priority) ||
         (a.depth - b.depth) ||
@@ -2834,11 +2877,45 @@ function checkStandaloneDep(fromId, toId) {
 }
 function extractStandaloneTrackerCLIFromArgv(argv) {
     if (!Array.isArray(argv)) return '';
+    let sawEnv = false;
+    let sawFirstToken = false;
+    let envOptsEnded = false;
     for (let i = 0; i < argv.length; i++) {
         const tok = String(argv[i] || '').trim();
         if (!tok) continue;
-        if (i === 0 && /(^|[\\/])env(\.exe)?$/i.test(tok)) continue;
-        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) continue;
+        if (!sawFirstToken) {
+            sawFirstToken = true;
+            if (/(^|[\\/])env(\.exe)?$/i.test(tok)) {
+                sawEnv = true;
+                continue;
+            }
+        }
+        if (sawEnv && !envOptsEnded) {
+            if (tok === '--') {
+                envOptsEnded = true;
+                continue;
+            }
+            if (tok === '-i' || tok === '-0' || tok === '--ignore-environment' || tok === '--null') {
+                continue;
+            }
+            if (tok === '-u' || tok === '--unset' || tok === '-C' || tok === '--chdir') {
+                i++;
+                continue;
+            }
+            if (tok.startsWith('--unset=') || tok.startsWith('--chdir=')) {
+                continue;
+            }
+            if (tok === '-S' || tok === '--split-string') {
+                const splitArg = String(argv[i + 1] || '').trim();
+                if (splitArg) {
+                    const nested = extractStandaloneTrackerCLIFromArgv(['env'].concat(splitArg.split(/\s+/)));
+                    if (nested) return nested;
+                }
+                i++;
+                continue;
+            }
+        }
+        if (sawEnv && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) continue;
         if (/(^|[\\/])bd(\.exe)?$/i.test(tok)) return 'bd';
         if (/(^|[\\/])br(\.exe)?$/i.test(tok)) return 'br';
         break;
@@ -2849,43 +2926,71 @@ function resolveStandaloneTrackerCLI() {
     const explicit = String(DATA.tracker_cli || '').trim().toLowerCase();
     if (explicit === 'bd' || explicit === 'br') return explicit;
     if (String(DATA.source_kind || '').trim().toLowerCase() === 'dolt') return 'bd';
-    const recs = DATA.triage && Array.isArray(DATA.triage.recommendations) ? DATA.triage.recommendations : [];
-    for (let i = 0; i < recs.length; i++) {
-        const a = recs[i] && recs[i].actions;
-        if (!a) continue;
-        const declared = String(a.tracker || '').trim().toLowerCase();
-        if (declared === 'bd' || declared === 'br') return declared;
-        const fromClaim = extractStandaloneTrackerCLIFromArgv(a.claim && a.claim.argv);
-        if (fromClaim) return fromClaim;
-        const fromShow = extractStandaloneTrackerCLIFromArgv(a.show && a.show.argv);
-        if (fromShow) return fromShow;
+    const pools = [
+        DATA.triage && Array.isArray(DATA.triage.recommendations) ? DATA.triage.recommendations : [],
+        DATA.triage && DATA.triage.quick_ref && Array.isArray(DATA.triage.quick_ref.top_picks) ? DATA.triage.quick_ref.top_picks : [],
+    ];
+    for (let p = 0; p < pools.length; p++) {
+        const recs = pools[p];
+        for (let i = 0; i < recs.length; i++) {
+            const a = recs[i] && recs[i].actions;
+            if (!a) continue;
+            const declared = String(a.tracker || '').trim().toLowerCase();
+            if (declared === 'bd' || declared === 'br') return declared;
+            const fromClaim = extractStandaloneTrackerCLIFromArgv(a.claim && a.claim.argv);
+            if (fromClaim) return fromClaim;
+            const fromShow = extractStandaloneTrackerCLIFromArgv(a.show && a.show.argv);
+            if (fromShow) return fromShow;
+        }
     }
     return 'br';
 }
-function getStandaloneIssueActions(issueId, issueStatus) {
+function getStandalonePriorityActionCommand(node) {
+    if (!node || typeof node !== 'object') return '';
+    if (DATA.as_of || DATA.as_of_commit) return '';
+    if (DATA.source_authority && DATA.source_authority.claim_safe === false) return '';
+    if (!isActiveNodeStatus(node.status)) return '';
+    const raw = typeof node.priority_action_command === 'string' ? node.priority_action_command.trim() : '';
+    if (!raw) return '';
+    const isWorkspace = DATA.source_kind === 'workspace';
+    const act = node.priority_action;
+    const hasRoute = !isWorkspace || Boolean(act && typeof act.working_directory === 'string' && act.working_directory.trim()) || /^cd\s+--\s+/.test(raw);
+    return hasRoute ? raw : '';
+}
+function getStandaloneIssueActions(nodeOrId, issueStatus) {
+    const nodeObj = (nodeOrId && typeof nodeOrId === 'object') ? nodeOrId : (nodeOrId ? (nodeById[nodeOrId] || null) : null);
+    const issueId = nodeObj ? nodeObj.id : nodeOrId;
     if (!issueId) return null;
-    const t = DATA.triage;
-    if (!t) return null;
-    const pools = [
-        Array.isArray(t.recommendations) ? t.recommendations : [],
-        t.quick_ref && Array.isArray(t.quick_ref.top_picks) ? t.quick_ref.top_picks : [],
-    ];
-    let found = null;
-    for (let p = 0; p < pools.length && !found; p++) {
-        for (let i = 0; i < pools[p].length; i++) {
-            const rec = pools[p][i];
-            if (rec && rec.id === issueId && rec.actions) {
-                found = rec.actions;
-                break;
+    const isHistorical = Boolean(DATA.as_of || DATA.as_of_commit);
+    if (isHistorical) return null;
+    let found = (nodeObj && nodeObj.actions && typeof nodeObj.actions === 'object') ? nodeObj.actions : null;
+    if (!found && DATA.triage) {
+        const t = DATA.triage;
+        const pools = [
+            Array.isArray(t.recommendations) ? t.recommendations : [],
+            t.quick_ref && Array.isArray(t.quick_ref.top_picks) ? t.quick_ref.top_picks : [],
+        ];
+        if (Array.isArray(t.recommendations_by_track)) {
+            t.recommendations_by_track.forEach(g => { if (g && Array.isArray(g.recommendations)) pools.push(g.recommendations); });
+        }
+        if (Array.isArray(t.recommendations_by_label)) {
+            t.recommendations_by_label.forEach(g => { if (g && Array.isArray(g.recommendations)) pools.push(g.recommendations); });
+        }
+        for (let p = 0; p < pools.length && !found; p++) {
+            for (let i = 0; i < pools[p].length; i++) {
+                const rec = pools[p][i];
+                if (rec && rec.id === issueId && rec.actions) {
+                    found = rec.actions;
+                    break;
+                }
             }
         }
     }
     if (!found) return null;
-    const isHistorical = Boolean(DATA.as_of || DATA.as_of_commit);
-    if (isHistorical) return null;
     const isWorkspace = DATA.source_kind === 'workspace';
     const hasRoute = (shell, actionObj) => !isWorkspace || Boolean(actionObj && typeof actionObj.working_directory === 'string' && actionObj.working_directory.trim()) || /^cd\s+--\s+/.test(shell);
-    const statusOkForClaim = !issueStatus || isActiveNodeStatus(issueStatus);
+    const effectiveStatus = issueStatus || (nodeObj && nodeObj.status) || '';
+    const statusOkForClaim = (!effectiveStatus || isActiveNodeStatus(effectiveStatus)) && !(nodeObj && nodeObj.not_ready);
     const allowMut = statusOkForClaim && !(DATA.source_authority && DATA.source_authority.claim_safe === false);
     const rawClaim = allowMut && found.claim && typeof found.claim.shell === 'string' ? found.claim.shell.trim() : '';
     const claimShell = rawClaim && hasRoute(rawClaim, found.claim) ? rawClaim : '';

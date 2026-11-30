@@ -2117,8 +2117,11 @@ func (b BoardModel) renderCard(issue model.Issue, width int, selected bool, colI
 		meta = append(meta, blocksStyle.Render(fmt.Sprintf("⚡→%d", len(blockedIDs))))
 	}
 
-	// High operational risk indicator on active cards (W33-5)
-	if !isClosedLikeStatus(issue.Status) && !issue.Status.IsTombstone() && !issue.IsTemplate && !issue.Pinned && issue.Status != model.StatusPinned {
+	// High operational risk & [not-ready] indicators on active cards (W33-5, W40-5)
+	if !isClosedLikeStatus(issue.Status) && !issue.Status.IsTombstone() && !issue.IsTemplate && !issue.Pinned && issue.Status != model.StatusPinned && !issue.Ephemeral {
+		if b.readiness != nil && b.readiness.IsNotReady(issue.ID) {
+			meta = append(meta, t.Renderer.NewStyle().Foreground(t.Muted).Render("[not-ready]"))
+		}
 		if sig, ok := b.riskByID[issue.ID]; ok && sig.CompositeRisk >= 0.50 {
 			riskColor := t.InProgress
 			if sig.CompositeRisk >= 0.60 {
@@ -2612,8 +2615,11 @@ func (b *BoardModel) syncDetailContent() {
 		}
 	}
 
-	// Operational Risk & Priority Alignment (suppressed on closed/tombstone/template/pinned issues, W33-5)
-	if isActive && !issue.Status.IsTombstone() && !issue.IsTemplate && !issue.Pinned && issue.Status != model.StatusPinned {
+	// Operational Risk, Readiness & Priority Alignment (suppressed on closed/tombstone/template/pinned/ephemeral issues, W33-5, W40-5)
+	if isActive && !issue.Status.IsTombstone() && !issue.IsTemplate && !issue.Pinned && issue.Status != model.StatusPinned && !issue.Ephemeral {
+		if b.readiness != nil && b.readiness.IsNotReady(issue.ID) {
+			content.WriteString("**Readiness:** [not-ready] _(withheld by `BV_ROBOT_NOT_READY_LABELS`)_\n\n")
+		}
 		if sig, ok := b.riskByID[issue.ID]; ok && sig.CompositeRisk >= 0.35 {
 			riskIcon := "🟡"
 			if sig.CompositeRisk >= 0.60 {
@@ -2661,7 +2667,10 @@ func (b *BoardModel) syncDetailContent() {
 				}
 				for _, rb := range shown {
 					tag := "withheld"
-					if rb.Actionable {
+					switch {
+					case rb.NotReady:
+						tag = "not-ready"
+					case rb.Actionable:
 						tag = "actionable now"
 					}
 					content.WriteString(fmt.Sprintf("- ▶ %s (P%d, %s): %s\n", rb.ID, rb.Priority, tag, rb.Title))

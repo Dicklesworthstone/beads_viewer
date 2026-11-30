@@ -48,6 +48,25 @@ func tuiTriageOptions(weights *analysis.Weights) analysis.TriageOptions {
 	}
 }
 
+// applyTUINotReadyLabels ensures a ReadinessIndex reflects the active
+// BV_ROBOT_NOT_READY_LABELS env setting without mutating the caller's index (W40-5).
+func applyTUINotReadyLabels(r *model.ReadinessIndex) *model.ReadinessIndex {
+	if r == nil {
+		return nil
+	}
+	if labels := tuiNotReadyLabels(); len(labels) > 0 {
+		return r.WithNotReadyLabels(labels)
+	}
+	return r
+}
+
+// newTUIReadinessIndex constructs a ReadinessIndex with BV_ROBOT_NOT_READY_LABELS
+// applied so TUI readiness, claimability, root blockers, drift alerts, and badges
+// stay consistent across initial load and background reloads (W40-5).
+func newTUIReadinessIndex(issues []model.Issue) *model.ReadinessIndex {
+	return applyTUINotReadyLabels(model.NewReadinessIndex(issues))
+}
+
 type datasetTier int
 
 const (
@@ -445,7 +464,9 @@ func NewSnapshotBuilder(issues []model.Issue, authority ...*model.ReadinessIndex
 		readiness = authority[0]
 	}
 	if readiness == nil {
-		readiness = model.NewReadinessIndex(issues)
+		readiness = newTUIReadinessIndex(issues)
+	} else {
+		readiness = applyTUINotReadyLabels(readiness)
 	}
 	issues = issuesWithoutTombstones(issues)
 	analyzer := analysis.NewAnalyzer(issues)
@@ -1156,7 +1177,9 @@ func buildTUIRecipeMetrics(issues []model.Issue, analyzer *analysis.Analyzer, st
 			}
 			readiness := metrics.Readiness
 			if readiness == nil {
-				readiness = model.NewReadinessIndex(issues)
+				readiness = newTUIReadinessIndex(issues)
+			} else {
+				readiness = applyTUINotReadyLabels(readiness)
 			}
 			riskMap := analysis.ComputeAllRiskSignalsWithReadiness(issueMap, stats, readiness, now)
 			metrics.Risk = make(map[string]float64, len(riskMap))

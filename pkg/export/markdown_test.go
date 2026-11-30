@@ -4762,3 +4762,138 @@ func TestWave39_3_PriorityBriefCommandColumn(t *testing.T) {
 		t.Fatalf("W39-3 read-only Priority Brief missing standard 4-column header:\n%s", mdReadOnly)
 	}
 }
+
+func TestWave40_BriefAndExportReportVerifiedCommandColumns(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	mkOrigin := func(localID string) *model.IssueOrigin {
+		return &model.IssueOrigin{
+			Tracker:          "br",
+			Database:         "/repo/.beads/beads.db",
+			Executable:       "/usr/local/bin/br",
+			WorkingDirectory: "/repo",
+			TrackerDirectory: "/repo/.beads",
+			LocalID:          localID,
+			SupportsClaim:    true,
+		}
+	}
+
+	// 1. WritePriorityBrief conditional Command column on Cycle Break & Hygiene Suggestions.
+	triageJSON := []byte(`{"triage":{"meta":{"generated_at":"2026-06-01T12:00:00Z"},"quick_ref":{"open_count":2,"actionable_count":1,"blocked_count":1,"in_progress_count":0},"recommendations":[]}}`)
+	cfgLive := DefaultPriorityBriefConfig()
+	cfgLive.CycleBreaks = []analysis.CycleBreakItem{
+		{EdgeFrom: "CYC-1", EdgeTo: "CYC-2", Impact: 1, Collateral: 1, Rationale: "Break loop", ActionCommand: "cd -- /repo && br dep remove --json -- CYC-1 CYC-2"},
+	}
+	cfgLive.Suggestions = []analysis.Suggestion{
+		{Type: analysis.SuggestionMissingDependency, TargetBead: "S-1", RelatedBead: "S-2", Confidence: 0.9, Summary: "Link dep", ActionCommand: "cd -- /repo && br dep add --json -- S-1 S-2"},
+	}
+	briefLive, err := GeneratePriorityBriefFromTriageJSON(triageJSON, cfgLive)
+	if err != nil {
+		t.Fatalf("GeneratePriorityBriefFromTriageJSON(live): %v", err)
+	}
+	if !strings.Contains(briefLive, "| Remove Edge | Cycles Broken | Collateral | Rationale | Command |") ||
+		!strings.Contains(briefLive, "br dep remove --json -- CYC-1 CYC-2") {
+		t.Fatalf("W40-6 live Priority Brief missing Cycle Break Command column:\n%s", briefLive)
+	}
+	if !strings.Contains(briefLive, "| Type | Target | Confidence | Summary | Command |") ||
+		!strings.Contains(briefLive, "br dep add --json -- S-1 S-2") {
+		t.Fatalf("W40-6 live Priority Brief missing Hygiene Suggestion Command column:\n%s", briefLive)
+	}
+
+	cfgRO := DefaultPriorityBriefConfig()
+	cfgRO.CycleBreaks = []analysis.CycleBreakItem{{EdgeFrom: "CYC-1", EdgeTo: "CYC-2", Impact: 1, Collateral: 1, Rationale: "Break loop"}}
+	cfgRO.Suggestions = []analysis.Suggestion{{Type: analysis.SuggestionMissingDependency, TargetBead: "S-1", RelatedBead: "S-2", Confidence: 0.9, Summary: "Link dep"}}
+	briefRO, err := GeneratePriorityBriefFromTriageJSON(triageJSON, cfgRO)
+	if err != nil {
+		t.Fatalf("GeneratePriorityBriefFromTriageJSON(ro): %v", err)
+	}
+	if strings.Contains(briefRO, "| Command |") {
+		t.Fatalf("W40-6 read-only Priority Brief must omit Command columns:\n%s", briefRO)
+	}
+
+	// 2. GenerateReport (MD + HTML + JSON) attaches & renders verified commands on live reports,
+	//    and strips them on historical (AsOf) or OmitActionPlan reports.
+	issues := []model.Issue{
+		{ID: "CYC-1", Title: "Cycle one", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeTask, CreatedAt: now, UpdatedAt: now,
+			Dependencies: []*model.Dependency{{IssueID: "CYC-1", DependsOnID: "CYC-2", Type: model.DepBlocks}}, Origin: mkOrigin("CYC-1")},
+		{ID: "CYC-2", Title: "Cycle two", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeTask, CreatedAt: now, UpdatedAt: now,
+			Dependencies: []*model.Dependency{{IssueID: "CYC-2", DependsOnID: "CYC-1", Type: model.DepBlocks}}, Origin: mkOrigin("CYC-2")},
+		{ID: "HUB-1", Title: "Core hub", Status: model.StatusOpen, Priority: 4, IssueType: model.TypeTask, CreatedAt: now, UpdatedAt: now, Origin: mkOrigin("HUB-1")},
+		{ID: "D-1", Title: "Downstream 1", Status: model.StatusOpen, Priority: 0, IssueType: model.TypeTask, CreatedAt: now, UpdatedAt: now,
+			Dependencies: []*model.Dependency{{IssueID: "D-1", DependsOnID: "HUB-1", Type: model.DepBlocks}}, Origin: mkOrigin("D-1")},
+		{ID: "D-2", Title: "Downstream 2", Status: model.StatusOpen, Priority: 0, IssueType: model.TypeTask, CreatedAt: now, UpdatedAt: now,
+			Dependencies: []*model.Dependency{{IssueID: "D-2", DependsOnID: "HUB-1", Type: model.DepBlocks}}, Origin: mkOrigin("D-2")},
+		{ID: "D-3", Title: "Downstream 3", Status: model.StatusOpen, Priority: 0, IssueType: model.TypeTask, CreatedAt: now, UpdatedAt: now,
+			Dependencies: []*model.Dependency{{IssueID: "D-3", DependsOnID: "HUB-1", Type: model.DepBlocks}}, Origin: mkOrigin("D-3")},
+	}
+	an := analysis.NewAnalyzer(issues)
+	an.SetNow(now)
+	stats := an.Analyze()
+	sugCmd, _ := issues[2].MutationAction(model.MutationAddLabel, nil, "core")
+	sugWithCmd := analysis.Suggestion{
+		Type: analysis.SuggestionLabelSuggestion, TargetBead: "HUB-1", Confidence: 0.9, Summary: "Add label core",
+		Action: sugCmd, ActionCommand: sugCmd.Shell,
+	}
+
+	liveOpts := DefaultReportOptions()
+	liveOpts.Format = "markdown"
+	liveOpts.GeneratedAt = now
+	liveOpts.Analyzer = an
+	liveOpts.GraphStats = &stats
+	liveOpts.Readiness = an.Readiness()
+	liveOpts.AuthorityComplete = true
+	liveOpts.Suggestions = []analysis.Suggestion{sugWithCmd}
+
+	mdLive, err := GenerateReport(issues, issues, liveOpts)
+	if err != nil {
+		t.Fatalf("GenerateReport(md live): %v", err)
+	}
+	if !strings.Contains(string(mdLive), "'dep' 'remove' '--json' '--' 'CYC-") ||
+		!strings.Contains(string(mdLive), "--add-label=core") ||
+		!strings.Contains(string(mdLive), "--priority=") {
+		t.Fatalf("W40-6 live MD report missing cycle-break, suggestion, or priority-hint command:\n%s", string(mdLive))
+	}
+
+	htmlOpts := liveOpts
+	htmlOpts.Format = "html"
+	htmlLive, err := GenerateReport(issues, issues, htmlOpts)
+	if err != nil {
+		t.Fatalf("GenerateReport(html live): %v", err)
+	}
+	if !strings.Contains(string(htmlLive), "<th>Command</th>") ||
+		!strings.Contains(string(htmlLive), "&#39;dep&#39; &#39;remove&#39; &#39;--json&#39;") ||
+		!strings.Contains(string(htmlLive), "--priority=") {
+		t.Fatalf("W40-6 live HTML report missing Command column or priority command:\n%s", string(htmlLive))
+	}
+
+	unprovenOpts := liveOpts
+	unprovenOpts.AuthorityComplete = false
+	mdUnproven, err := GenerateReport(issues, issues, unprovenOpts)
+	if err != nil {
+		t.Fatalf("GenerateReport(md unproven): %v", err)
+	}
+	if strings.Contains(string(mdUnproven), "| Command |") || strings.Contains(string(mdUnproven), "'dep' 'remove'") ||
+		strings.Contains(string(mdUnproven), "--add-label=core") || strings.Contains(string(mdUnproven), "--priority=") {
+		t.Fatalf("W40-6 AuthorityComplete=false MD report leaked mutation command:\n%s", string(mdUnproven))
+	}
+
+	histOpts := liveOpts
+	histOpts.AsOf = "HEAD~1"
+	mdHist, err := GenerateReport(issues, issues, histOpts)
+	if err != nil {
+		t.Fatalf("GenerateReport(md hist): %v", err)
+	}
+	if strings.Contains(string(mdHist), "| Command |") || strings.Contains(string(mdHist), "'dep' 'remove'") || strings.Contains(string(mdHist), "--add-label=core") {
+		t.Fatalf("W40-6 historical MD report leaked mutation command:\n%s", string(mdHist))
+	}
+
+	noActJSONOpts := liveOpts
+	noActJSONOpts.Format = "json"
+	noActJSONOpts.OmitActionPlan = true
+	jsonNoAct, err := GenerateReport(issues, issues, noActJSONOpts)
+	if err != nil {
+		t.Fatalf("GenerateReport(json noAct): %v", err)
+	}
+	if strings.Contains(string(jsonNoAct), "'dep' 'remove'") || strings.Contains(string(jsonNoAct), "--add-label=core") {
+		t.Fatalf("W40-6 OmitActionPlan JSON report leaked mutation command:\n%s", string(jsonNoAct))
+	}
+}

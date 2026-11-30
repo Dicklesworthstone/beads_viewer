@@ -1069,8 +1069,8 @@ func mergeExportTrackerCLI(found string, origin *model.IssueOrigin) (string, boo
 	return found, true
 }
 
-// resolveExportTrackerCLI returns "bd" or "br" when every issue with an Origin
-// agrees on a single tracker CLI, or "" when unknown or mixed (W39-1).
+// resolveExportTrackerCLI returns "bd" or "br" when every issue carries a
+// verified Origin agreeing on a single tracker CLI, or "" when unknown/mixed (W39-1).
 func resolveExportTrackerCLI(issues []model.Issue) string {
 	found := ""
 	for i := range issues {

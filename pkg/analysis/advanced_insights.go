@@ -239,12 +239,15 @@ type CycleBreakResult struct {
 
 // CycleBreakItem represents one cycle break suggestion.
 type CycleBreakItem struct {
-	EdgeFrom   string `json:"edge_from"`  // Source node of edge to remove
-	EdgeTo     string `json:"edge_to"`    // Target node of edge to remove
-	Impact     int    `json:"impact"`     // Stored cycle records containing this edge
-	Collateral int    `json:"collateral"` // Active blocking dependents of EdgeTo
-	InCycles   []int  `json:"in_cycles"`  // Cycle indices containing this edge
-	Rationale  string `json:"rationale"`  // Why this edge is suggested
+	EdgeFrom                string              `json:"edge_from"`                           // Source node of edge to remove
+	EdgeTo                  string              `json:"edge_to"`                             // Target node of edge to remove
+	Impact                  int                 `json:"impact"`                              // Stored cycle records containing this edge
+	Collateral              int                 `json:"collateral"`                          // Active blocking dependents of EdgeTo
+	InCycles                []int               `json:"in_cycles"`                           // Cycle indices containing this edge
+	Rationale               string              `json:"rationale"`                           // Why this edge is suggested
+	Action                  *model.IssueCommand `json:"action,omitempty"`                    // Verified live tracker dep-remove command (W40-6)
+	ActionCommand           string              `json:"action_command,omitempty"`            // Shell-quoted dep-remove command (W40-6)
+	ActionUnavailableReason string              `json:"action_unavailable_reason,omitempty"` // Why no mutation command was emitted (W40-6)
 }
 
 // DefaultUsageHints returns agent-friendly guidance for each feature.
@@ -437,14 +440,25 @@ func (a *Analyzer) generateCycleBreakSuggestionsFromStats(stats *GraphStats, lim
 		if i >= limit {
 			break
 		}
-		suggestions = append(suggestions, CycleBreakItem{
+		item := CycleBreakItem{
 			EdgeFrom:   r.key.from,
 			EdgeTo:     r.key.to,
 			Impact:     r.count,
 			Collateral: r.collateral,
 			InCycles:   r.cycles,
 			Rationale:  "Breaks the most stored cycles with lowest active collateral; review dependents before removing this dependency.",
-		})
+		}
+		if fromIss, okFrom := a.issueMap[r.key.from]; okFrom {
+			if toIss, okTo := a.issueMap[r.key.to]; okTo {
+				if cmd, reason := fromIss.MutationAction(model.MutationRemoveDependency, &toIss, ""); cmd != nil {
+					item.Action = cmd
+					item.ActionCommand = cmd.Shell
+				} else if reason != "" {
+					item.ActionUnavailableReason = reason
+				}
+			}
+		}
+		suggestions = append(suggestions, item)
 	}
 
 	inputCapped := strings.Contains(cycleStatus.Reason, "cycle representatives") && strings.Contains(cycleStatus.Reason, "truncated")

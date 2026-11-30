@@ -1011,7 +1011,7 @@ func loadIssuesForReloadWithDegraded(path string, opts loader.ParseOptions, sour
 		}
 	}
 	result := reloadIssueData{
-		Authority:         model.NewReadinessIndex(loaded.Issues),
+		Authority:         newTUIReadinessIndex(loaded.Issues),
 		AuthorityHash:     analysis.ComputeDataHash(loaded.Issues),
 		AuthorityComplete: complete,
 	}
@@ -1556,30 +1556,35 @@ func loadHistoryForWorkDirAtRevisionCmd(
 			if orphanNow.IsZero() {
 				orphanNow = time.Now().UTC()
 			}
-			detector := correlation.NewOrphanDetectorAt(report, orphanGitRoot, orphanNow).
-				WithStoreDirs(storeDirs...)
-			if candidateIDs != nil {
-				detector.WithScopeFilter(candidateIDs)
-			}
-			if orphRep, oErr := detector.
-				DetectOrphans(correlation.ExtractOptions{Limit: 500, Revision: resolvedRev}); oErr == nil && orphRep != nil {
-				orphanRatio = orphRep.Stats.OrphanRatio
-				for _, c := range orphRep.Candidates {
-					if c.SuspicionScore >= 30 {
-						orphans = append(orphans, c)
-					}
+			if candidateIDs != nil && len(candidateIDs) == 0 {
+				// P35-A1-4: Explicit scope matching 0 issues emits 0 orphans and 0 orphan ratio.
+				orphanRatio = 0
+			} else {
+				detector := correlation.NewOrphanDetectorAt(report, orphanGitRoot, orphanNow).
+					WithStoreDirs(storeDirs...)
+				if candidateIDs != nil {
+					detector.WithScopeFilter(candidateIDs)
 				}
-				sort.Slice(orphans, func(i, j int) bool {
-					if orphans[i].SuspicionScore != orphans[j].SuspicionScore {
-						return orphans[i].SuspicionScore > orphans[j].SuspicionScore
+				if orphRep, oErr := detector.
+					DetectOrphans(correlation.ExtractOptions{Limit: 500, Revision: resolvedRev}); oErr == nil && orphRep != nil {
+					orphanRatio = orphRep.Stats.OrphanRatio
+					for _, c := range orphRep.Candidates {
+						if c.SuspicionScore >= 30 {
+							orphans = append(orphans, c)
+						}
 					}
-					if !orphans[i].Timestamp.Equal(orphans[j].Timestamp) {
-						return orphans[i].Timestamp.After(orphans[j].Timestamp)
+					sort.Slice(orphans, func(i, j int) bool {
+						if orphans[i].SuspicionScore != orphans[j].SuspicionScore {
+							return orphans[i].SuspicionScore > orphans[j].SuspicionScore
+						}
+						if !orphans[i].Timestamp.Equal(orphans[j].Timestamp) {
+							return orphans[i].Timestamp.After(orphans[j].Timestamp)
+						}
+						return orphans[i].SHA < orphans[j].SHA
+					})
+					if len(orphans) > 25 {
+						orphans = orphans[:25]
 					}
-					return orphans[i].SHA < orphans[j].SHA
-				})
-				if len(orphans) > 25 {
-					orphans = orphans[:25]
 				}
 			}
 		}
@@ -2515,6 +2520,10 @@ func loadWorkspaceHistoryAtRevisionCmd(
 					if candidateIDs == nil || candidateIDs[id] {
 						grpScope[id] = true
 					}
+				}
+				// P35-A1-4: Skip git roots with zero matching in-scope beads (matching detectWorkspaceOrphans).
+				if candidateIDs != nil && len(grpScope) == 0 {
+					continue
 				}
 				detector.WithScopeFilter(grpScope)
 			}
@@ -3714,6 +3723,7 @@ func (m *Model) updateListDelegate() {
 		SortMode:          m.sortMode,
 		RiskByID:          riskByID,
 		WhatIfBatchSet:    m.listWhatIfBatchSet,
+		Readiness:         m.exportReadiness(),
 	}
 	if m.activeRecipe != nil {
 		delegate.Columns = m.activeRecipe.View.Columns
@@ -4100,7 +4110,9 @@ func NewModel(issues []model.Issue, activeRecipe *recipe.Recipe, beadsPath strin
 		}
 	}
 	if authority == nil {
-		authority = model.NewReadinessIndex(issues)
+		authority = newTUIReadinessIndex(issues)
+	} else {
+		authority = applyTUINotReadyLabels(authority)
 	}
 	authorityHash := analysis.ComputeDataHash(issues)
 	issues = issuesWithoutTombstones(issues)
@@ -5301,7 +5313,7 @@ func (m *Model) activeScopeAnalysis() (*analysis.Analyzer, *analysis.GraphStats,
 	if m.analyzer != nil {
 		an.SetReadinessScope(m.analyzer.Readiness(), candidates)
 	} else {
-		an.SetReadinessScope(model.NewReadinessIndex(m.issues), candidates)
+		an.SetReadinessScope(newTUIReadinessIndex(m.issues), candidates)
 	}
 	var stats analysis.GraphStats
 	if m.forceFullAnalysis {
@@ -6948,9 +6960,9 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.analyzer.SetNow(m.referenceNow)
 			}
 			if msg.Snapshot.Analyzer != nil {
-				m.analyzer.SetReadinessScope(msg.Snapshot.Analyzer.Readiness(), m.candidateIDs)
+				m.analyzer.SetReadinessScope(applyTUINotReadyLabels(msg.Snapshot.Analyzer.Readiness()), m.candidateIDs)
 			} else {
-				m.analyzer.SetReadinessScope(model.NewReadinessIndex(m.issues), m.candidateIDs)
+				m.analyzer.SetReadinessScope(newTUIReadinessIndex(m.issues), m.candidateIDs)
 			}
 			if feedbackGoverns {
 				m.analyzer.SetWeights(desiredWeights)
@@ -7476,7 +7488,9 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			loadedIssues.Issues = issuesWithoutTombstones(msg.source.Issues)
 			loadedIssues.Authority = msg.source.Authority
 			if loadedIssues.Authority == nil {
-				loadedIssues.Authority = model.NewReadinessIndex(msg.source.Issues)
+				loadedIssues.Authority = newTUIReadinessIndex(msg.source.Issues)
+			} else {
+				loadedIssues.Authority = applyTUINotReadyLabels(loadedIssues.Authority)
 			}
 			reloadWarnings = msg.source.Warnings
 		} else {
@@ -8520,17 +8534,15 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "c", "y":
 				if m.alertsCursor >= 0 && m.alertsCursor < len(activeAlerts) {
 					al := activeAlerts[m.alertsCursor]
-					action := strings.TrimSpace(al.SuggestedAction)
-					if action != "" {
-						if !m.canEmitMutationCommandForIssues(al.IssueID, al.RelatedIssueID) {
-							m.statusMsg = "Suggested action withheld on read-only, workspace, or provisional source"
-							m.statusIsError = false
-							return m, nil
-						}
+					if cmdStr, label, ok := m.alertCopyCommand(al); ok {
 						m.clipboardRequestID++
-						return m, copyToClipboardStatusCmd(action, "📋 Copied suggested action", m.clipboardRequestID)
+						return m, copyToClipboardStatusCmd(cmdStr, label, m.clipboardRequestID)
 					}
-					m.statusMsg = "No suggested action for this alert"
+					if strings.TrimSpace(al.ActionCommand) != "" || strings.TrimSpace(al.SuggestedAction) != "" {
+						m.statusMsg = "Alert command withheld on read-only, workspace, or provisional source"
+					} else {
+						m.statusMsg = "No suggested action for this alert"
+					}
 					m.statusIsError = false
 				}
 				return m, nil
@@ -8932,6 +8944,8 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, m.copyIssueToClipboard()
 			case "y":
 				return m, m.copyIssueIDByIDCmd(m.flowDetailID)
+			case "Y":
+				return m, m.copyFocusedIssueTrackerCommandCmd()
 			case "g", "home":
 				m.viewport.GotoTop()
 			case "G", "end":
@@ -9021,6 +9035,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.focused == focusSprint {
 					m.isSprintView = false
 					m.focused = focusList
+					m.syncListWhatIfBatch()
 					return m, nil
 				}
 				return m, m.quitCommand()
@@ -9185,6 +9200,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 					m.isSprintView = false
 					m.focused = focusList
+					m.syncListWhatIfBatch()
 					return m, nil
 				}
 				// At main list - first ESC clears batch What-If, next clears filters, then quit confirm
@@ -9309,6 +9325,17 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 						}
 						viewToggleHandled = true
 					}
+				case "Y":
+					var cmdCopy tea.Cmd
+					if m.insightsPanel.focusedPanel == PanelPriority {
+						cmdCopy = m.copyInsightsPriorityOrClaimCommandCmd()
+					} else {
+						cmdCopy = m.copyFocusedIssueTrackerCommandCmd()
+					}
+					if cmdCopy != nil {
+						cmds = append(cmds, cmdCopy)
+					}
+					viewToggleHandled = true
 				case "+", "-":
 					if m.insightsPanel.focusedPanel == PanelPriority && (!m.insightsPanel.showHeatmap || m.insightsPanel.heatmapDrill) {
 						action := "accept"
@@ -9688,6 +9715,11 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				case "C":
 					cmds = append(cmds, m.copyIssueToClipboard())
 					viewToggleHandled = true
+				case "Y":
+					if cmdCopy := m.copyFocusedIssueTrackerCommandCmd(); cmdCopy != nil {
+						cmds = append(cmds, cmdCopy)
+					}
+					viewToggleHandled = true
 				case "O":
 					if editorCmd := m.openInEditor(); editorCmd != nil {
 						cmds = append(cmds, editorCmd)
@@ -9732,6 +9764,8 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, m.copyIssueToClipboard()
 				case "y":
 					return m, m.copyIssueIDByIDCmd(m.selectedIssueIDForEditor())
+				case "Y":
+					return m, m.copyFocusedIssueTrackerCommandCmd()
 				case "O":
 					// Intercept "O" in detail view for editor dispatch (bv-134)
 					if editorCmd := m.openInEditor(); editorCmd != nil {
@@ -10130,6 +10164,10 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 			case "C":
 				return m, m.copyIssueToClipboard()
+
+			case "Y":
+				m.pendingComboKey = ""
+				return m, m.copyFocusedIssueTrackerCommandCmd()
 
 			case "V":
 				return m, m.showCassSessionModal()
@@ -10872,9 +10910,11 @@ func (m *Model) evaluateGraphCheckDep(fromID, toID string) *graphCheckDepResult 
 		}
 	}
 
-	readiness := model.NewReadinessIndex(fullIssues)
+	var readiness *model.ReadinessIndex
 	if m.analyzer != nil && m.analyzer.Readiness() != nil {
 		readiness = m.analyzer.Readiness()
+	} else {
+		readiness = newTUIReadinessIndex(fullIssues)
 	}
 	refNow := m.analysisReferenceTime()
 	parentChildren := make(map[string][]string)
@@ -11682,31 +11722,75 @@ func (m *Model) copyInsightsPriorityOrClaimCommandCmd() tea.Cmd {
 		m.statusIsError = false
 		return nil
 	}
-	if !m.sessionCommandsWritable() || m.hasReadOnlyIssueOrigin(selID) {
+	return m.copyIssueTrackerCommandCmd(selID, true)
+}
+
+// copyFocusedIssueTrackerCommandCmd copies the verified live tracker command
+// (Claim -> Priority Hint -> Show) for the currently selected issue in any TUI view (W40-2).
+func (m *Model) copyFocusedIssueTrackerCommandCmd() tea.Cmd {
+	if m.focused == focusInsights && m.insightsPanel.IsHeatmapActive() && !m.insightsPanel.heatmapDrill {
+		m.statusMsg = "Press Enter on a heatmap cell first to select a specific issue"
+		m.statusIsError = false
+		return nil
+	}
+	iss := m.focusedIssueForSessions()
+	if iss == nil || strings.TrimSpace(iss.ID) == "" {
+		m.statusMsg = "No issue selected to copy tracker command"
+		m.statusIsError = false
+		return nil
+	}
+	return m.copyIssueTrackerCommandCmd(iss.ID, false)
+}
+
+func (m *Model) copyIssueTrackerCommandCmd(issueID string, preferPriority bool) tea.Cmd {
+	if strings.TrimSpace(issueID) == "" {
+		m.statusMsg = "No issue selected to copy tracker command"
+		m.statusIsError = false
+		return nil
+	}
+	if !m.sessionCommandsWritable() || m.hasReadOnlyIssueOrigin(issueID) {
 		m.statusMsg = "Read-only/historical snapshot: tracker commands disabled"
 		m.statusIsError = false
 		return nil
 	}
-	iss := m.resolveLiveIssue(selID, nil)
+	iss := m.resolveLiveIssue(issueID, nil)
 	if iss == nil {
 		m.statusMsg = "Selected issue is not available"
 		m.statusIsError = false
 		return nil
 	}
-	if hint := m.activeScopePriorityHints()[selID]; hint != nil && hint.SuggestedPriority != hint.CurrentPriority {
-		if cmd, _ := iss.MutationAction(model.MutationSetPriority, nil, strconv.Itoa(hint.SuggestedPriority)); cmd != nil &&
-			(!m.workspaceMode || strings.TrimSpace(cmd.WorkingDirectory) != "") {
-			return m.copyTextToClipboardCmd(cmd.Shell, "📋 Copied: "+cmd.Shell)
+	tryPriority := func() tea.Cmd {
+		if hint := m.activeScopePriorityHints()[issueID]; hint != nil && hint.SuggestedPriority != hint.CurrentPriority {
+			if cmd, _ := iss.MutationAction(model.MutationSetPriority, nil, strconv.Itoa(hint.SuggestedPriority)); cmd != nil &&
+				(!m.workspaceMode || strings.TrimSpace(cmd.WorkingDirectory) != "") {
+				return m.copyTextToClipboardCmd(cmd.Shell, "📋 Copied: "+cmd.Shell)
+			}
 		}
+		return nil
 	}
 	readiness := m.exportReadiness()
-	if nrLabels := tuiNotReadyLabels(); len(nrLabels) > 0 && readiness != nil {
-		readiness = readiness.WithNotReadyLabels(nrLabels)
-	}
-	claimable := readiness != nil && readiness.Claimable(selID, m.analysisReferenceTime())
+	claimable := readiness != nil && readiness.Claimable(issueID, m.analysisReferenceTime())
 	actions := iss.Actions(claimable)
-	if actions.Claim != nil && (!m.workspaceMode || strings.TrimSpace(actions.Claim.WorkingDirectory) != "") {
-		return m.copyTextToClipboardCmd(actions.Claim.Shell, "📋 Copied: "+actions.Claim.Shell)
+	tryClaim := func() tea.Cmd {
+		if actions.Claim != nil && (!m.workspaceMode || strings.TrimSpace(actions.Claim.WorkingDirectory) != "") {
+			return m.copyTextToClipboardCmd(actions.Claim.Shell, "📋 Copied: "+actions.Claim.Shell)
+		}
+		return nil
+	}
+	if preferPriority {
+		if cmd := tryPriority(); cmd != nil {
+			return cmd
+		}
+		if cmd := tryClaim(); cmd != nil {
+			return cmd
+		}
+	} else {
+		if cmd := tryClaim(); cmd != nil {
+			return cmd
+		}
+		if cmd := tryPriority(); cmd != nil {
+			return cmd
+		}
 	}
 	if actions.Show != nil && (!m.workspaceMode || strings.TrimSpace(actions.Show.WorkingDirectory) != "") {
 		return m.copyTextToClipboardCmd(actions.Show.Shell, "📋 Copied show command: "+actions.Show.Shell)
@@ -11740,9 +11824,13 @@ func (m *Model) syncListWhatIfBatch() {
 	for _, iss := range scoped {
 		present[iss.ID] = true
 	}
-	if m.focused == focusList && m.currentFilter != "" && m.currentFilter != "all" {
-		visiblePresent := make(map[string]bool, len(m.list.Items()))
-		for _, raw := range m.list.Items() {
+	if !m.isSprintView && m.currentFilter != "" && m.currentFilter != "all" {
+		sourceItems := m.list.Items()
+		if m.recipeGroupingActive() && len(m.recipeListItems) > 0 {
+			sourceItems = m.recipeListItems
+		}
+		visiblePresent := make(map[string]bool, len(sourceItems))
+		for _, raw := range sourceItems {
 			if ii, ok := raw.(IssueItem); ok && present[ii.Issue.ID] {
 				visiblePresent[ii.Issue.ID] = true
 			}
@@ -16766,12 +16854,30 @@ func (m *Model) refreshListItemsPhase2() {
 		}
 		items[i] = m.itemWithTriage(item)
 	}
+	// P35-A1-3: Keep full m.recipeListItems (including collapsed groups) synced with Phase 2
+	// GraphScore/Impact/triage across ALL sort modes so toggling a group never reverts to Phase 1.
+	hasGroupedRecipe := m.recipeGroupingActive() && len(m.recipeListItems) > 0
+	if hasGroupedRecipe {
+		for idx := range m.recipeListItems {
+			if ii, ok := m.recipeListItems[idx].(IssueItem); ok {
+				if m.analysis != nil {
+					ii.GraphScore = m.analysis.GetPageRankScore(ii.Issue.ID)
+					ii.Impact = m.analysis.GetCriticalPathScore(ii.Issue.ID)
+				}
+				m.recipeListItems[idx] = m.itemWithTriage(ii)
+			}
+		}
+	}
 	resorted := false
 	if m.sortMode == SortTriage || m.sortMode == SortUnblocks || m.sortMode == SortRisk || m.sortMode == SortETA {
 		// Re-sort flat lists when Phase 2 updates triage/unblocks/risk/ETA scores.
-		allIssueItems := true
-		issuesForSort := make([]model.Issue, 0, len(items))
-		for _, it := range items {
+		allIssueItems := !hasGroupedRecipe
+		sourceSlice := items
+		if hasGroupedRecipe {
+			sourceSlice = m.recipeListItems
+		}
+		issuesForSort := make([]model.Issue, 0, len(sourceSlice))
+		for _, it := range sourceSlice {
 			if ii, ok := it.(IssueItem); ok {
 				issuesForSort = append(issuesForSort, ii.Issue)
 			} else {
@@ -16781,8 +16887,8 @@ func (m *Model) refreshListItemsPhase2() {
 		if allIssueItems && len(items) > 0 {
 			m.sortFilteredItems(items, issuesForSort)
 			resorted = true
-		} else if !allIssueItems && len(issuesForSort) > 0 {
-			// Grouped recipes still receive updated Risk/ETA telemetry on their IssueItem rows.
+		} else if len(issuesForSort) > 0 {
+			// Grouped recipes compute Risk/ETA across ALL recipe items (expanded + collapsed).
 			riskScores, etaDays := m.buildSortDerivedMaps(issuesForSort)
 			stampTelemetry := func(slice []list.Item) {
 				for idx := range slice {
@@ -16815,16 +16921,7 @@ func (m *Model) refreshListItemsPhase2() {
 				}
 			}
 			stampTelemetry(items)
-			if len(m.recipeListItems) > 0 {
-				for idx := range m.recipeListItems {
-					if ii, ok := m.recipeListItems[idx].(IssueItem); ok {
-						if m.analysis != nil {
-							ii.GraphScore = m.analysis.GetPageRankScore(ii.Issue.ID)
-							ii.Impact = m.analysis.GetCriticalPathScore(ii.Issue.ID)
-						}
-						m.recipeListItems[idx] = m.itemWithTriage(ii)
-					}
-				}
+			if hasGroupedRecipe {
 				stampTelemetry(m.recipeListItems)
 			}
 		}
@@ -17548,6 +17645,11 @@ func (m *Model) updateViewportContent() {
 	if len(item.Labels) > 0 {
 		sb.WriteString(fmt.Sprintf("**Labels:** %s\n\n", strings.Join(item.Labels, ", ")))
 	}
+	if !isClosedLikeStatus(item.Status) && !item.Status.IsTombstone() && !item.IsTemplate && !item.Pinned && item.Status != model.StatusPinned && !item.Ephemeral {
+		if r := m.exportReadiness(); r != nil && r.IsNotReady(item.ID) {
+			sb.WriteString("**Readiness:** `[not-ready]` _(excluded from claim recommendations by `BV_ROBOT_NOT_READY_LABELS`)_\n\n")
+		}
+	}
 
 	// Live CASS session hint from existing debounced prefetch cache (Micro-Win A + P16A-12)
 	if m.cassCorrelator != nil {
@@ -18012,7 +18114,10 @@ func (m *Model) updateViewportContent() {
 				}
 				for _, rb := range shown {
 					actionTag := "withheld"
-					if rb.Actionable {
+					switch {
+					case rb.NotReady:
+						actionTag = "not-ready"
+					case rb.Actionable:
 						actionTag = "actionable now"
 					}
 					depthTag := ""
@@ -18293,6 +18398,32 @@ func (m *Model) canEmitSuggestionCommand(sug analysis.Suggestion) bool {
 		return sug.Action != nil && strings.TrimSpace(sug.Action.WorkingDirectory) != ""
 	}
 	return true
+}
+
+// alertCopyCommand resolves the verified copyable command (or fallback prose
+// remediation) for a drift alert in the Alerts panel, respecting historical,
+// authority, read-only, and workspace routing guards (W40-1).
+func (m *Model) alertCopyCommand(al drift.Alert) (string, string, bool) {
+	if cmd := strings.TrimSpace(al.ActionCommand); cmd != "" {
+		if m.timeTravelMode || strings.TrimSpace(m.asOfRevision) != "" || isHistoricalGitBeadsPath(m.beadsPath) {
+			return "", "", false
+		}
+		if m.workspaceMode && (al.Action == nil || strings.TrimSpace(al.Action.WorkingDirectory) == "") {
+			return "", "", false
+		}
+		if drift.IsMutatingAlertType(al.Type) {
+			if !m.sessionCommandsWritable() || m.hasReadOnlyIssueOrigin(al.IssueID, al.RelatedIssueID) {
+				return "", "", false
+			}
+		}
+		return cmd, "📋 Copied alert command", true
+	}
+	if action := strings.TrimSpace(al.SuggestedAction); action != "" {
+		if m.canEmitMutationCommandForIssues(al.IssueID, al.RelatedIssueID) {
+			return action, "📋 Copied suggested action", true
+		}
+	}
+	return "", "", false
 }
 
 // renderBeadHistoryMD generates markdown for a bead's history (W36-2: includes event-only history, cycle time, and related work)
@@ -18671,7 +18802,9 @@ func filterDiffCyclesForCandidates(cycles [][]string, candidateIDs map[string]bo
 
 func newScopedTimeTravelSnapshot(issues []model.Issue, readiness *model.ReadinessIndex, candidateIDs map[string]bool, timestamp time.Time, refNow time.Time, revision string, forceFull ...bool) *analysis.Snapshot {
 	if readiness == nil {
-		readiness = model.NewReadinessIndex(issues)
+		readiness = newTUIReadinessIndex(issues)
+	} else {
+		readiness = applyTUINotReadyLabels(readiness)
 	}
 	evalNow := timestamp
 	if evalNow.IsZero() {
@@ -19221,7 +19354,7 @@ func (m *Model) enterTimeTravelMode(revision string) bool {
 		toRev = m.asOfRevision
 	}
 
-	histReadiness := model.NewReadinessIndex(histAuthIssues)
+	histReadiness := newTUIReadinessIndex(histAuthIssues)
 	curReadiness := m.exportReadiness()
 
 	hasDynamicScope := m.scopeLabelFilter != "" ||
@@ -20003,10 +20136,10 @@ func buildMermaidNodeRefs(issues []model.Issue) map[string]string {
 func (m *Model) exportReadiness() *model.ReadinessIndex {
 	if m.analyzer != nil {
 		if r := m.analyzer.Readiness(); r != nil {
-			return r
+			return applyTUINotReadyLabels(r)
 		}
 	}
-	return model.NewReadinessIndex(m.issues)
+	return newTUIReadinessIndex(m.issues)
 }
 
 func (m *Model) isExportAuthorityComplete(readiness *model.ReadinessIndex) bool {
@@ -22388,7 +22521,7 @@ func wrappedAlertTextLines(s string, width int) int {
 	return lines
 }
 
-func alertRenderedLineCount(a drift.Alert, selected bool, innerWidth int) int {
+func alertRenderedLineCount(a drift.Alert, selected bool, cmdDisplay string, innerWidth int) int {
 	severityIcon := "ℹ"
 	switch a.Severity {
 	case drift.SeverityCritical:
@@ -22415,6 +22548,9 @@ func alertRenderedLineCount(a drift.Alert, selected bool, innerWidth int) int {
 	}
 	if a.SuggestedAction != "" {
 		lines += wrappedAlertTextLines("     Suggested: "+a.SuggestedAction, innerWidth)
+	}
+	if cmdDisplay != "" {
+		lines += wrappedAlertTextLines(ansi.Truncate("     Cmd (c to copy): "+cmdDisplay, innerWidth, "…"), innerWidth)
 	}
 	return lines
 }
@@ -22458,7 +22594,7 @@ func (m *Model) renderAlertsPanel() string {
 	if m.alertsTab == 0 {
 		if len(visibleAlerts) > 0 {
 			al := visibleAlerts[alertCur]
-			canCopySelected = strings.TrimSpace(al.SuggestedAction) != "" && m.canEmitMutationCommandForIssues(al.IssueID, al.RelatedIssueID)
+			_, _, canCopySelected = m.alertCopyCommand(al)
 		}
 	} else if len(suggestions) > 0 {
 		canCopySelected = m.canEmitSuggestionCommand(suggestions[suggCur])
@@ -22815,9 +22951,16 @@ func (m *Model) renderAlertsPanel() string {
 			cursorIdx = totalAlerts - 1
 		}
 
+		alertCmdDisplay := func(al drift.Alert) string {
+			if cmd, _, ok := m.alertCopyCommand(al); ok && strings.TrimSpace(al.ActionCommand) != "" && cmd == strings.TrimSpace(al.ActionCommand) {
+				return strings.TrimSpace(strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(cmd))
+			}
+			return ""
+		}
+
 		startIdx := cursorIdx
 		endIdx := cursorIdx + 1
-		usedLines := alertRenderedLineCount(visibleAlerts[cursorIdx], true, innerWidth)
+		usedLines := alertRenderedLineCount(visibleAlerts[cursorIdx], true, alertCmdDisplay(visibleAlerts[cursorIdx]), innerWidth)
 		totalWithIndicators := func(s, e, contentLines int) int {
 			ind := 0
 			if s > 0 {
@@ -22831,7 +22974,7 @@ func (m *Model) renderAlertsPanel() string {
 		for {
 			progressed := false
 			if endIdx < totalAlerts {
-				nextH := alertRenderedLineCount(visibleAlerts[endIdx], false, innerWidth)
+				nextH := alertRenderedLineCount(visibleAlerts[endIdx], false, "", innerWidth)
 				if totalWithIndicators(startIdx, endIdx+1, usedLines+nextH) <= lineBudget {
 					usedLines += nextH
 					endIdx++
@@ -22839,7 +22982,7 @@ func (m *Model) renderAlertsPanel() string {
 				}
 			}
 			if startIdx > 0 {
-				prevH := alertRenderedLineCount(visibleAlerts[startIdx-1], false, innerWidth)
+				prevH := alertRenderedLineCount(visibleAlerts[startIdx-1], false, "", innerWidth)
 				if totalWithIndicators(startIdx-1, endIdx, usedLines+prevH) <= lineBudget {
 					usedLines += prevH
 					startIdx--
@@ -22903,11 +23046,13 @@ func (m *Model) renderAlertsPanel() string {
 				cursor = "▸ "
 			}
 
+			cmdDisplay := ""
 			if selected {
-				if alertRenderedLineCount(a, true, innerWidth) > availSelectedLines {
+				cmdDisplay = alertCmdDisplay(a)
+				if alertRenderedLineCount(a, true, cmdDisplay, innerWidth) > availSelectedLines {
 					prefixW := lipgloss.Width(cursor + severityIcon + " ")
 					a.Message = ansi.Truncate(strings.ReplaceAll(a.Message, "\n", " "), max(4, innerWidth-prefixW), "…")
-					if a.SuggestedAction != "" && alertRenderedLineCount(a, true, innerWidth) > availSelectedLines {
+					if a.SuggestedAction != "" && alertRenderedLineCount(a, true, cmdDisplay, innerWidth) > availSelectedLines {
 						a.SuggestedAction = ansi.Truncate(strings.ReplaceAll(a.SuggestedAction, "\n", " "), max(4, innerWidth-16), "…")
 					}
 				}
@@ -22950,6 +23095,12 @@ func (m *Model) renderAlertsPanel() string {
 					details = append(details, alertDetailEntry{
 						text:  "     Suggested: " + a.SuggestedAction,
 						style: t.Renderer.NewStyle().Foreground(t.Secondary),
+					})
+				}
+				if cmdDisplay != "" {
+					details = append(details, alertDetailEntry{
+						text:  ansi.Truncate("     Cmd (c to copy): "+cmdDisplay, innerWidth, "…"),
+						style: t.Renderer.NewStyle().Foreground(t.Primary),
 					})
 				}
 				selLines := wrappedAlertTextLines(plainMain, innerWidth)
@@ -23249,10 +23400,6 @@ func (m *Model) focusedIssueForSessions() *model.Issue {
 		}
 		if sel := m.flowMatrix.SelectedDrilldownIssue(); sel != nil {
 			return m.resolveLiveIssue(sel.ID, sel)
-		}
-		if len(m.flowMatrix.drilldownIssues) > 0 && m.flowMatrix.drilldownCursor >= 0 && m.flowMatrix.drilldownCursor < len(m.flowMatrix.drilldownIssues) {
-			fallback := m.flowMatrix.drilldownIssues[m.flowMatrix.drilldownCursor]
-			return m.resolveLiveIssue(fallback.ID, &fallback)
 		}
 		return nil
 	case focusHistory:

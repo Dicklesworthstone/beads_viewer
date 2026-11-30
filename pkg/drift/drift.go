@@ -7,6 +7,7 @@ import (
 	"math"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -91,6 +92,11 @@ type Alert struct {
 	Labels []string `json:"labels,omitempty"`
 	// SuggestedAction is the one-line remedy an agent or human should consider.
 	SuggestedAction string `json:"suggested_action,omitempty"`
+	// Action holds a verified live tracker command when the alert maps directly
+	// to a safe tracker mutation or read-only inspection (W40-1).
+	Action                  *model.IssueCommand `json:"action,omitempty"`
+	ActionCommand           string              `json:"action_command,omitempty"`
+	ActionUnavailableReason string              `json:"action_unavailable_reason,omitempty"`
 
 	// Blocking cascade specific fields (bv-165)
 	UnblocksCount         int `json:"unblocks_count,omitempty"`
@@ -322,6 +328,39 @@ func (c *Calculator) SetSourceDiffs(diffs []datasource.SourceDiff) {
 		return
 	}
 	c.sourceDiffs = append([]datasource.SourceDiff(nil), diffs...)
+}
+
+// SetReadiness attaches an explicit readiness index (for example one carrying
+// custom NotReadyLabels) used when checking claimability on proactive alerts.
+func (c *Calculator) SetReadiness(r *model.ReadinessIndex) {
+	c.analyzerReadiness = r
+	c.analyzerSource = nil
+	c.analyzerCache = nil
+}
+
+// isClaimable reports whether an issue is claimable under the calculator's
+// readiness index (honoring custom NotReadyLabels when configured).
+func (c *Calculator) isClaimable(iss model.Issue) bool {
+	if r := c.analyzerReadiness; r != nil {
+		return r.Claimable(iss.ID, c.nowUTC())
+	}
+	if a := c.analyzer(); a != nil {
+		if r := a.Readiness(); r != nil {
+			return r.Claimable(iss.ID, c.nowUTC())
+		}
+	}
+	return iss.Status == model.StatusOpen
+}
+
+// IsMutatingAlertType reports whether the alert type carries a mutating
+// tracker command (as opposed to read-only inspection such as show).
+func IsMutatingAlertType(t AlertType) bool {
+	switch t {
+	case AlertPotentialDuplicate, AlertPriorityMismatch, AlertBlockingCascade, AlertHighImpactUnblock:
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *Calculator) isCandidate(id string) bool {
@@ -806,14 +845,29 @@ func (c *Calculator) checkStaleness(result *Result) {
 			continue
 		}
 
+		var action *model.IssueCommand
+		var actionCmd, unavail string
+		if issue.Origin != nil {
+			acts := issue.Actions(false)
+			if acts.Show != nil {
+				action = acts.Show
+				actionCmd = acts.Show.Shell
+			} else if acts.UnavailableReason != "" {
+				unavail = acts.UnavailableReason
+			}
+		}
+
 		result.Alerts = append(result.Alerts, Alert{
-			Type:            AlertStaleIssue,
-			Severity:        severity,
-			Labels:          issue.Labels,
-			SuggestedAction: "Update, close, or re-triage the issue; stale work hides real priorities",
-			Message:         fmt.Sprintf("Issue %s inactive for %.0f days", issue.ID, days),
-			IssueID:         issue.ID,
-			DetectedAt:      now,
+			Type:                    AlertStaleIssue,
+			Severity:                severity,
+			Labels:                  issue.Labels,
+			SuggestedAction:         "Update, close, or re-triage the issue; stale work hides real priorities",
+			Action:                  action,
+			ActionCommand:           actionCmd,
+			ActionUnavailableReason: unavail,
+			Message:                 fmt.Sprintf("Issue %s inactive for %.0f days", issue.ID, days),
+			IssueID:                 issue.ID,
+			DetectedAt:              now,
 			Details: []string{
 				fmt.Sprintf("status=%s", issue.Status),
 				fmt.Sprintf("last_update=%s", lastActive.Format(time.RFC3339)),
@@ -901,17 +955,32 @@ func (c *Calculator) checkBlockingCascade(result *Result) {
 			}
 		}
 
+		var action *model.IssueCommand
+		var actionCmd, unavail string
+		if iss.Origin != nil {
+			acts := iss.Actions(c.isClaimable(iss))
+			if acts.Claim != nil {
+				action = acts.Claim
+				actionCmd = acts.Claim.Shell
+			} else if acts.UnavailableReason != "" {
+				unavail = acts.UnavailableReason
+			}
+		}
+
 		result.Alerts = append(result.Alerts, Alert{
-			Type:                  AlertBlockingCascade,
-			Severity:              severity,
-			Labels:                iss.Labels,
-			SuggestedAction:       "Prioritize this issue: closing it releases the listed downstream items",
-			Message:               fmt.Sprintf("Completing %s unblocks %d downstream item(s)", iss.ID, count),
-			IssueID:               iss.ID,
-			DetectedAt:            c.nowUTC(),
-			Details:               unblocks,
-			UnblocksCount:         count,
-			DownstreamPrioritySum: prioritySum,
+			Type:                    AlertBlockingCascade,
+			Severity:                severity,
+			Labels:                  iss.Labels,
+			SuggestedAction:         "Prioritize this issue: closing it releases the listed downstream items",
+			Action:                  action,
+			ActionCommand:           actionCmd,
+			ActionUnavailableReason: unavail,
+			Message:                 fmt.Sprintf("Completing %s unblocks %d downstream item(s)", iss.ID, count),
+			IssueID:                 iss.ID,
+			DetectedAt:              c.nowUTC(),
+			Details:                 unblocks,
+			UnblocksCount:           count,
+			DownstreamPrioritySum:   prioritySum,
 		})
 	}
 }
@@ -1158,16 +1227,31 @@ func (c *Calculator) checkHighImpactUnblock(result *Result) {
 		if len(urgent) >= 2 {
 			severity = SeverityWarning
 		}
+		var action *model.IssueCommand
+		var actionCmd, unavail string
+		if iss.Origin != nil {
+			acts := iss.Actions(c.isClaimable(iss))
+			if acts.Claim != nil {
+				action = acts.Claim
+				actionCmd = acts.Claim.Shell
+			} else if acts.UnavailableReason != "" {
+				unavail = acts.UnavailableReason
+			}
+		}
+
 		result.Alerts = append(result.Alerts, Alert{
-			Type:            AlertHighImpactUnblock,
-			Severity:        severity,
-			Message:         fmt.Sprintf("Completing %s unblocks %d item(s), %d of them at P%d or higher", iss.ID, len(unblocks), len(urgent), maxPriority),
-			IssueID:         iss.ID,
-			Labels:          iss.Labels,
-			DetectedAt:      c.nowUTC(),
-			Details:         urgent,
-			UnblocksCount:   len(unblocks),
-			SuggestedAction: "Schedule this issue next; it releases high-priority downstream work",
+			Type:                    AlertHighImpactUnblock,
+			Severity:                severity,
+			Message:                 fmt.Sprintf("Completing %s unblocks %d item(s), %d of them at P%d or higher", iss.ID, len(unblocks), len(urgent), maxPriority),
+			IssueID:                 iss.ID,
+			Labels:                  iss.Labels,
+			DetectedAt:              c.nowUTC(),
+			Details:                 urgent,
+			UnblocksCount:           len(unblocks),
+			SuggestedAction:         "Schedule this issue next; it releases high-priority downstream work",
+			Action:                  action,
+			ActionCommand:           actionCmd,
+			ActionUnavailableReason: unavail,
 		})
 	}
 }
@@ -1207,6 +1291,18 @@ func (c *Calculator) checkAbandonedClaim(result *Result) {
 		if days <= threshold {
 			continue
 		}
+		var action *model.IssueCommand
+		var actionCmd, unavail string
+		if iss.Origin != nil {
+			acts := iss.Actions(false)
+			if acts.Show != nil {
+				action = acts.Show
+				actionCmd = acts.Show.Shell
+			} else if acts.UnavailableReason != "" {
+				unavail = acts.UnavailableReason
+			}
+		}
+
 		result.Alerts = append(result.Alerts, Alert{
 			Type:       AlertAbandonedClaim,
 			Severity:   SeverityWarning,
@@ -1219,7 +1315,10 @@ func (c *Calculator) checkAbandonedClaim(result *Result) {
 				fmt.Sprintf("last_update=%s", lastActive.Format(time.RFC3339)),
 				fmt.Sprintf("threshold_days=%.0f", threshold),
 			},
-			SuggestedAction: "Ask the assignee for status, or release the claim so the issue returns to the ready queue",
+			SuggestedAction:         "Ask the assignee for status, or release the claim so the issue returns to the ready queue",
+			Action:                  action,
+			ActionCommand:           actionCmd,
+			ActionUnavailableReason: unavail,
 		})
 	}
 }
@@ -1287,16 +1386,25 @@ func (c *Calculator) checkPotentialDuplicate(result *Result) {
 		if maxAlerts > 0 && i >= maxAlerts {
 			break
 		}
+		var unavail string
+		if suggestion.Action == nil && suggestion.Metadata != nil {
+			if r, ok := suggestion.Metadata["action_unavailable_reason"].(string); ok {
+				unavail = r
+			}
+		}
 		result.Alerts = append(result.Alerts, Alert{
-			Type:            AlertPotentialDuplicate,
-			Severity:        SeverityInfo,
-			Message:         suggestion.Summary,
-			IssueID:         suggestion.TargetBead,
-			RelatedIssueID:  suggestion.RelatedBead,
-			Labels:          mergePairLabels(suggestion.TargetBead, suggestion.RelatedBead),
-			DetectedAt:      c.nowUTC(),
-			Details:         []string{suggestion.Reason},
-			SuggestedAction: "Compare the two issues; close one as a duplicate or link them with a related dependency",
+			Type:                    AlertPotentialDuplicate,
+			Severity:                SeverityInfo,
+			Message:                 suggestion.Summary,
+			IssueID:                 suggestion.TargetBead,
+			RelatedIssueID:          suggestion.RelatedBead,
+			Labels:                  mergePairLabels(suggestion.TargetBead, suggestion.RelatedBead),
+			DetectedAt:              c.nowUTC(),
+			Details:                 []string{suggestion.Reason},
+			SuggestedAction:         "Compare the two issues; close one as a duplicate or link them with a related dependency",
+			Action:                  suggestion.Action,
+			ActionCommand:           suggestion.ActionCommand,
+			ActionUnavailableReason: unavail,
 		})
 	}
 }
@@ -1336,21 +1444,34 @@ func (c *Calculator) checkPriorityMismatch(result *Result) {
 			continue
 		}
 		var labels []string
+		var action *model.IssueCommand
+		var actionCmd, unavail string
 		if issue := issueMap[rec.IssueID]; issue != nil {
 			labels = issue.Labels
+			if issue.Origin != nil {
+				if cmd, reason := issue.MutationAction(model.MutationSetPriority, nil, strconv.Itoa(rec.SuggestedPriority)); cmd != nil {
+					action = cmd
+					actionCmd = cmd.Shell
+				} else if reason != "" {
+					unavail = reason
+				}
+			}
 		}
 		result.Alerts = append(result.Alerts, Alert{
-			Type:            AlertPriorityMismatch,
-			Severity:        SeverityWarning,
-			Message:         fmt.Sprintf("%s is P%d but graph impact suggests P%d (confidence %.2f)", rec.IssueID, rec.CurrentPriority, rec.SuggestedPriority, rec.Confidence),
-			IssueID:         rec.IssueID,
-			Labels:          labels,
-			BaselineVal:     float64(rec.CurrentPriority),
-			CurrentVal:      float64(rec.SuggestedPriority),
-			Delta:           float64(rec.SuggestedPriority - rec.CurrentPriority),
-			DetectedAt:      c.nowUTC(),
-			Details:         rec.Reasoning,
-			SuggestedAction: fmt.Sprintf("Review with bv --robot-priority; if it holds, set the priority to P%d", rec.SuggestedPriority),
+			Type:                    AlertPriorityMismatch,
+			Severity:                SeverityWarning,
+			Message:                 fmt.Sprintf("%s is P%d but graph impact suggests P%d (confidence %.2f)", rec.IssueID, rec.CurrentPriority, rec.SuggestedPriority, rec.Confidence),
+			IssueID:                 rec.IssueID,
+			Labels:                  labels,
+			BaselineVal:             float64(rec.CurrentPriority),
+			CurrentVal:              float64(rec.SuggestedPriority),
+			Delta:                   float64(rec.SuggestedPriority - rec.CurrentPriority),
+			DetectedAt:              c.nowUTC(),
+			Details:                 rec.Reasoning,
+			SuggestedAction:         fmt.Sprintf("Review with bv --robot-priority; if it holds, set the priority to P%d", rec.SuggestedPriority),
+			Action:                  action,
+			ActionCommand:           actionCmd,
+			ActionUnavailableReason: unavail,
 		})
 	}
 }

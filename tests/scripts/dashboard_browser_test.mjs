@@ -3344,6 +3344,293 @@ async function capabilitiesJourney(page) {
     workspaceSugCopyHiddenProvisional: true,
   }, `Wave 39 & P33-5 SPA checks (W39-1 bd dep cmd, W39-3 modal claim/show/priority + historical/closed guards, P33-5 workspace routed suggestion): ${JSON.stringify(wave39AndP33Check)}`);
 
+  // Pass 35 (B35-1..B35-7) + Wave 40 (W40-1, W40-3, W40-4) real Chrome SPA checks:
+  // live un-mocked tracker_cli, computed toast z-index > 50, env -u/-- argv & top_picks fallback,
+  // dynamic #graph-checkdep-copy-cmd labels, recommendations_by_track action lookup,
+  // W40-1 drift alert copy buttons (live / provisional / historical), and W40-4 sprints not-ready + claim button.
+  const pass35AndWave40SpaCheck = await evaluate(page, `(async () => {
+    const appData = Alpine.$data(document.querySelector('[x-data]'));
+    const origMeta = appData.meta;
+    const origWinMeta = window.BV_META;
+    const origTriage = appData.triageData;
+    const origDrift = appData.driftData;
+    const origHasDrift = appData.hasDrift;
+    const origSprints = appData.sprintsData;
+    const origSelSprint = appData.selectedSprintId;
+    const origCopied = appData.copiedCommandText;
+    const origTimeTravel = appData.timeTravelActive;
+    const origView = appData.view;
+    const origGetSelectedRootBlockers = appData.getSelectedIssueRootBlockers;
+    try {
+      // B35-7: On the JSONL-only capabilities-fixture (no metadata.json/beads.db), meta.tracker_cli is
+      // intentionally omitted (P34-A13) and resolveTrackerCLI falls back to 'br'; live un-mocked
+      // meta.tracker_cli === 'br'|'bd' is verified on the real project bundle boot check.
+      const capMetaTrackerCli = origMeta?.tracker_cli || origWinMeta?.tracker_cli || '';
+      const liveMetaTrackerCliOk = capMetaTrackerCli === '' &&
+        (typeof resolveTrackerCLI === 'function' ? resolveTrackerCLI(origMeta, origTriage) === 'br' : true);
+      const toastContainer = document.querySelector('#toast-container');
+      const toastZ = toastContainer ? Number(getComputedStyle(toastContainer).zIndex) : 0;
+      const toastAboveModalOk = Number.isFinite(toastZ) && toastZ > 50;
+
+      // B35-4 & B35-5: env flag-taking argv ('env -u FOO -- /usr/bin/bd') & quick_ref.top_picks fallback.
+      const envFlagArgv = typeof resolveTrackerCLI === 'function'
+        ? resolveTrackerCLI(null, { recommendations: [{ id: 'x', actions: { claim: { argv: ['', 'env', '-u', 'FOO', '--', '/usr/bin/bd', 'update'] } } }] })
+        : '';
+      const topPicksFallback = typeof resolveTrackerCLI === 'function'
+        ? resolveTrackerCLI(null, { quick_ref: { top_picks: [{ id: 'x', actions: { tracker: 'bd' } }] } })
+        : '';
+      const cliHardeningOk = envFlagArgv === 'bd' && topPicksFallback === 'bd';
+
+      // W40-3 (SPA): recommendations_by_track supplies actions for issues outside top-10 recommendations.
+      appData.meta = Object.assign({}, origMeta || {}, { source_authority: { state: 'authoritative_sqlite', claim_safe: true }, source_kind: 'sqlite', tracker_cli: 'bd' });
+      const trackClaim = 'cd -- /repo && bd update --json --claim -- cap-hub-leaf';
+      const trackShow = 'cd -- /repo && bd show --json -- cap-hub-leaf';
+      appData.triageData = Object.assign({}, origTriage || {}, {
+        source_authority: { state: 'authoritative_sqlite', claim_safe: true },
+        source_kind: 'sqlite',
+        recommendations: [],
+        recommendations_by_track: [
+          { track_id: 'track-deep', recommendations: [{ id: 'cap-hub-leaf', actions: { claim: { shell: trackClaim }, show: { shell: trackShow } } }] },
+        ],
+      });
+      const trackActs = appData.getIssueActionCommands('cap-hub-leaf', 'open');
+      const trackFallbackOk = Boolean(trackActs && trackActs.claim?.shell === trackClaim && trackActs.show?.shell === trackShow);
+
+      // B35-2 & B35-3: Workspace unrouted mutation/show commands are rejected by BOTH getRoutedActionCommand & resolveActionsForDisplay.
+      appData.meta = Object.assign({}, appData.meta, { source_kind: 'workspace' });
+      appData.triageData = Object.assign({}, appData.triageData, { source_kind: 'workspace' });
+      const unroutedDisp = appData.resolveActionsForDisplay({
+        claim: { shell: 'bd update --claim -- cap-hub-leaf' },
+        show: { shell: 'bd show -- cap-hub-leaf' },
+      }, 'open');
+      const routedDisp = appData.resolveActionsForDisplay({
+        claim: { shell: 'cd -- /ws/api && bd update --claim -- cap-hub-leaf', working_directory: '/ws/api' },
+        show: { shell: 'cd -- /ws/api && bd show -- cap-hub-leaf', working_directory: '/ws/api' },
+      }, 'open');
+      const wsUnroutedBlocked = appData.getRoutedActionCommand('bd update --priority=1 -- cap-hub-leaf', null) === '' &&
+        appData.getRoutedActionCommand('cd -- /ws/api && bd update --priority=1 -- cap-hub-leaf', { working_directory: '/ws/api' }).startsWith('cd -- /ws/api') &&
+        unroutedDisp === null &&
+        Boolean(routedDisp && routedDisp.claim?.shell && routedDisp.show?.shell);
+
+      // B36-P1-3 + W40-1: With hasDrift=false (default repos without .bv/baseline.json), triageData.alerts MUST preserve
+      // suggested_action/action/action_command and render guarded copy buttons in Dashboard, Insights, AND Issue Modal!
+      appData.meta = Object.assign({}, origMeta || {}, { source_authority: { state: 'authoritative_sqlite', claim_safe: true }, source_kind: 'sqlite', tracker_cli: 'br' });
+      const alertMutCmd = 'cd -- /repo && br update --json --priority=0 -- cap-auth-root';
+      const alertShowCmd = 'cd -- /repo && br show --json -- cap-auth-root';
+      appData.hasDrift = false;
+      appData.driftData = null;
+      appData.triageData = Object.assign({}, origTriage || {}, {
+        source_authority: { state: 'authoritative_sqlite', claim_safe: true },
+        source_kind: 'sqlite',
+        alerts: [
+          { type: 'priority_mismatch', severity: 'warning', issue_id: 'cap-auth-root', message: 'P2 -> P0 mismatch', suggested_action: 'Raise to P0', action_command: alertMutCmd, action: { working_directory: '/repo' } },
+          { type: 'stale_issue', severity: 'warning', issue_id: 'cap-auth-root', message: 'Stale 30d', suggested_action: 'Inspect', action_command: alertShowCmd, action: { working_directory: '/repo' } },
+        ],
+      });
+      appData.view = 'dashboard';
+      await new Promise(r => setTimeout(r, 80));
+      const dashAlertBtns = [...document.querySelectorAll('#dashboard-triage-alerts [data-dashboard-alert-copy-btn]')].filter(b => b.offsetParent !== null);
+      appData.view = 'insights';
+      await new Promise(r => setTimeout(r, 80));
+      const insTriageAlertBtns = [...document.querySelectorAll('#insights-triage-alerts [data-insights-triage-alert-copy-btn]')].filter(b => b.offsetParent !== null);
+      await appData.selectIssue('cap-auth-root');
+      await new Promise(r => setTimeout(r, 80));
+      const modalAlertBtnsNoDrift = [...document.querySelectorAll('[data-modal-alert-copy-btn]')].filter(b => b.offsetParent !== null);
+      let triageNoDriftAlertsOk = false;
+      if (dashAlertBtns.length >= 2 && insTriageAlertBtns.length >= 2 && modalAlertBtnsNoDrift.length >= 2) {
+        modalAlertBtnsNoDrift[0].click();
+        await new Promise(r => setTimeout(r, 40));
+        triageNoDriftAlertsOk = appData.copiedCommandText === alertMutCmd || appData.copiedCommandText === alertShowCmd;
+      }
+      appData.closeIssue();
+      await new Promise(r => setTimeout(r, 50));
+
+      // W40-1 + W40-3: With hasDrift=true, #insights-drift-card renders [data-drift-alert-copy-btn], modal renders
+      // [data-modal-alert-copy-btn] & [data-modal-rb-claim-cmd], provisional keeps read-only show, historical hides all.
+      appData.triageData = Object.assign({}, origTriage || {}, {
+        source_authority: { state: 'authoritative_sqlite', claim_safe: true },
+        source_kind: 'sqlite',
+        alerts: [],
+        recommendations: [{ id: 'cap-auth-root', actions: { claim: { shell: 'cd -- /repo && br update --json --claim -- cap-auth-root' }, show: { shell: alertShowCmd } } }],
+      });
+      appData.hasDrift = true;
+      appData.driftData = {
+        has_drift: true,
+        alerts: [
+          { type: 'priority_mismatch', severity: 'warning', issue_id: 'cap-auth-root', message: 'P2 -> P0 mismatch', suggested_action: 'Raise to P0', action_command: alertMutCmd, action: { working_directory: '/repo' } },
+          { type: 'stale_issue', severity: 'warning', issue_id: 'cap-auth-root', message: 'Stale 30d', suggested_action: 'Inspect', action_command: alertShowCmd, action: { working_directory: '/repo' } },
+        ],
+      };
+      appData.view = 'insights';
+      await new Promise(r => setTimeout(r, 80));
+      const driftAlertBtnsLive = [...document.querySelectorAll('#insights-drift-card [data-drift-alert-copy-btn]')].filter(b => b.offsetParent !== null);
+      let driftCardAlertBtnOk = false;
+      if (driftAlertBtnsLive.length >= 2) {
+        driftAlertBtnsLive[0].click();
+        await new Promise(r => setTimeout(r, 40));
+        driftCardAlertBtnOk = appData.copiedCommandText === alertMutCmd || appData.copiedCommandText === alertShowCmd;
+      }
+      appData.getSelectedIssueRootBlockers = function() {
+        if (this.selectedIssue?.id === 'cap-auth-ui') {
+          return {
+            isBlocked: true,
+            chainLength: 1,
+            maxDepth: 1,
+            hasCycle: false,
+            roots: [{ id: 'cap-auth-root', title: 'OAuth login gateway', status: 'open', priority: 0, depth: 1, actionable: true }],
+          };
+        }
+        return origGetSelectedRootBlockers.call(this);
+      };
+      await appData.selectIssue('cap-auth-ui');
+      await new Promise(r => setTimeout(r, 80));
+      const rbClaimBtn = [...document.querySelectorAll('[data-modal-rb-claim-cmd]')].find(b => b.offsetParent !== null);
+      let modalRootBlockerClaimOk = false;
+      if (rbClaimBtn) {
+        rbClaimBtn.click();
+        await new Promise(r => setTimeout(r, 40));
+        modalRootBlockerClaimOk = appData.copiedCommandText === 'cd -- /repo && br update --json --claim -- cap-auth-root';
+      }
+      appData.getSelectedIssueRootBlockers = origGetSelectedRootBlockers;
+      await appData.selectIssue('cap-auth-root');
+      await new Promise(r => setTimeout(r, 80));
+      const modalAlertBtnsLive = [...document.querySelectorAll('[data-modal-alert-copy-btn]')].filter(b => b.offsetParent !== null);
+      let alertClickedOk = false;
+      if (modalAlertBtnsLive.length >= 2) {
+        modalAlertBtnsLive[0].click();
+        await new Promise(r => setTimeout(r, 40));
+        alertClickedOk = appData.copiedCommandText === alertMutCmd || appData.copiedCommandText === alertShowCmd;
+      }
+      // Provisional: mutating priority_mismatch hidden, read-only stale_issue show remains visible.
+      appData.meta = Object.assign({}, appData.meta, { source_authority: { state: 'provisional_jsonl', claim_safe: false } });
+      appData.triageData = Object.assign({}, appData.triageData, { source_authority: { state: 'provisional_jsonl', claim_safe: false } });
+      await new Promise(r => setTimeout(r, 80));
+      const modalAlertBtnsProv = [...document.querySelectorAll('[data-modal-alert-copy-btn]')].filter(b => b.offsetParent !== null);
+      const alertProvGuardOk = modalAlertBtnsProv.length === 1 && (modalAlertBtnsProv[0].title || '') === alertShowCmd;
+      // Historical: ALL alert buttons hidden.
+      appData.timeTravelActive = true;
+      await new Promise(r => setTimeout(r, 80));
+      const modalAlertBtnsHist = [...document.querySelectorAll('[data-modal-alert-copy-btn]')].filter(b => b.offsetParent !== null);
+      const alertHistGuardOk = modalAlertBtnsHist.length === 0;
+      appData.timeTravelActive = false;
+      appData.closeIssue();
+      await new Promise(r => setTimeout(r, 50));
+
+      // W40-4 + B36-P2-5: #/sprints Scope Table renders [data-sprint-bead-not-ready] and suppresses [data-sprint-bead-claim-cmd]
+      // client-side on not_ready beads (even if actions.claim is present) AND on provisional/historical snapshots!
+      appData.meta = Object.assign({}, origMeta || {}, { source_authority: { state: 'authoritative_sqlite', claim_safe: true }, source_kind: 'sqlite', tracker_cli: 'br' });
+      appData.triageData = Object.assign({}, origTriage || {}, { source_authority: { state: 'authoritative_sqlite', claim_safe: true }, source_kind: 'sqlite' });
+      const spClaim = 'cd -- /repo && br update --json --claim -- cap-auth-root';
+      const spNRClaim = 'cd -- /repo && br update --json --claim -- cap-hub-leaf';
+      appData.sprintsData = {
+        active_sprint_id: 'sp-w40',
+        sprint_count: 1,
+        sprints: [{
+          id: 'sp-w40', name: 'Wave 40 Sprint', status: 'active', is_active: true,
+          burndown: { total_issues: 2, completed_issues: 0, remaining_issues: 2, remaining_days: 5, daily_points: [] },
+          at_risk: [],
+          beads: [
+            { id: 'cap-auth-root', title: 'Claimable bead', status: 'open', priority: 1, is_blocked: false, claimable: true, eta_days: 2.5, risk_score: 0.65, actions: { claim: { shell: spClaim } } },
+            { id: 'cap-hub-leaf', title: 'Not ready bead', status: 'open', priority: 2, is_blocked: false, claimable: false, not_ready: true, actions: { claim: { shell: spNRClaim } } },
+          ],
+        }],
+      };
+      appData.selectedSprintId = 'sp-w40';
+      appData.view = 'sprints';
+      await new Promise(r => setTimeout(r, 80));
+      const spNRBadges = [...document.querySelectorAll('[data-sprint-bead-not-ready]')].filter(el => el.offsetParent !== null);
+      const spClaimBtnsLive = [...document.querySelectorAll('[data-sprint-bead-claim-cmd]')].filter(b => b.offsetParent !== null);
+      const spClaimLiveTitle = spClaimBtnsLive[0]?.title || '';
+      if (spClaimBtnsLive.length === 1) {
+        spClaimBtnsLive[0].click();
+        await new Promise(r => setTimeout(r, 40));
+      }
+      const spClaimCopiedOk = appData.copiedCommandText === spClaim;
+      appData.meta = Object.assign({}, appData.meta, { source_authority: { state: 'provisional_jsonl', claim_safe: false } });
+      appData.triageData = Object.assign({}, appData.triageData, { source_authority: { state: 'provisional_jsonl', claim_safe: false } });
+      await new Promise(r => setTimeout(r, 80));
+      const spClaimBtnsProv = [...document.querySelectorAll('[data-sprint-bead-claim-cmd]')].filter(b => b.offsetParent !== null);
+      const sprintTableEnrichedOk = Boolean(
+        spNRBadges.length === 1 &&
+        spClaimBtnsLive.length === 1 && spClaimLiveTitle === spClaim && spClaimCopiedOk &&
+        spClaimBtnsProv.length === 0
+      );
+      const sprintDiag = {
+        view: appData.view,
+        hasActiveSprint: Boolean(appData.activeSprint),
+        nrAll: document.querySelectorAll('[data-sprint-bead-not-ready]').length,
+        nrVis: spNRBadges.length,
+        claimAll: document.querySelectorAll('[data-sprint-bead-claim-cmd]').length,
+        claimLiveVis: spClaimBtnsLive.length,
+        claimLiveTitle: spClaimLiveTitle,
+        claimCopiedOk: spClaimCopiedOk,
+        claimProvVis: spClaimBtnsProv.length,
+      };
+
+      // B35-7: Dynamic #graph-checkdep-copy-cmd label shows 'Copy bd dep add' / 'Copy bd dep remove' when tracker_cli === 'bd'.
+      appData.meta = Object.assign({}, origMeta || {}, { source_authority: { state: 'authoritative_sqlite', claim_safe: true }, source_kind: 'sqlite', tracker_cli: 'bd' });
+      window.BV_META = appData.meta;
+      appData.view = 'graph';
+      await new Promise(r => setTimeout(r, 60));
+      appData.graphCheckDepResult = { operation: 'add', canAdd: true, command: 'bd dep add cap-billing-a cap-hub-leaf' };
+      await new Promise(r => setTimeout(r, 50));
+      const addBtnText = (document.querySelector('#graph-checkdep-copy-cmd')?.textContent || '').trim();
+      appData.graphCheckDepResult = { operation: 'remove', canRemove: true, exists: true, command: 'bd dep remove cap-auth-ui cap-auth-root' };
+      await new Promise(r => setTimeout(r, 50));
+      const remBtnText = (document.querySelector('#graph-checkdep-copy-cmd')?.textContent || '').trim();
+      appData.graphCheckDepResult = null;
+      const dynamicDepLabelOk = addBtnText.includes('Copy bd dep add') && remBtnText.includes('Copy bd dep remove');
+
+      return {
+        liveMetaTrackerCliOk,
+        toastAboveModalOk,
+        cliHardeningOk,
+        trackFallbackOk,
+        wsUnroutedBlocked,
+        triageNoDriftAlertsOk,
+        driftCardAlertBtnOk,
+        modalRootBlockerClaimOk,
+        alertClickedOk,
+        alertProvGuardOk,
+        alertHistGuardOk,
+        sprintTableEnrichedOk,
+        dynamicDepLabelOk,
+        sprintDiag,
+      };
+    } finally {
+      appData.getSelectedIssueRootBlockers = origGetSelectedRootBlockers;
+      if (appData.selectedIssue) appData.closeIssue();
+      appData.graphCheckDepResult = null;
+      appData.timeTravelActive = origTimeTravel;
+      appData.meta = origMeta;
+      window.BV_META = origWinMeta;
+      appData.triageData = origTriage;
+      appData.driftData = origDrift;
+      appData.hasDrift = origHasDrift;
+      appData.sprintsData = origSprints;
+      appData.selectedSprintId = origSelSprint;
+      appData.copiedCommandText = origCopied;
+      appData.view = origView;
+      await new Promise(r => setTimeout(r, 60));
+    }
+  })()`);
+  const { sprintDiag, ...pass35AndWave40SpaChecks } = pass35AndWave40SpaCheck;
+  assert.deepEqual(pass35AndWave40SpaChecks, {
+    liveMetaTrackerCliOk: true,
+    toastAboveModalOk: true,
+    cliHardeningOk: true,
+    trackFallbackOk: true,
+    wsUnroutedBlocked: true,
+    triageNoDriftAlertsOk: true,
+    driftCardAlertBtnOk: true,
+    modalRootBlockerClaimOk: true,
+    alertClickedOk: true,
+    alertProvGuardOk: true,
+    alertHistGuardOk: true,
+    sprintTableEnrichedOk: true,
+    dynamicDepLabelOk: true,
+  }, `Pass 35 + Wave 40 SPA checks: ${JSON.stringify(pass35AndWave40SpaChecks)} sprintDiag=${JSON.stringify(sprintDiag)}`);
+
   // Wave 25: Issues quick filters (#filter-in-cycle-btn, #filter-articulation-btn), new sorts (pagerank/betweenness/due/estimate), and Detail Modal K-Core/Slack/Correlated Commits
   await click(page, 'a[href="#/issues"]');
   await waitFor(page, `${app}.view === 'issues'`, 'navigated to issues for Wave 25 quick filter and structural metric check');
@@ -5660,6 +5947,177 @@ async function standaloneGraphJourney(page) {
     closedGuardOk: true,
     provisionalGuardOk: true,
   }, `Wave 39 standalone graph checks (W39-1 bd CLI + env argv, W39-3 guarded node actions): ${JSON.stringify(wave39StandaloneAudit)}`);
+
+  // Pass 35 (B35-4/B35-5/B35-7) + Wave 40 (W40-3) + Pass 36 (B36-P1-1/B36-P2-6) Standalone HTML Graph checks:
+  // env -u/-- argv, top_picks fallback, bvCheckStandaloneDepRemoval 'bd dep remove', direct node.actions (outside triage top-10),
+  // [data-standalone-priority-cmd] LIVE CLICK surviving addMeta calls, provisional/workspace/as_of guards, and [not-ready] badge & root sort.
+  const pass35AndWave40StandaloneAudit = await evaluate(page, `(async () => {
+    const origTracker = DATA.tracker_cli;
+    const origAuth = DATA.source_authority;
+    const origSourceKind = DATA.source_kind;
+    const origTriage = DATA.triage;
+    const origAsOf = DATA.as_of;
+    const origLinks = DATA.links;
+    const origToastText = document.getElementById('toast')?.textContent || '';
+    const origDockedId = document.getElementById('docked-id')?.textContent || '';
+    const origDockedTitle = document.getElementById('docked-title')?.textContent || '';
+    const origDockedMetaHTML = document.getElementById('docked-meta')?.innerHTML || '';
+    const origDockedBadgesHTML = document.getElementById('docked-badges')?.innerHTML || '';
+    const origDockedRBHTML = document.getElementById('docked-root-blockers-list')?.innerHTML || '';
+    const origDockedRBDisplay = document.getElementById('docked-root-blockers')?.style.display || '';
+    const rootNode = DATA.nodes.find(n => n.id === 'cap-auth-root');
+    const billNode = DATA.nodes.find(n => n.id === 'cap-billing-a');
+    const origRootNotReady = rootNode ? rootNode.not_ready : undefined;
+    const origRootBlockedBy = rootNode ? rootNode.blocked_by : undefined;
+    const origBillBlockedBy = billNode ? billNode.blocked_by : undefined;
+    try {
+      DATA.tracker_cli = '';
+      DATA.triage = { recommendations: [{ id: 'x', actions: { claim: { argv: ['', 'env', '-u', 'FOO', '--', '/usr/bin/bd', 'update'] } } }] };
+      const envFlagCli = resolveStandaloneTrackerCLI();
+      DATA.triage = { quick_ref: { top_picks: [{ id: 'x', actions: { tracker: 'bd' } }] } };
+      const topPickCli = resolveStandaloneTrackerCLI();
+      DATA.tracker_cli = 'bd';
+      const bdRemRes = typeof window.bvCheckStandaloneDepRemoval === 'function'
+        ? window.bvCheckStandaloneDepRemoval('cap-auth-ui', 'cap-auth-root')
+        : null;
+      const cliAndRemOk = Boolean(envFlagCli === 'bd' && topPickCli === 'bd' && bdRemRes && typeof bdRemRes.command === 'string' && bdRemRes.command.startsWith('bd dep remove '));
+
+      // W40-3 + B36-P1-1: Direct node.actions + priority_action_command work even when DATA.triage is empty,
+      // AND clicking [data-standalone-priority-cmd] AFTER addMeta('Created', ...) fires toast (listener survives addMeta!).
+      DATA.triage = { recommendations: [] };
+      DATA.source_authority = { state: 'authoritative_sqlite', claim_safe: true };
+      DATA.source_kind = 'sqlite';
+      const baseNode = DATA.nodes.find(n => n.id === 'cap-hub-leaf');
+      const directClaim = 'cd -- /repo && bd update --json --claim -- cap-hub-leaf';
+      const directShow = 'cd -- /repo && bd show --json -- cap-hub-leaf';
+      const directPrio = 'cd -- /repo && bd update --json --priority=0 -- cap-hub-leaf';
+      const enrichedNode = Object.assign({}, baseNode, {
+        status: 'open',
+        priority: 3,
+        created_at: '2026-01-01 00:00',
+        updated_at: '2026-01-02 00:00',
+        suggested_priority: 0,
+        priority_direction: 'increase',
+        priority_reason: 'load-bearing',
+        priority_action_command: directPrio,
+        priority_action: { working_directory: '/repo' },
+        not_ready: false,
+        actions: { tracker: 'bd', claim: { shell: directClaim }, show: { shell: directShow } },
+      });
+      populatePanelContent('docked-', enrichedNode);
+      const prioBtn = document.querySelector('#docked-meta [data-standalone-priority-cmd]');
+      const toastEl = document.getElementById('toast');
+      if (toastEl) toastEl.textContent = '';
+      if (prioBtn) {
+        prioBtn.click();
+        await new Promise(r => setTimeout(r, 60));
+      }
+      const prioClickFiredToast = Boolean(toastEl && (toastEl.textContent || '').includes('Priority command'));
+      const directNodeActionsAndPrioOk = Boolean(
+        document.querySelector('#docked-meta [data-standalone-claim-cmd]')?.getAttribute('data-standalone-claim-cmd') === directClaim &&
+        document.querySelector('#docked-meta [data-standalone-show-cmd]')?.getAttribute('data-standalone-show-cmd') === directShow &&
+        prioBtn?.getAttribute('data-standalone-priority-cmd') === directPrio &&
+        prioClickFiredToast
+      );
+
+      // Provisional (claim_safe=false): suppresses Claim AND Priority while keeping Show!
+      DATA.source_authority = { state: 'provisional_jsonl', claim_safe: false };
+      populatePanelContent('docked-', enrichedNode);
+      const provisionalStandaloneOk = Boolean(
+        !document.querySelector('#docked-meta [data-standalone-claim-cmd]') &&
+        !document.querySelector('#docked-meta [data-standalone-priority-cmd]') &&
+        document.querySelector('#docked-meta [data-standalone-show-cmd]')
+      );
+
+      // Workspace unrouted rejection: getStandalonePriorityActionCommand & getStandaloneIssueActions drop unrouted cmds!
+      DATA.source_authority = { state: 'authoritative_sqlite', claim_safe: true };
+      DATA.source_kind = 'workspace';
+      const unroutedNode = Object.assign({}, enrichedNode, {
+        priority_action_command: 'bd update --json --priority=0 -- cap-hub-leaf',
+        priority_action: {},
+        actions: { tracker: 'bd', claim: { shell: 'bd update --claim -- cap-hub-leaf' }, show: { shell: 'bd show -- cap-hub-leaf' } },
+      });
+      const wsStandaloneUnroutedOk = getStandalonePriorityActionCommand(unroutedNode) === '' &&
+        getStandaloneIssueActions(unroutedNode, 'open') === null;
+      DATA.source_kind = 'sqlite';
+
+      // W40-3 + B36-P2-6: not_ready=true renders [not-ready] badge, suppresses Claim while keeping Show,
+      // renders [not-ready] (without ▶) in #docked-root-blockers-list, AND sorts genuinely ready P1 root
+      // (cap-billing-a) ahead of P0 [not-ready] root (cap-auth-root)!
+      populatePanelContent('docked-', Object.assign({}, enrichedNode, { not_ready: true }));
+      const nrSelfOk = Boolean(
+        (document.getElementById('docked-badges')?.textContent || '').includes('[not-ready]') &&
+        !document.querySelector('#docked-meta [data-standalone-claim-cmd]') &&
+        document.querySelector('#docked-meta [data-standalone-show-cmd]')
+      );
+      if (rootNode) {
+        rootNode.not_ready = true;
+        rootNode.blocked_by = [];
+      }
+      if (billNode) {
+        billNode.blocked_by = [];
+      }
+      DATA.links = origLinks
+        .filter(l => {
+          const s = typeof l.source === 'object' ? l.source.id : l.source;
+          return s !== 'cap-auth-root' && s !== 'cap-billing-a';
+        })
+        .concat([{ source: 'cap-hub-leaf', target: 'cap-billing-a', type: 'blocks' }]);
+      if (baseNode) populatePanelContent('docked-', baseNode);
+      const rbText = document.getElementById('docked-root-blockers-list')?.textContent || '';
+      const readyPos = rbText.indexOf('▶ cap-billing-a');
+      const nrPos = rbText.indexOf('cap-auth-root [not-ready]');
+      const notReadyStandaloneOk = nrSelfOk && readyPos >= 0 && nrPos > readyPos && !rbText.includes('▶ cap-auth-root');
+      DATA.links = origLinks;
+      if (rootNode) rootNode.blocked_by = origRootBlockedBy;
+      if (billNode) billNode.blocked_by = origBillBlockedBy;
+
+      // B35-7: DATA.as_of='HEAD' suppresses Claim, Show, AND Priority!
+      DATA.as_of = 'HEAD';
+      populatePanelContent('docked-', enrichedNode);
+      const historicalAsOfGuardOk = Boolean(
+        !document.querySelector('#docked-meta [data-standalone-claim-cmd]') &&
+        !document.querySelector('#docked-meta [data-standalone-show-cmd]') &&
+        !document.querySelector('#docked-meta [data-standalone-priority-cmd]')
+      );
+
+      return { cliAndRemOk, directNodeActionsAndPrioOk, provisionalStandaloneOk, wsStandaloneUnroutedOk, notReadyStandaloneOk, historicalAsOfGuardOk };
+    } finally {
+      DATA.links = origLinks;
+      if (rootNode) {
+        rootNode.not_ready = origRootNotReady;
+        rootNode.blocked_by = origRootBlockedBy;
+      }
+      if (billNode) billNode.blocked_by = origBillBlockedBy;
+      DATA.tracker_cli = origTracker;
+      DATA.source_authority = origAuth;
+      DATA.source_kind = origSourceKind;
+      DATA.triage = origTriage;
+      DATA.as_of = origAsOf;
+      const toastEl = document.getElementById('toast');
+      if (toastEl) toastEl.textContent = origToastText;
+      const idEl = document.getElementById('docked-id');
+      if (idEl) idEl.textContent = origDockedId;
+      const titleEl = document.getElementById('docked-title');
+      if (titleEl) titleEl.textContent = origDockedTitle;
+      const metaEl = document.getElementById('docked-meta');
+      if (metaEl) metaEl.innerHTML = origDockedMetaHTML;
+      const badgesEl = document.getElementById('docked-badges');
+      if (badgesEl) badgesEl.innerHTML = origDockedBadgesHTML;
+      const rbEl = document.getElementById('docked-root-blockers-list');
+      if (rbEl) rbEl.innerHTML = origDockedRBHTML;
+      const rbSec = document.getElementById('docked-root-blockers');
+      if (rbSec) rbSec.style.display = origDockedRBDisplay;
+    }
+  })()`);
+  assert.deepEqual(pass35AndWave40StandaloneAudit, {
+    cliAndRemOk: true,
+    directNodeActionsAndPrioOk: true,
+    provisionalStandaloneOk: true,
+    wsStandaloneUnroutedOk: true,
+    notReadyStandaloneOk: true,
+    historicalAsOfGuardOk: true,
+  }, `Pass 35 + Wave 40 standalone graph checks: ${JSON.stringify(pass35AndWave40StandaloneAudit)}`);
   assert.equal(recentAndPathAudit.highlightedLenOn, 3);
   assert.match(recentAndPathAudit.dimmedHeatmapColor, /^hsla\(.*0\.15\)$/, 'heatmap mode preserves path dimming');
   assert.equal(recentAndPathAudit.highlightedLenAfterOff, 0, 'toggling Path Finder OFF clears highlightedNodes dimming');
@@ -7171,6 +7629,8 @@ try {
     await waitFor(project, '!!navigator.serviceWorker.controller', 'project offline worker installed');
     await delay(500);
     await waitFor(project, `typeof Alpine !== 'undefined' && !${app}.loading && Number.isInteger(${app}.stats.total) && !${app}.error && !${app}.globalError`, 'project boot after worker activation');
+    const projectTrackerCli = await evaluate(project, `(${app}.meta?.tracker_cli || window.BV_META?.tracker_cli || '')`);
+    assert.ok(projectTrackerCli === 'br' || projectTrackerCli === 'bd', `B35-7 real project export expected un-mocked meta.tracker_cli ('br' or 'bd'), got ${JSON.stringify(projectTrackerCli)}`);
     await capture(project, 'boot');
     clean(project);
     console.log('ok: requested project export boot (known fixture journeys follow)');

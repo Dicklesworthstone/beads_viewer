@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/beads_viewer/pkg/analysis"
+	"github.com/Dicklesworthstone/beads_viewer/pkg/model"
 	"github.com/Dicklesworthstone/beads_viewer/pkg/recipe"
 
 	"github.com/charmbracelet/bubbles/list"
@@ -31,6 +32,7 @@ type IssueDelegate struct {
 	SortMode          SortMode                        // Active list sort mode (drives Risk/ETA badge visibility)
 	RiskByID          map[string]analysis.RiskSignals // Scoped operational risk signals for active issues
 	WhatIfBatchSet    map[string]bool                 // Issue IDs selected in main-list Batch What-If
+	Readiness         *model.ReadinessIndex           // Readiness index for [not-ready] label indicator (W40-5)
 }
 
 // IssueGroupItem is a navigable header in the existing issue list. It carries
@@ -105,46 +107,6 @@ func (d IssueDelegate) Render(w io.Writer, m list.Model, index int, listItem lis
 	// Calculate widths for right-side columns (fixed)
 	rightWidth := 0
 	var rightParts []string
-
-	// Operational Risk & ETA telemetry badges for active issues (W39-4)
-	if width >= 72 && !isClosedLikeStatus(i.Issue.Status) {
-		riskScore := 0.0
-		hasRisk := false
-		if d.RiskByID != nil {
-			if sig, ok := d.RiskByID[i.Issue.ID]; ok && sig.CompositeRisk > 0 {
-				riskScore = sig.CompositeRisk
-				hasRisk = true
-			}
-		} else if i.HasRisk && i.RiskScore > 0 {
-			riskScore = i.RiskScore
-			hasRisk = true
-		}
-		if hasRisk && (d.SortMode == SortRisk || riskScore >= 0.45) {
-			pct := int(riskScore*100 + 0.5)
-			if pct > 100 {
-				pct = 100
-			} else if pct < 0 {
-				pct = 0
-			}
-			riskStr := fmt.Sprintf("⚠%d%%", pct)
-			var riskStyled string
-			switch {
-			case riskScore >= 0.65:
-				riskStyled = t.Renderer.NewStyle().Foreground(ColorDanger).Bold(true).Render(riskStr)
-			case riskScore >= 0.45:
-				riskStyled = t.Renderer.NewStyle().Foreground(ColorWarning).Bold(true).Render(riskStr)
-			default:
-				riskStyled = t.MutedText.Render(riskStr)
-			}
-			rightParts = append(rightParts, riskStyled)
-			rightWidth += lipgloss.Width(riskStr) + 1
-		}
-		if d.SortMode == SortETA && i.HasETA && i.ETADays > 0 {
-			etaStr := fmt.Sprintf("~%.1fd", i.ETADays)
-			rightParts = append(rightParts, t.InfoText.Render(etaStr))
-			rightWidth += lipgloss.Width(etaStr) + 1
-		}
-	}
 
 	// Show Age and Comments only if we have reasonable width
 	if width > 60 {
@@ -253,6 +215,66 @@ func (d IssueDelegate) Render(w io.Writer, m list.Model, index int, listItem lis
 	// Diff badge width adjustment
 	if badge := i.DiffStatus.Badge(); badge != "" {
 		leftFixedWidth += lipgloss.Width(badge) + 1
+	}
+
+	// P35-A2-3 / W40-5: Operational Risk, ETA, and [not-ready] telemetry badges for active issues,
+	// added only when title budget remains >= 10 columns so narrow rows never clip.
+	if width >= 72 && !isClosedLikeStatus(i.Issue.Status) {
+		var telemetryParts []string
+		if !i.Issue.IsTemplate && !i.Issue.Pinned && i.Issue.Status != model.StatusPinned && !i.Issue.Ephemeral &&
+			d.Readiness != nil && d.Readiness.IsNotReady(i.Issue.ID) {
+			nrStr := "[not-ready]"
+			badgeW := lipgloss.Width(nrStr) + 1
+			if width-leftFixedWidth-rightWidth-badgeW-2 >= 10 {
+				telemetryParts = append(telemetryParts, t.MutedText.Render(nrStr))
+				rightWidth += badgeW
+			}
+		}
+		riskScore := 0.0
+		hasRisk := false
+		if d.RiskByID != nil {
+			if sig, ok := d.RiskByID[i.Issue.ID]; ok && sig.CompositeRisk > 0 {
+				riskScore = sig.CompositeRisk
+				hasRisk = true
+			}
+		} else if i.HasRisk && i.RiskScore > 0 {
+			riskScore = i.RiskScore
+			hasRisk = true
+		}
+		if hasRisk && (d.SortMode == SortRisk || riskScore >= 0.45) {
+			pct := int(riskScore*100 + 0.5)
+			if pct > 100 {
+				pct = 100
+			} else if pct < 0 {
+				pct = 0
+			}
+			riskStr := fmt.Sprintf("⚠%d%%", pct)
+			badgeW := lipgloss.Width(riskStr) + 1
+			if width-leftFixedWidth-rightWidth-badgeW-2 >= 10 {
+				var riskStyled string
+				switch {
+				case riskScore >= 0.65:
+					riskStyled = t.Renderer.NewStyle().Foreground(ColorDanger).Bold(true).Render(riskStr)
+				case riskScore >= 0.45:
+					riskStyled = t.Renderer.NewStyle().Foreground(ColorWarning).Bold(true).Render(riskStr)
+				default:
+					riskStyled = t.MutedText.Render(riskStr)
+				}
+				telemetryParts = append(telemetryParts, riskStyled)
+				rightWidth += badgeW
+			}
+		}
+		if d.SortMode == SortETA && i.HasETA && i.ETADays > 0 {
+			etaStr := fmt.Sprintf("~%.1fd", i.ETADays)
+			badgeW := lipgloss.Width(etaStr) + 1
+			if width-leftFixedWidth-rightWidth-badgeW-2 >= 10 {
+				telemetryParts = append(telemetryParts, t.InfoText.Render(etaStr))
+				rightWidth += badgeW
+			}
+		}
+		if len(telemetryParts) > 0 {
+			rightParts = append(telemetryParts, rightParts...)
+		}
 	}
 
 	// Title gets everything in between
@@ -510,7 +532,12 @@ func (d IssueDelegate) renderConfiguredRow(w io.Writer, m list.Model, index int,
 	if diffBadge := item.DiffStatus.Badge(); diffBadge != "" {
 		inlineBadges = append(inlineBadges, diffBadge)
 	}
+	var optionalTelemetryBadges []string
 	if width >= 72 && !isClosedLikeStatus(item.Issue.Status) {
+		if !item.Issue.IsTemplate && !item.Issue.Pinned && item.Issue.Status != model.StatusPinned && !item.Issue.Ephemeral &&
+			d.Readiness != nil && d.Readiness.IsNotReady(item.Issue.ID) {
+			optionalTelemetryBadges = append(optionalTelemetryBadges, "[not-ready]")
+		}
 		riskScore := 0.0
 		hasRisk := false
 		if d.RiskByID != nil {
@@ -529,15 +556,11 @@ func (d IssueDelegate) renderConfiguredRow(w io.Writer, m list.Model, index int,
 			} else if pct < 0 {
 				pct = 0
 			}
-			inlineBadges = append(inlineBadges, fmt.Sprintf("⚠%d%%", pct))
+			optionalTelemetryBadges = append(optionalTelemetryBadges, fmt.Sprintf("⚠%d%%", pct))
 		}
 		if d.SortMode == SortETA && item.HasETA && item.ETADays > 0 {
-			inlineBadges = append(inlineBadges, fmt.Sprintf("~%.1fd", item.ETADays))
+			optionalTelemetryBadges = append(optionalTelemetryBadges, fmt.Sprintf("~%.1fd", item.ETADays))
 		}
-	}
-	badgePrefix := ""
-	if len(inlineBadges) > 0 {
-		badgePrefix = strings.Join(inlineBadges, " ")
 	}
 	var metrics []string
 	for _, name := range d.MetricNames {
@@ -547,6 +570,28 @@ func (d IssueDelegate) renderConfiguredRow(w io.Writer, m list.Model, index int,
 			text = fmt.Sprintf("%s:%.3g", name, value)
 		}
 		metrics = append(metrics, text)
+	}
+	// P35-A2-3: Only attach Risk/ETA inline badges in configured rows when title budget remains >= 10 cells.
+	if len(optionalTelemetryBadges) > 0 {
+		baseAvail := max(1, width-fixedWidth-(len(columns)-1)*3)
+		if len(metrics) > 0 {
+			baseAvail = max(min(8, baseAvail), baseAvail-(lipgloss.Width(strings.Join(metrics, " "))+3))
+		}
+		usedBadgeW := 0
+		if len(inlineBadges) > 0 {
+			usedBadgeW = lipgloss.Width(strings.Join(inlineBadges, " ")) + 1
+		}
+		for _, tb := range optionalTelemetryBadges {
+			addW := lipgloss.Width(tb) + 1
+			if baseAvail-usedBadgeW-addW >= 10 {
+				inlineBadges = append(inlineBadges, tb)
+				usedBadgeW += addW
+			}
+		}
+	}
+	badgePrefix := ""
+	if len(inlineBadges) > 0 {
+		badgePrefix = strings.Join(inlineBadges, " ")
 	}
 	if titleIndex >= 0 {
 		available := max(1, width-fixedWidth-(len(columns)-1)*3)

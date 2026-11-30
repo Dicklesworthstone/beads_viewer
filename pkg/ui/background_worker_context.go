@@ -88,7 +88,7 @@ func loadIssuesForReloadContextWithDegraded(ctx context.Context, path string, op
 	// Build authority before hiding satisfied tombstones or recipe-filtered
 	// blockers. The read transaction is already closed before graph work.
 	result := reloadIssueData{
-		Authority:         model.NewReadinessIndex(issues),
+		Authority:         newTUIReadinessIndex(issues),
 		AuthorityHash:     analysis.ComputeDataHash(issues),
 		AuthorityComplete: complete,
 	}

@@ -353,6 +353,9 @@ func (m *Model) renderSprintDashboardWithFocus(keepBeadVisible bool) string {
 			if m.listWhatIfBatchSet != nil && m.listWhatIfBatchSet[iss.ID] {
 				metaParts = append(metaParts, "W")
 			}
+			if !isClosed && !iss.IsTemplate && !iss.Pinned && iss.Status != model.StatusPinned && !iss.Ephemeral && sprintReadiness != nil && sprintReadiness.IsNotReady(iss.ID) {
+				metaParts = append(metaParts, "not-ready")
+			}
 			metaParts = append(metaParts, fmt.Sprintf("P%d", iss.Priority))
 			if iss.EstimatedMinutes != nil && *iss.EstimatedMinutes > 0 {
 				if *iss.EstimatedMinutes >= 60 {
@@ -613,6 +616,7 @@ func (m *Model) handleSprintKeys(msg tea.KeyMsg) *Model {
 		// Exit sprint view
 		m.isSprintView = false
 		m.focused = focusList
+		m.syncListWhatIfBatch()
 	case "j", "down":
 		// Next sprint
 		if len(m.sprints) > 1 && m.selectedSprint != nil {
@@ -695,6 +699,7 @@ func (m *Model) handleSprintKeys(msg tea.KeyMsg) *Model {
 		}
 		m.isSprintView = false
 		m.focused = focusList
+		m.syncListWhatIfBatch()
 		if m.isSplitView {
 			m.focused = focusDetail
 		} else {

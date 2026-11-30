@@ -3451,3 +3451,132 @@ func TestWave22_SaveConfigPreservesExplicitZerosFromDefaultConfig(t *testing.T) 
 		t.Fatalf("reloaded explicit zeros lost: high=%d dup=%d", reloaded.HighImpactPriorityMax, reloaded.DuplicateMaxAlerts)
 	}
 }
+
+func TestWave40_DriftAlertVerifiedActionsAndNotReadyGate(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	mkOrigin := func(localID string) *model.IssueOrigin {
+		return &model.IssueOrigin{
+			Tracker:          "br",
+			Database:         "/repo/.beads/beads.db",
+			Executable:       "/usr/local/bin/br",
+			WorkingDirectory: "/repo",
+			TrackerDirectory: "/repo/.beads",
+			LocalID:          localID,
+			SupportsClaim:    true,
+		}
+	}
+
+	issues := []model.Issue{
+		// Stale open issue + high-impact blocker (P4 priority mismatch candidate unblocking 3 P0 issues!)
+		{
+			ID: "BLK-1", Title: "Core database schema migration engine", Status: model.StatusOpen,
+			Priority: 4, IssueType: model.TypeTask, Labels: []string{"wip"},
+			CreatedAt: now.AddDate(0, 0, -45), UpdatedAt: now.AddDate(0, 0, -40),
+			Origin: mkOrigin("BLK-1"),
+		},
+		{
+			ID: "DEP-1", Title: "Service alpha startup", Status: model.StatusOpen, Priority: 0, IssueType: model.TypeTask,
+			CreatedAt: now.AddDate(0, 0, -2), UpdatedAt: now.AddDate(0, 0, -1),
+			Dependencies: []*model.Dependency{{IssueID: "DEP-1", DependsOnID: "BLK-1", Type: model.DepBlocks}},
+			Origin:       mkOrigin("DEP-1"),
+		},
+		{
+			ID: "DEP-2", Title: "Service beta checkout", Status: model.StatusOpen, Priority: 0, IssueType: model.TypeTask,
+			CreatedAt: now.AddDate(0, 0, -2), UpdatedAt: now.AddDate(0, 0, -1),
+			Dependencies: []*model.Dependency{{IssueID: "DEP-2", DependsOnID: "BLK-1", Type: model.DepBlocks}},
+			Origin:       mkOrigin("DEP-2"),
+		},
+		{
+			ID: "DEP-3", Title: "Service gamma billing", Status: model.StatusOpen, Priority: 0, IssueType: model.TypeTask,
+			CreatedAt: now.AddDate(0, 0, -2), UpdatedAt: now.AddDate(0, 0, -1),
+			Dependencies: []*model.Dependency{{IssueID: "DEP-3", DependsOnID: "BLK-1", Type: model.DepBlocks}},
+			Origin:       mkOrigin("DEP-3"),
+		},
+		// Abandoned claim
+		{
+			ID: "ABD-1", Title: "Stuck worker task", Status: model.StatusInProgress, Priority: 2, IssueType: model.TypeTask,
+			Assignee: "alice", CreatedAt: now.AddDate(0, 0, -35), UpdatedAt: now.AddDate(0, 0, -30),
+			Origin: mkOrigin("ABD-1"),
+		},
+		// Potential duplicate pair
+		{
+			ID: "DUP-1", Title: "Implement OAuth2 token refresh retry handler for gateway", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeTask,
+			CreatedAt: now.AddDate(0, 0, -2), UpdatedAt: now.AddDate(0, 0, -1),
+			Origin: mkOrigin("DUP-1"),
+		},
+		{
+			ID: "DUP-2", Title: "Implement OAuth2 token refresh retry handler for gateway", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeTask,
+			CreatedAt: now.AddDate(0, 0, -2), UpdatedAt: now.AddDate(0, 0, -1),
+			Origin: mkOrigin("DUP-2"),
+		},
+	}
+
+	bl := &baseline.Baseline{Stats: baseline.GraphStats{NodeCount: len(issues)}}
+	cur := &baseline.Baseline{Stats: baseline.GraphStats{NodeCount: len(issues)}}
+	cfg := DefaultConfig()
+	cfg.BlockingCascadeInfo = 2
+	cfg.HighImpactUnblockMin = 2
+	cfg.HighImpactPriorityMax = 1
+	cfg.PriorityMismatchMinConfidence = 0.2
+
+	// 1. Live calculation without NotReadyLabels: all 6 alert types carry verified Action & ActionCommand.
+	calc := NewCalculator(bl, cur, cfg)
+	calc.SetNow(now)
+	calc.SetIssues(issues)
+	res := calc.Calculate()
+
+	byType := make(map[AlertType]Alert)
+	for _, al := range res.Alerts {
+		if _, exists := byType[al.Type]; !exists {
+			byType[al.Type] = al
+		}
+	}
+	for _, want := range []struct {
+		typ    AlertType
+		substr string
+	}{
+		{AlertStaleIssue, "'show' '--json' '--' 'BLK-1'"},
+		{AlertAbandonedClaim, "'show' '--json' '--' 'ABD-1'"},
+		{AlertBlockingCascade, "'update' '--json' '--claim' '--' 'BLK-1'"},
+		{AlertHighImpactUnblock, "'update' '--json' '--claim' '--' 'BLK-1'"},
+		{AlertPotentialDuplicate, "'dep' 'add' '--json' '--type' 'related'"},
+		{AlertPriorityMismatch, "'--priority="},
+	} {
+		al, ok := byType[want.typ]
+		if !ok {
+			t.Fatalf("W40-1 expected alert type %s to fire, got alerts=%+v", want.typ, res.Alerts)
+		}
+		if al.Action == nil || !strings.Contains(al.ActionCommand, want.substr) {
+			t.Fatalf("W40-1 alert %s expected verified ActionCommand containing %q, got cmd=%q action=%+v reason=%q",
+				want.typ, want.substr, al.ActionCommand, al.Action, al.ActionUnavailableReason)
+		}
+	}
+
+	// 2. With NotReadyLabels=["wip"], blocking_cascade & high_impact_unblock MUST still fire and withhold Claim on BLK-1!
+	calcNR := NewCalculator(bl, cur, cfg)
+	calcNR.SetNow(now)
+	calcNR.SetIssues(issues)
+	calcNR.SetReadiness(model.NewReadinessIndex(issues).WithNotReadyLabels([]string{"wip"}))
+	resNR := calcNR.Calculate()
+	seenCascadeNR := false
+	seenUnblockNR := false
+	for _, al := range resNR.Alerts {
+		if (al.Type == AlertBlockingCascade || al.Type == AlertHighImpactUnblock) && al.IssueID == "BLK-1" {
+			if al.Type == AlertBlockingCascade {
+				seenCascadeNR = true
+			}
+			if al.Type == AlertHighImpactUnblock {
+				seenUnblockNR = true
+			}
+			if al.Action != nil || al.ActionCommand != "" {
+				t.Fatalf("W40-1 not-ready label must withhold Claim on %s alert, got cmd=%q", al.Type, al.ActionCommand)
+			}
+			if al.ActionUnavailableReason == "" {
+				t.Fatalf("W40-1 expected ActionUnavailableReason when Claim withheld on not-ready %s", al.Type)
+			}
+		}
+	}
+	if !seenCascadeNR || !seenUnblockNR {
+		t.Fatalf("W40-1 expected both blocking_cascade and high_impact_unblock alerts on not-ready BLK-1 (cascade=%v unblock=%v)", seenCascadeNR, seenUnblockNR)
+	}
+}

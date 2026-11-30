@@ -396,11 +396,15 @@ type Staleness struct {
 
 // Alert represents a proactive warning (future: from alerts engine)
 type Alert struct {
-	Type     string   `json:"type"`     // "stale", "velocity_drop", "cycle", "duplicate"
-	Severity string   `json:"severity"` // "info", "warning", "error"
-	Message  string   `json:"message"`
-	IssueID  string   `json:"issue_id,omitempty"`
-	IssueIDs []string `json:"issue_ids,omitempty"`
+	Type                    string              `json:"type"`     // "stale", "velocity_drop", "cycle", "duplicate"
+	Severity                string              `json:"severity"` // "info", "warning", "error"
+	Message                 string              `json:"message"`
+	IssueID                 string              `json:"issue_id,omitempty"`
+	IssueIDs                []string            `json:"issue_ids,omitempty"`
+	SuggestedAction         string              `json:"suggested_action,omitempty"`
+	Action                  *model.IssueCommand `json:"action,omitempty"`
+	ActionCommand           string              `json:"action_command,omitempty"`
+	ActionUnavailableReason string              `json:"action_unavailable_reason,omitempty"`
 }
 
 // CommandHelpers provides copy-paste commands for common actions

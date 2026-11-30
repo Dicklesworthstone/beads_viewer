@@ -1871,6 +1871,13 @@ func registerPhaseTwoRobotHandlers(registry *RobotRegistry, cfg phaseTwoRobotHan
 		Handler: func(ctx RobotContext) error {
 			graphIssues := ctx.GraphIssues()
 			analyzer := ctx.GraphAnalyzer()
+			if nrLabels := resolveNotReadyLabels(phaseThreeRobotHandlerConfig{NotReadyLabels: cfg.NotReadyLabels}); len(nrLabels) > 0 {
+				r := ctx.Readiness
+				if r == nil {
+					r = model.NewReadinessIndex(graphIssues)
+				}
+				analyzer.SetReadinessScope(r.WithNotReadyLabels(nrLabels), ctx.CandidateIDs)
+			}
 			if cfg.ForceFullAnalysis != nil && *cfg.ForceFullAnalysis {
 				fullCfg := analysis.FullAnalysisConfig()
 				analyzer.SetConfig(&fullCfg)
@@ -2000,6 +2007,13 @@ func registerPhaseTwoRobotHandlers(registry *RobotRegistry, cfg phaseTwoRobotHan
 			driftNow := ctx.ReferenceNow()
 			graphIssues := ctx.GraphIssues()
 			analyzer := ctx.GraphAnalyzer()
+			if nrLabels := resolveNotReadyLabels(phaseThreeRobotHandlerConfig{NotReadyLabels: cfg.NotReadyLabels}); len(nrLabels) > 0 {
+				r := ctx.Readiness
+				if r == nil {
+					r = model.NewReadinessIndex(graphIssues)
+				}
+				analyzer.SetReadinessScope(r.WithNotReadyLabels(nrLabels), ctx.CandidateIDs)
+			}
 			analyzer.SetNow(driftNow)
 			if cfg.ForceFullAnalysis != nil && *cfg.ForceFullAnalysis {
 				fullCfg := analysis.FullAnalysisConfig()
@@ -2055,6 +2069,7 @@ func registerPhaseTwoRobotHandlers(registry *RobotRegistry, cfg phaseTwoRobotHan
 			}
 			attachSourceDiffsForContext(calc, ctx, driftConfig.SourceDriftMaxAlerts)
 			result := calc.Calculate()
+			gateDriftAlertActions(result, ctx)
 			if !baselineMatchesContext(bl, ctx) {
 				result.SkippedChecks = append(result.SkippedChecks, drift.SkippedCheck{
 					Type:   drift.AlertType("baseline_scope_mismatch"),
@@ -3714,6 +3729,9 @@ func buildRobotInsightsPayload(ctx RobotContext, includeInactive, forceFull bool
 		// even when the analysis itself runs deterministically to completion.
 		output.AdvancedInsights.ParallelGain.Status.DurationMs = 0
 	}
+	if output.AdvancedInsights != nil {
+		gateCycleBreakActions(output.AdvancedInsights.CycleBreak, ctx)
+	}
 
 	return output, nil
 }
@@ -4056,7 +4074,11 @@ func handleRobotTriage(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) error
 
 	// W37-1: Merge full proactive + saved-baseline drift alerts into --robot-triage
 	// (matching data/triage.json, agent-brief/triage.json, --robot-alerts, and TUI Alerts).
-	attachDriftAlertsToTriage(&triage, ctx, nil, nil, ctx.GraphIssues(), forceFull)
+	driftCtx := ctx
+	if nrLabels := resolveNotReadyLabels(cfg); len(nrLabels) > 0 && driftCtx.Readiness != nil {
+		driftCtx.Readiness = driftCtx.Readiness.WithNotReadyLabels(nrLabels)
+	}
+	attachDriftAlertsToTriage(&triage, driftCtx, nil, nil, ctx.GraphIssues(), forceFull)
 
 	var feedbackInfo *analysis.FeedbackJSON
 	if feedbackData != nil && len(feedbackData.Events) > 0 {
@@ -6987,6 +7009,15 @@ func handleRobotOrphans(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) erro
 		if err != nil {
 			return err
 		}
+	} else if ctx.CandidateIDs != nil && len(ctx.CandidateIDs) == 0 {
+		// P35-A1-4: Explicit scope resolving to 0 in-scope beads short-circuits to an empty orphan report
+		// matching workspace detectWorkspaceOrphans behavior (0 commits, 0 orphans, 0 candidates).
+		orphanReport = &correlation.OrphanReport{
+			GeneratedAt: ctx.ReferenceNow(),
+			DataHash:    ctx.DataHash,
+			Candidates:  []correlation.OrphanCandidate{},
+			ByBead:      map[string][]string{},
+		}
 	} else {
 		orphanCtx := ctx
 		orphanCtx.Issues = labelAnalysisIssuesForContext(ctx)
@@ -7074,9 +7105,9 @@ func filterOrphanReportWithScope(orphanReport *correlation.OrphanReport, minScor
 			if candidate.ExcludedByScope {
 				if orphanReport.Stats.OrphanCount > 0 {
 					orphanReport.Stats.OrphanCount--
-				}
-				if orphanReport.Stats.TotalCommits > 0 {
-					orphanReport.Stats.TotalCommits--
+					if orphanReport.Stats.TotalCommits > orphanReport.Stats.CorrelatedCount {
+						orphanReport.Stats.TotalCommits--
+					}
 				}
 				continue
 			}
@@ -7091,9 +7122,9 @@ func filterOrphanReportWithScope(orphanReport *correlation.OrphanReport, minScor
 				if len(scopedProb) == 0 {
 					if orphanReport.Stats.OrphanCount > 0 {
 						orphanReport.Stats.OrphanCount--
-					}
-					if orphanReport.Stats.TotalCommits > 0 {
-						orphanReport.Stats.TotalCommits--
+						if orphanReport.Stats.TotalCommits > orphanReport.Stats.CorrelatedCount {
+							orphanReport.Stats.TotalCommits--
+						}
 					}
 					continue
 				}
@@ -7434,6 +7465,40 @@ func handleRobotBlockerChain(ctx RobotContext, cfg phaseThreeRobotHandlerConfig)
 		fmt.Fprintf(ctx.StderrOrDefault(), "Issue not found: %s\n", targetID)
 		return newReportedRobotHandlerExit(1)
 	}
+	// P35-A1-1: Historical or unproven sources must never report claimable=true.
+	historical := ctx.AsOf != "" || ctx.AsOfCommit != ""
+	if !ctx.claimsProven() || historical {
+		for i := range result.Chain {
+			result.Chain[i].Claimable = false
+		}
+		for i := range result.RootBlockers {
+			result.RootBlockers[i].Claimable = false
+		}
+	}
+	// W40-4: Attach authority-gated verified IssueActions onto blocker chain & root-blocker entries.
+	if !historical {
+		issueByID := make(map[string]model.Issue, len(graphIssues))
+		for _, iss := range graphIssues {
+			issueByID[iss.ID] = iss
+		}
+		attachEntryActions := func(entries []analysis.BlockerChainEntry) {
+			for i := range entries {
+				iss, ok := issueByID[entries[i].ID]
+				if !ok || iss.Origin == nil {
+					continue
+				}
+				acts := iss.Actions(entries[i].Claimable)
+				if !ctx.claimsProven() {
+					acts.Claim = nil
+				}
+				if acts.Claim != nil || acts.Show != nil {
+					entries[i].Actions = &acts
+				}
+			}
+		}
+		attachEntryActions(result.Chain)
+		attachEntryActions(result.RootBlockers)
+	}
 
 	output := struct {
 		RobotEnvelope
@@ -7469,13 +7534,47 @@ func handleRobotWhatIf(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) error
 	if len(targetIDs) == 0 {
 		return fmt.Errorf("--robot-whatif requires an issue ID (or comma-separated IDs)")
 	}
+	graphIssues := ctx.GraphIssues()
+	readiness := ctx.Readiness
+	if readiness == nil {
+		readiness = model.NewReadinessIndex(graphIssues)
+	}
+	if nrLabels := resolveNotReadyLabels(cfg); len(nrLabels) > 0 {
+		readiness = readiness.WithNotReadyLabels(nrLabels)
+	}
 	analyzer := ctx.GraphAnalyzer()
-	analyzer.SetNow(ctx.ReferenceNow())
+	analyzer.SetReadinessScope(readiness, ctx.CandidateIDs)
+	now := ctx.ReferenceNow()
+	analyzer.SetNow(now)
 	if cfg.ForceFullAnalysis != nil && *cfg.ForceFullAnalysis {
 		fullCfg := analysis.FullAnalysisConfig()
 		analyzer.SetConfig(&fullCfg)
 	}
 	stats := analyzer.Analyze()
+	issueByID := make(map[string]model.Issue, len(graphIssues))
+	for _, iss := range graphIssues {
+		issueByID[iss.ID] = iss
+	}
+	historical := ctx.AsOf != "" || ctx.AsOfCommit != ""
+	annotateWhatIfAction := func(id string) (claimable, notReady bool, actions *model.IssueActions) {
+		iss, ok := issueByID[id]
+		if !ok {
+			return false, false, nil
+		}
+		isClosed := iss.Status.IsClosed() || iss.Status.IsTombstone()
+		notReady = !isClosed && readiness.IsNotReady(id)
+		claimable = !historical && ctx.claimsProven() && !isClosed && readiness.Claimable(id, now)
+		if !historical && iss.Origin != nil {
+			acts := iss.Actions(claimable)
+			if !ctx.claimsProven() {
+				acts.Claim = nil
+			}
+			if acts.Claim != nil || acts.Show != nil {
+				actions = &acts
+			}
+		}
+		return claimable, notReady, actions
+	}
 
 	// Preserve the exact single-ID JSON contract; emit batch_result when simulating multiple IDs (W31-2).
 	if len(targetIDs) == 1 {
@@ -7485,6 +7584,7 @@ func handleRobotWhatIf(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) error
 			fmt.Fprintf(ctx.StderrOrDefault(), "Issue not found: %s\n", targetID)
 			return newReportedRobotHandlerExit(1)
 		}
+		result.Claimable, result.NotReady, result.Actions = annotateWhatIfAction(targetID)
 		output := struct {
 			RobotEnvelope
 			Result *analysis.WhatIfResult `json:"result"`
@@ -7506,6 +7606,9 @@ func handleRobotWhatIf(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) error
 	if len(batch.MissingIDs) > 0 {
 		fmt.Fprintf(ctx.StderrOrDefault(), "Issue(s) not found: %s\n", strings.Join(batch.MissingIDs, ", "))
 		return newReportedRobotHandlerExit(1)
+	}
+	for i := range batch.Issues {
+		batch.Issues[i].Claimable, batch.Issues[i].NotReady, batch.Issues[i].Actions = annotateWhatIfAction(batch.Issues[i].IssueID)
 	}
 	output := struct {
 		RobotEnvelope
@@ -8283,6 +8386,27 @@ func handleRobotCausality(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) er
 	return nil
 }
 
+// gateCycleBreakActions enforces historical and source-authority gates on
+// verified MutationRemoveDependency commands attached to CycleBreakItem entries (W40-6).
+func gateCycleBreakActions(cb *analysis.CycleBreakResult, ctx RobotContext) {
+	if cb == nil || len(cb.Suggestions) == 0 {
+		return
+	}
+	historical := ctx.AsOf != "" || ctx.AsOfCommit != ""
+	if !historical && ctx.claimsProven() {
+		return
+	}
+	reason := "source authority is incomplete or stale"
+	if historical {
+		reason = "historical snapshot is read-only"
+	}
+	for i := range cb.Suggestions {
+		cb.Suggestions[i].Action = nil
+		cb.Suggestions[i].ActionCommand = ""
+		cb.Suggestions[i].ActionUnavailableReason = reason
+	}
+}
+
 // attachPriorityRecommendationAction binds an authority-verified MutationSetPriority
 // command to a priority recommendation when SuggestedPriority != CurrentPriority (W38-7).
 func attachPriorityRecommendationAction(rec *analysis.PriorityRecommendation, iss model.Issue, ok bool, ctx RobotContext) {
@@ -8361,6 +8485,10 @@ func handleRobotSprintShow(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) e
 	if readiness == nil {
 		readiness = model.NewReadinessIndex(sprintGraphIssues)
 	}
+	if nrLabels := resolveNotReadyLabels(cfg); len(nrLabels) > 0 {
+		readiness = readiness.WithNotReadyLabels(nrLabels)
+	}
+	historical := ctx.AsOf != "" || ctx.AsOfCommit != ""
 	projectDir, _ := ctx.ProjectDirOrDefault()
 	driftCfg, cfgErr := drift.LoadConfig(projectDir)
 	if cfgErr != nil || driftCfg == nil {
@@ -8386,6 +8514,18 @@ func handleRobotSprintShow(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) e
 			openSprintIssues = append(openSprintIssues, iss)
 		}
 		isBlocked := !isClosed && (iss.Status == model.StatusBlocked || len(readiness.Blockers(iss.ID)) > 0)
+		isNotReady := !isClosed && readiness.IsNotReady(iss.ID)
+		isClaimable := !historical && ctx.claimsProven() && !isClosed && readiness.Claimable(iss.ID, now)
+		var beadActions *model.IssueActions
+		if !historical && iss.Origin != nil {
+			acts := iss.Actions(isClaimable)
+			if !ctx.claimsProven() {
+				acts.Claim = nil
+			}
+			if acts.Claim != nil || acts.Show != nil {
+				beadActions = &acts
+			}
+		}
 		beads = append(beads, exportSprintBead{
 			ID:               iss.ID,
 			Title:            iss.Title,
@@ -8395,6 +8535,9 @@ func handleRobotSprintShow(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) e
 			Assignee:         iss.Assignee,
 			EstimatedMinutes: iss.EstimatedMinutes,
 			IsBlocked:        isBlocked,
+			Claimable:        isClaimable,
+			NotReady:         isNotReady,
+			Actions:          beadActions,
 		})
 	}
 	scopedSprint.BeadIDs = dedupedBeadIDs
@@ -8435,6 +8578,28 @@ func handleRobotSprintShow(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) e
 			capStats = s
 		}
 		capInfo = buildPlanCapacity(openSprintIssues, ctx.VelocityIssues(), capStats, ctx.CandidateIDs, now)
+		// W40-4: Enrich active sprint beads with ETA & operational risk telemetry.
+		if capStats != nil {
+			velIssues := ctx.VelocityIssues()
+			if len(velIssues) == 0 {
+				velIssues = sprintGraphIssues
+			}
+			etaCtx := analysis.NewETAContext(velIssues, capStats, now)
+			riskMap := analysis.ComputeAllRiskSignalsWithReadiness(issueMap, capStats, readiness, now)
+			for i := range beads {
+				iss, ok := issueMap[beads[i].ID]
+				if !ok || iss.Status.IsClosed() || iss.Status.IsTombstone() || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned {
+					continue
+				}
+				if est := etaCtx.EstimateForIssue(iss, 1); !est.ETADate.IsZero() && est.EstimatedDays > 0 {
+					d := math.Round(est.EstimatedDays*10) / 10
+					beads[i].ETADays = &d
+				}
+				if sig, ok := riskMap[iss.ID]; ok && sig.CompositeRisk > 0 {
+					beads[i].RiskScore = math.Round(sig.CompositeRisk*1000) / 1000
+				}
+			}
+		}
 	}
 	isActive := scopedSprint.IsActiveAt(now)
 	sprintStatus := "active"
@@ -8553,10 +8718,18 @@ func handleRobotCapacity(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) err
 	}
 
 	readiness := analyzer.Readiness()
+	if nrLabels := resolveNotReadyLabels(cfg); len(nrLabels) > 0 && readiness != nil {
+		readiness = readiness.WithNotReadyLabels(nrLabels)
+	}
+	historical := ctx.AsOf != "" || ctx.AsOfCommit != ""
 	actionable := make([]string, 0)
+	claimableCount := 0
 	for _, issue := range openIssues {
 		if readiness.Ready(issue.ID, now) {
 			actionable = append(actionable, issue.ID)
+		}
+		if !historical && ctx.claimsProven() && readiness.Claimable(issue.ID, now) {
+			claimableCount++
 		}
 	}
 
@@ -8589,10 +8762,13 @@ func handleRobotCapacity(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) err
 	}
 
 	type bottleneck struct {
-		ID          string   `json:"id"`
-		Title       string   `json:"title"`
-		BlocksCount int      `json:"blocks_count"`
-		Blocks      []string `json:"blocks,omitempty"`
+		ID          string              `json:"id"`
+		Title       string              `json:"title"`
+		BlocksCount int                 `json:"blocks_count"`
+		Blocks      []string            `json:"blocks,omitempty"`
+		Claimable   bool                `json:"claimable"`
+		NotReady    bool                `json:"not_ready,omitempty"`
+		Actions     *model.IssueActions `json:"actions,omitempty"`
 	}
 	openSet := make(map[string]bool, len(openIssues))
 	for _, issue := range openIssues {
@@ -8614,11 +8790,26 @@ func handleRobotCapacity(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) err
 	bottlenecks := make([]bottleneck, 0)
 	for _, issue := range openIssues {
 		if len(blocks[issue.ID]) > 1 {
+			isNotReady := readiness.IsNotReady(issue.ID)
+			isClaimable := !historical && ctx.claimsProven() && readiness.Claimable(issue.ID, now)
+			var acts *model.IssueActions
+			if !historical && issue.Origin != nil {
+				a := issue.Actions(isClaimable)
+				if !ctx.claimsProven() {
+					a.Claim = nil
+				}
+				if a.Claim != nil || a.Show != nil {
+					acts = &a
+				}
+			}
 			bottlenecks = append(bottlenecks, bottleneck{
 				ID:          issue.ID,
 				Title:       issue.Title,
 				BlocksCount: len(blocks[issue.ID]),
 				Blocks:      blocks[issue.ID],
+				Claimable:   isClaimable,
+				NotReady:    isNotReady,
+				Actions:     acts,
 			})
 		}
 	}
@@ -8628,6 +8819,7 @@ func handleRobotCapacity(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) err
 		}
 		return bottlenecks[i].BlocksCount > bottlenecks[j].BlocksCount
 	})
+	totalActionable := len(actionable)
 	bottleneckLimit := 5
 	if cfg.RobotMaxResults != nil && *cfg.RobotMaxResults > 0 {
 		bottleneckLimit = *cfg.RobotMaxResults
@@ -8657,6 +8849,7 @@ func handleRobotCapacity(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) err
 		CriticalPathLen     int          `json:"critical_path_length"`
 		CriticalPath        []string     `json:"critical_path"`
 		ActionableCount     int          `json:"actionable_count"`
+		ClaimableCount      int          `json:"claimable_count"`
 		Actionable          []string     `json:"actionable"`
 		Bottlenecks         []bottleneck `json:"bottlenecks,omitempty"`
 	}{
@@ -8675,7 +8868,8 @@ func handleRobotCapacity(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) err
 		GrahamMaxDays:       graham.GrahamMaxDays,
 		CriticalPathLen:     len(longestChain),
 		CriticalPath:        longestChain,
-		ActionableCount:     len(actionable),
+		ActionableCount:     totalActionable,
+		ClaimableCount:      claimableCount,
 		Actionable:          actionable,
 		Bottlenecks:         bottlenecks,
 	}
@@ -9406,7 +9600,38 @@ func computeDriftResultForContext(ctx RobotContext, analyzer *analysis.Analyzer,
 		return nil, false, fmt.Errorf("preparing alerts: issue rows do not match the scoped analyzer")
 	}
 	attachSourceDiffsForContext(calc, ctx, driftConfig.SourceDriftMaxAlerts)
-	return calc.Calculate(), scopeMismatchSkipped, nil
+	res := calc.Calculate()
+	gateDriftAlertActions(res, ctx)
+	return res, scopeMismatchSkipped, nil
+}
+
+// gateDriftAlertActions enforces historical and source-authority gates on
+// verified tracker commands attached to drift alerts (W40-1).
+func gateDriftAlertActions(res *drift.Result, ctx RobotContext) {
+	if res == nil || len(res.Alerts) == 0 {
+		return
+	}
+	historical := ctx.AsOf != "" || ctx.AsOfCommit != ""
+	if !historical && ctx.claimsProven() {
+		return
+	}
+	for i := range res.Alerts {
+		al := &res.Alerts[i]
+		if historical {
+			if al.Action != nil || al.ActionCommand != "" || drift.IsMutatingAlertType(al.Type) ||
+				al.Type == drift.AlertStaleIssue || al.Type == drift.AlertAbandonedClaim {
+				al.Action = nil
+				al.ActionCommand = ""
+				al.ActionUnavailableReason = "historical snapshot is read-only"
+			}
+			continue
+		}
+		if drift.IsMutatingAlertType(al.Type) {
+			al.Action = nil
+			al.ActionCommand = ""
+			al.ActionUnavailableReason = "source authority is incomplete or stale"
+		}
+	}
 }
 
 // attachDriftAlertsToTriage merges full pkg/drift alerts (stale_issue,
@@ -9467,10 +9692,14 @@ func attachDriftAlertsToTriage(triage *analysis.TriageResult, ctx RobotContext, 
 		}
 
 		mapped := analysis.Alert{
-			Type:     alertType,
-			Severity: string(da.Severity),
-			Message:  da.Message,
-			IssueID:  da.IssueID,
+			Type:                    alertType,
+			Severity:                string(da.Severity),
+			Message:                 da.Message,
+			IssueID:                 da.IssueID,
+			SuggestedAction:         da.SuggestedAction,
+			Action:                  da.Action,
+			ActionCommand:           da.ActionCommand,
+			ActionUnavailableReason: da.ActionUnavailableReason,
 		}
 		if da.RelatedIssueID != "" {
 			if da.IssueID != "" {

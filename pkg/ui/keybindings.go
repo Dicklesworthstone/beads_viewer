@@ -276,6 +276,7 @@ func GetKeyBindingDocs() []KeyBindingDoc {
 		{"N", "Previous changed issue (time travel)", "Actions", "list"},
 		{"x", "Export to markdown", "Actions", "list,detail"},
 		{"y", "Copy issue ID", "Actions", "list,detail,board,graph,insights,tree,actionable,flow,sprint"},
+		{"Y", "Copy verified tracker command (claim/priority/show)", "Actions", "list,detail,board,graph,insights,tree,actionable,flow,history,sprint"},
 		{"+", "Accept triage recommendation (tune weights)", "Actions", "list,detail,insights"},
 		{"-", "Ignore triage recommendation (tune weights)", "Actions", "list,detail,insights"},
 		{"C", "Copy full issue", "Actions", "list,detail,board,graph,insights,tree,actionable,flow,history,sprint"},

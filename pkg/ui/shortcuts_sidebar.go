@@ -433,6 +433,7 @@ func (s *ShortcutsSidebar) hardcodedSections() []shortcutSection {
 				{"t/T", "Time-travel"},
 				{"x", "Export .md"},
 				{"y", "Copy ID"},
+				{"Y", "Copy tracker cmd"},
 				{"C", "Copy issue"},
 				{"O", "Open in $EDITOR"},
 				{"'", "Recipe picker"},

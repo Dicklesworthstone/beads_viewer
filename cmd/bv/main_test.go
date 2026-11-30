@@ -14418,3 +14418,345 @@ func TestPass33_And_Wave39_CLI(t *testing.T) {
 		t.Fatalf("W39-1 standalone graph HTML missing \"tracker_cli\":\"br\"")
 	}
 }
+
+func TestPass35_And_Wave40_CLI(t *testing.T) {
+	exe := buildTestBinary(t)
+	repo := t.TempDir()
+	beadsDir := filepath.Join(repo, ".beads")
+	if err := os.MkdirAll(beadsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	staleDate := now.AddDate(0, 0, -45).Format(time.RFC3339)
+	recentDate := now.AddDate(0, 0, -1).Format(time.RFC3339)
+	startDate := now.AddDate(0, 0, -3).Format(time.RFC3339)
+	endDate := now.AddDate(0, 0, 7).Format(time.RFC3339)
+
+	issuesJSONL := strings.Join([]string{
+		fmt.Sprintf(`{"id":"BLK-NR","title":"Unblocker with wip label","status":"open","priority":4,"issue_type":"task","labels":["wip","core"],"estimated_minutes":120,"created_at":%q,"updated_at":%q}`, staleDate, staleDate),
+		fmt.Sprintf(`{"id":"DEP-1","title":"Downstream alpha","status":"open","priority":0,"issue_type":"task","labels":["core"],"dependencies":[{"issue_id":"DEP-1","depends_on_id":"BLK-NR","type":"blocks"}],"created_at":%q,"updated_at":%q}`, recentDate, recentDate),
+		fmt.Sprintf(`{"id":"DEP-2","title":"Downstream beta","status":"open","priority":0,"issue_type":"task","labels":["core"],"dependencies":[{"issue_id":"DEP-2","depends_on_id":"BLK-NR","type":"blocks"}],"created_at":%q,"updated_at":%q}`, recentDate, recentDate),
+		fmt.Sprintf(`{"id":"DEP-3","title":"Downstream gamma","status":"open","priority":0,"issue_type":"task","labels":["core"],"dependencies":[{"issue_id":"DEP-3","depends_on_id":"BLK-NR","type":"blocks"}],"created_at":%q,"updated_at":%q}`, recentDate, recentDate),
+		fmt.Sprintf(`{"id":"CYC-1","title":"Cycle node one","status":"open","priority":2,"issue_type":"task","labels":["core"],"dependencies":[{"issue_id":"CYC-1","depends_on_id":"CYC-2","type":"blocks"}],"created_at":%q,"updated_at":%q}`, recentDate, recentDate),
+		fmt.Sprintf(`{"id":"CYC-2","title":"Cycle node two","status":"open","priority":2,"issue_type":"task","labels":["core"],"dependencies":[{"issue_id":"CYC-2","depends_on_id":"CYC-1","type":"blocks"}],"created_at":%q,"updated_at":%q}`, recentDate, recentDate),
+		fmt.Sprintf(`{"id":"READY-1","title":"Ready standalone sprint bead","status":"open","priority":1,"issue_type":"task","labels":["core"],"estimated_minutes":60,"created_at":%q,"updated_at":%q}`, recentDate, recentDate),
+		fmt.Sprintf(`{"id":"CLOSED-NR","title":"Closed bead with wip label","status":"closed","priority":2,"issue_type":"task","labels":["wip","core"],"created_at":%q,"updated_at":%q,"closed_at":%q}`, staleDate, recentDate, recentDate),
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(beadsDir, "issues.jsonl"), []byte(issuesJSONL), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sprintsJSONL := fmt.Sprintf(`{"id":"sp-active","name":"Active Sprint","start_date":%q,"end_date":%q,"bead_ids":["READY-1","BLK-NR","DEP-1"]}`+"\n"+`{"id":"sp-undated","name":"Undated Sprint","bead_ids":["READY-1"]}`+"\n", startDate, endDate)
+	if err := os.WriteFile(filepath.Join(beadsDir, "sprints.jsonl"), []byte(sprintsJSONL), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Authoritative SQLite .beads/beads.db + metadata.json matching issues.jsonl.
+	if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(`{"database":"beads.db","jsonl_export":"issues.jsonl"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	liveDB, err := sql.Open("sqlite", filepath.Join(beadsDir, "beads.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := liveDB.Exec(`
+		CREATE TABLE issues (id TEXT PRIMARY KEY, title TEXT, description TEXT, status TEXT, priority INTEGER, issue_type TEXT, estimated_minutes INTEGER, created_at TEXT, updated_at TEXT, closed_at TEXT);
+		CREATE TABLE labels (issue_id TEXT NOT NULL, label TEXT NOT NULL);
+		CREATE TABLE dependencies (issue_id TEXT NOT NULL, depends_on_id TEXT NOT NULL, type TEXT NOT NULL);
+	`); err != nil {
+		_ = liveDB.Close()
+		t.Fatal(err)
+	}
+	loadedIssues, err := loader.LoadIssuesFromFile(filepath.Join(beadsDir, "issues.jsonl"))
+	if err != nil {
+		_ = liveDB.Close()
+		t.Fatal(err)
+	}
+	for _, iss := range loadedIssues {
+		var est interface{}
+		if iss.EstimatedMinutes != nil {
+			est = *iss.EstimatedMinutes
+		}
+		if _, err := liveDB.Exec(
+			`INSERT INTO issues (id, title, description, status, priority, issue_type, estimated_minutes, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+			iss.ID, iss.Title, iss.Description, string(iss.Status), iss.Priority, string(iss.IssueType), est,
+			iss.CreatedAt.UTC().Format(time.RFC3339), iss.UpdatedAt.UTC().Format(time.RFC3339),
+		); err != nil {
+			_ = liveDB.Close()
+			t.Fatal(err)
+		}
+		for _, lbl := range iss.Labels {
+			if _, err := liveDB.Exec(`INSERT INTO labels (issue_id, label) VALUES (?, ?)`, iss.ID, lbl); err != nil {
+				_ = liveDB.Close()
+				t.Fatal(err)
+			}
+		}
+		for _, dep := range iss.Dependencies {
+			if _, err := liveDB.Exec(`INSERT INTO dependencies (issue_id, depends_on_id, type) VALUES (?, ?, ?)`, dep.IssueID, dep.DependsOnID, string(dep.Type)); err != nil {
+				_ = liveDB.Close()
+				t.Fatal(err)
+			}
+		}
+	}
+	_ = liveDB.Close()
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".beads/issues.jsonl", ".beads/sprints.jsonl", "app.go")
+	runGit("commit", "-m", "feat: implement app without bead reference")
+
+	fakeBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fakeBin, "br"), []byte("#!/usr/bin/env bash\necho \"--db --json --no-auto-import --no-auto-flush --claim\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// 1. P35-A1-1 + W40-4: --robot-blocker-chain emits actions live, withholds claim on --robot-not-ready-labels wip,
+	//    and clears claimable=false + actions=nil on --as-of HEAD.
+	bcLive, bcErr, err := runCommandWithTimeout(t, repo, exe, "--robot-blocker-chain", "DEP-1")
+	if err != nil {
+		t.Fatalf("--robot-blocker-chain live failed: %v\n%s", err, bcErr)
+	}
+	if !strings.Contains(bcLive, `"claim":{`) || !strings.Contains(bcLive, `--claim`) {
+		t.Fatalf("W40-4 live --robot-blocker-chain missing verified claim action:\n%s", bcLive)
+	}
+	bcNR, bcNRErr, err := runCommandWithTimeout(t, repo, exe, "--robot-blocker-chain", "DEP-1", "--robot-not-ready-labels", "wip")
+	if err != nil {
+		t.Fatalf("--robot-blocker-chain --robot-not-ready-labels failed: %v\n%s", err, bcNRErr)
+	}
+	if strings.Contains(bcNR, `--claim`) || !strings.Contains(bcNR, `"not_ready":true`) || !strings.Contains(bcNR, `"show":{`) {
+		t.Fatalf("W40-4 --robot-blocker-chain wip expected not_ready=true, show kept, claim withheld:\n%s", bcNR)
+	}
+	bcHist, bcHistErr, err := runCommandWithTimeout(t, repo, exe, "--robot-blocker-chain", "DEP-1", "--as-of", "HEAD")
+	if err != nil {
+		t.Fatalf("P35-A1-1 --robot-blocker-chain --as-of HEAD failed: %v\n%s", err, bcHistErr)
+	}
+	if strings.Contains(bcHist, `"claimable":true`) || strings.Contains(bcHist, `"actions":`) {
+		t.Fatalf("P35-A1-1 --robot-blocker-chain --as-of HEAD must set claimable=false and omit actions:\n%s", bcHist)
+	}
+
+	// 2. P35-A1-4: Empty scope --robot-orphans returns 0 commits / 0 orphans / 0 ratio.
+	orpOut, orpErr, err := runCommandWithTimeout(t, repo, exe, "--robot-orphans", "--label", "nonexistent-scope")
+	if err != nil {
+		t.Fatalf("P35-A1-4 --robot-orphans empty scope failed: %v\n%s", err, orpErr)
+	}
+	var orpResp struct {
+		Stats struct {
+			TotalCommits int     `json:"total_commits"`
+			OrphanCount  int     `json:"orphan_count"`
+			OrphanRatio  float64 `json:"orphan_ratio"`
+		} `json:"stats"`
+		Candidates []interface{} `json:"candidates"`
+	}
+	if err := json.Unmarshal([]byte(orpOut), &orpResp); err != nil {
+		t.Fatalf("decode --robot-orphans: %v\n%s", err, orpOut)
+	}
+	if orpResp.Stats.TotalCommits != 0 || orpResp.Stats.OrphanCount != 0 || orpResp.Stats.OrphanRatio != 0 || len(orpResp.Candidates) != 0 {
+		t.Fatalf("P35-A1-4 empty scope --robot-orphans expected all zeros, got %+v", orpResp)
+	}
+
+	// 3. W40-1: --robot-alerts & --robot-triage emit verified action_command live (honoring --robot-not-ready-labels wip),
+	//    and strip all alert actions on --as-of HEAD.
+	alLive, alErr, err := runCommandWithTimeout(t, repo, exe, "--robot-alerts")
+	if err != nil {
+		t.Fatalf("W40-1 --robot-alerts live failed: %v\n%s", err, alErr)
+	}
+	if !strings.Contains(alLive, `"action_command"`) || !strings.Contains(alLive, `'--claim'`) || !strings.Contains(alLive, `'show' '--json'`) {
+		t.Fatalf("W40-1 live --robot-alerts missing verified action_command:\n%s", alLive)
+	}
+	alNR, alNRErr, err := runCommandWithTimeout(t, repo, exe, "--robot-alerts", "--alert-type", "blocking_cascade", "--robot-not-ready-labels", "wip")
+	if err != nil {
+		t.Fatalf("W40-1 --robot-alerts --robot-not-ready-labels failed: %v\n%s", err, alNRErr)
+	}
+	if strings.Contains(alNR, `'--claim'`) {
+		t.Fatalf("W40-1 --robot-alerts --robot-not-ready-labels wip leaked --claim on BLK-NR:\n%s", alNR)
+	}
+	alHist, alHistErr, err := runCommandWithTimeout(t, repo, exe, "--robot-alerts", "--as-of", "HEAD")
+	if err != nil {
+		t.Fatalf("W40-1 --robot-alerts --as-of HEAD failed: %v\n%s", err, alHistErr)
+	}
+	if strings.Contains(alHist, `"action_command"`) {
+		t.Fatalf("W40-1 --robot-alerts --as-of HEAD leaked action_command:\n%s", alHist)
+	}
+
+	// 4. W40-4 + Pass 36: --robot-whatif (single, batch, --as-of HEAD), --robot-sprint-show (flag & env fallback),
+	//    --robot-capacity (--robot-max-results 1 invariant claimable_count <= actionable_count), and closed-issue not_ready=false.
+	wiSingle, wiSErr, err := runCommandWithTimeout(t, repo, exe, "--robot-whatif", "READY-1")
+	if err != nil {
+		t.Fatalf("W40-4 --robot-whatif single failed: %v\n%s", err, wiSErr)
+	}
+	if !strings.Contains(wiSingle, `'--claim' '--' 'READY-1'`) {
+		t.Fatalf("W40-4 --robot-whatif single missing verified claim action:\n%s", wiSingle)
+	}
+	wiHist, wiHErr, err := runCommandWithTimeout(t, repo, exe, "--robot-whatif", "READY-1", "--as-of", "HEAD")
+	if err != nil {
+		t.Fatalf("W40-4 --robot-whatif --as-of HEAD failed: %v\n%s", err, wiHErr)
+	}
+	if strings.Contains(wiHist, `"actions":`) || strings.Contains(wiHist, `"claimable":true`) {
+		t.Fatalf("W40-4 --robot-whatif --as-of HEAD leaked actions or claimable=true:\n%s", wiHist)
+	}
+	wiOut, wiErr, err := runCommandWithTimeout(t, repo, exe, "--robot-whatif", "BLK-NR,READY-1", "--robot-not-ready-labels", "wip")
+	if err != nil {
+		t.Fatalf("W40-4 --robot-whatif batch failed: %v\n%s", err, wiErr)
+	}
+	if !strings.Contains(wiOut, `"not_ready":true`) || !strings.Contains(wiOut, `'--claim' '--' 'READY-1'`) || strings.Contains(wiOut, `'--claim' '--' 'BLK-NR'`) {
+		t.Fatalf("W40-4 --robot-whatif batch expected READY-1 claim + BLK-NR not_ready without claim:\n%s", wiOut)
+	}
+	bcClosedNR, bcClErr, err := runCommandWithTimeout(t, repo, exe, "--robot-blocker-chain", "CLOSED-NR", "--robot-not-ready-labels", "wip")
+	if err != nil {
+		t.Fatalf("A36-P2-5 --robot-blocker-chain CLOSED-NR failed: %v\n%s", err, bcClErr)
+	}
+	if strings.Contains(bcClosedNR, `"not_ready":true`) {
+		t.Fatalf("A36-P2-5 closed issue carrying wip label must not emit not_ready=true:\n%s", bcClosedNR)
+	}
+	spOut, spErr, err := runCommandWithTimeout(t, repo, exe, "--robot-sprint-show", "sp-active", "--robot-not-ready-labels", "wip")
+	if err != nil {
+		t.Fatalf("W40-4 --robot-sprint-show failed: %v\n%s", err, spErr)
+	}
+	if !strings.Contains(spOut, `"not_ready":true`) || !strings.Contains(spOut, `'--claim' '--' 'READY-1'`) || strings.Contains(spOut, `'--claim' '--' 'BLK-NR'`) {
+		t.Fatalf("W40-4 --robot-sprint-show expected READY-1 claim & BLK-NR not_ready:\n%s", spOut)
+	}
+	t.Setenv("BV_ROBOT_NOT_READY_LABELS", "wip")
+	spEnvOut, spEnvErr, err := runCommandWithTimeout(t, repo, exe, "--robot-sprint-show", "sp-active")
+	if err != nil {
+		t.Fatalf("W40-4 --robot-sprint-show via BV_ROBOT_NOT_READY_LABELS failed: %v\n%s", err, spEnvErr)
+	}
+	if !strings.Contains(spEnvOut, `"not_ready":true`) || strings.Contains(spEnvOut, `'--claim' '--' 'BLK-NR'`) {
+		t.Fatalf("W40-4 --robot-sprint-show must honor BV_ROBOT_NOT_READY_LABELS:\n%s", spEnvOut)
+	}
+	t.Setenv("BV_ROBOT_NOT_READY_LABELS", "")
+	capOut, capErr, err := runCommandWithTimeout(t, repo, exe, "--robot-capacity", "--robot-not-ready-labels", "wip")
+	if err != nil {
+		t.Fatalf("W40-4 --robot-capacity failed: %v\n%s", err, capErr)
+	}
+	if !strings.Contains(capOut, `"claimable_count"`) || !strings.Contains(capOut, `"not_ready":true`) || strings.Contains(capOut, `'--claim' '--' 'BLK-NR'`) {
+		t.Fatalf("W40-4 --robot-capacity expected claimable_count & BLK-NR not_ready without claim:\n%s", capOut)
+	}
+	capMaxOut, capMaxErr, err := runCommandWithTimeout(t, repo, exe, "--robot-capacity", "--robot-max-results", "1")
+	if err != nil {
+		t.Fatalf("A36-P1-3 --robot-capacity --robot-max-results 1 failed: %v\n%s", err, capMaxErr)
+	}
+	var capMaxResp struct {
+		ActionableCount int      `json:"actionable_count"`
+		ClaimableCount  int      `json:"claimable_count"`
+		Actionable      []string `json:"actionable"`
+	}
+	if err := json.Unmarshal([]byte(capMaxOut), &capMaxResp); err != nil {
+		t.Fatalf("decode --robot-capacity: %v\n%s", err, capMaxOut)
+	}
+	if capMaxResp.ClaimableCount > capMaxResp.ActionableCount || len(capMaxResp.Actionable) != 1 {
+		t.Fatalf("A36-P1-3 --robot-capacity --robot-max-results 1 violated claimable_count <= actionable_count: %+v", capMaxResp)
+	}
+
+	// 5. W40-6: --robot-insights cycle_break.suggestions[].action_command live vs --as-of HEAD + --priority-brief & --export-md Command columns.
+	insLive, insErr, err := runCommandWithTimeout(t, repo, exe, "--robot-insights")
+	if err != nil {
+		t.Fatalf("W40-6 --robot-insights live failed: %v\n%s", err, insErr)
+	}
+	if !strings.Contains(insLive, `'dep' 'remove' '--json' '--' 'CYC-`) {
+		t.Fatalf("W40-6 live --robot-insights missing cycle_break dep remove action_command:\n%s", insLive)
+	}
+	insHist, insHistErr, err := runCommandWithTimeout(t, repo, exe, "--robot-insights", "--as-of", "HEAD")
+	if err != nil {
+		t.Fatalf("W40-6 --robot-insights --as-of HEAD failed: %v\n%s", err, insHistErr)
+	}
+	if strings.Contains(insHist, `'dep' 'remove' '--json' '--' 'CYC-`) {
+		t.Fatalf("W40-6 --robot-insights --as-of HEAD leaked cycle_break action_command:\n%s", insHist)
+	}
+	briefPath := filepath.Join(t.TempDir(), "brief_w40.md")
+	if _, bErr, err := runCommandWithTimeout(t, repo, exe, "--priority-brief", briefPath); err != nil {
+		t.Fatalf("W40-6 --priority-brief failed: %v\n%s", err, bErr)
+	}
+	briefRaw, _ := os.ReadFile(briefPath)
+	if !strings.Contains(string(briefRaw), `'dep' 'remove' '--json' '--' 'CYC-`) {
+		t.Fatalf("W40-6 --priority-brief missing Cycle Break Command column:\n%s", string(briefRaw))
+	}
+	mdPath := filepath.Join(t.TempDir(), "report_w40.md")
+	if _, mErr, err := runCommandWithTimeout(t, repo, exe, "--export-md", mdPath); err != nil {
+		t.Fatalf("W40-6 --export-md failed: %v\n%s", err, mErr)
+	}
+	mdRaw, _ := os.ReadFile(mdPath)
+	if !strings.Contains(string(mdRaw), `'dep' 'remove' '--json' '--' 'CYC-`) {
+		t.Fatalf("W40-6 --export-md missing Cycle Break Command column:\n%s", string(mdRaw))
+	}
+
+	// 6. P35-A2-1 + W40-4: --export-pages data/sprints.json emits status="unscheduled" for undated sprint
+	//    and enriched claimable/not_ready/actions on sprint beads.
+	pagesDir := filepath.Join(t.TempDir(), "pages_w40")
+	if _, pErr, err := runCommandWithTimeout(t, repo, exe, "--export-pages", pagesDir, "--robot-not-ready-labels", "wip"); err != nil {
+		t.Fatalf("W40-4 --export-pages failed: %v\n%s", err, pErr)
+	}
+	sprintsRaw, err := os.ReadFile(filepath.Join(pagesDir, "data", "sprints.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sprintsJSON := string(sprintsRaw)
+	if !strings.Contains(sprintsJSON, `"status":"unscheduled"`) || !strings.Contains(sprintsJSON, `"not_ready":true`) ||
+		!strings.Contains(sprintsJSON, `'--claim' '--' 'READY-1'`) || strings.Contains(sprintsJSON, `'--claim' '--' 'BLK-NR'`) {
+		t.Fatalf("P35-A2-1/W40-4 data/sprints.json missing unscheduled status or enriched sprint bead actions / leaked BLK-NR claim:\n%s", sprintsJSON)
+	}
+
+	// 6b. Provisional/partial source authority (claim_safe=false despite valid metadata/origin) withholds
+	//     mutating alert/capacity commands while keeping read-only show alerts!
+	//     Include 3 valid extra rows so 1 corrupt line stays under the 10% loader abort threshold (1/12 = 8.3%).
+	partialJSONL := issuesJSONL +
+		fmt.Sprintf(`{"id":"FILL-1","title":"Fill 1","status":"closed","priority":3,"issue_type":"task","created_at":%q,"updated_at":%q,"closed_at":%q}`+"\n", staleDate, recentDate, recentDate) +
+		fmt.Sprintf(`{"id":"FILL-2","title":"Fill 2","status":"closed","priority":3,"issue_type":"task","created_at":%q,"updated_at":%q,"closed_at":%q}`+"\n", staleDate, recentDate, recentDate) +
+		fmt.Sprintf(`{"id":"FILL-3","title":"Fill 3","status":"closed","priority":3,"issue_type":"task","created_at":%q,"updated_at":%q,"closed_at":%q}`+"\n", staleDate, recentDate, recentDate) +
+		"{corrupt-jsonl-line\n"
+	if err := os.WriteFile(filepath.Join(beadsDir, "issues.jsonl"), []byte(partialJSONL), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	provAlerts, provAErr, err := runCommandWithTimeout(t, repo, exe, "--db", filepath.Join(beadsDir, "issues.jsonl"), "--robot-alerts")
+	if err != nil {
+		t.Fatalf("W40-1 provisional --robot-alerts failed: %v\n%s", err, provAErr)
+	}
+	if !strings.Contains(provAlerts, `"claim_safe":false`) {
+		t.Fatalf("W40-1 expected claim_safe=false on partial JSONL source:\n%s", provAlerts)
+	}
+	if strings.Contains(provAlerts, `'--claim'`) || strings.Contains(provAlerts, `'--priority=`) {
+		t.Fatalf("W40-1 provisional --db issues.jsonl leaked mutating alert command:\n%s", provAlerts)
+	}
+	if !strings.Contains(provAlerts, `'show' '--json'`) {
+		t.Fatalf("W40-1 provisional live --db issues.jsonl should keep read-only show alert command:\n%s", provAlerts)
+	}
+	provCap, provCErr, err := runCommandWithTimeout(t, repo, exe, "--db", filepath.Join(beadsDir, "issues.jsonl"), "--robot-capacity")
+	if err != nil {
+		t.Fatalf("W40-4 provisional --robot-capacity failed: %v\n%s", err, provCErr)
+	}
+	if !strings.Contains(provCap, `"claim_safe":false`) || strings.Contains(provCap, `'--claim'`) {
+		t.Fatalf("W40-4 provisional --db issues.jsonl expected claim_safe=false without --claim:\n%s", provCap)
+	}
+
+	// 7. Schema parity for all updated commands.
+	for _, sc := range []struct {
+		cmd  string
+		want string
+	}{
+		{cmd: "robot-alerts", want: `"action_command"`},
+		{cmd: "robot-blocker-chain", want: `"actions"`},
+		{cmd: "robot-whatif", want: `"claimable"`},
+		{cmd: "robot-sprint-show", want: `"eta_days"`},
+		{cmd: "robot-capacity", want: `"claimable_count"`},
+	} {
+		scOut, scErr, err := runCommandWithTimeout(t, repo, exe, "--robot-schema", "--schema-command", sc.cmd)
+		if err != nil || !strings.Contains(scOut, sc.want) {
+			t.Fatalf("W40 schema %s missing %q: err=%v stderr=%s", sc.cmd, sc.want, err, scErr)
+		}
+	}
+}
