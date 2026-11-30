@@ -2,6 +2,7 @@ package model
 
 import (
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -25,6 +26,7 @@ type ReadinessIndex struct {
 	states          []DependencyState
 	children        [][]int32
 	missingChildren map[string][]int32
+	notReady        []bool // Optional per-issue not-ready label mask (W39-2)
 }
 
 // Keep only decision inputs. Copy dependency values into a single slab across
@@ -34,6 +36,7 @@ type readinessIssue struct {
 	IssueType     IssueType
 	Assignee      string
 	DeferUntil    *time.Time
+	Labels        []string
 	Dependencies  []readinessDependency
 	Ephemeral     bool
 	Pinned        bool
@@ -74,12 +77,14 @@ func NewReadinessIndex(issues []Issue) *ReadinessIndex {
 	n := len(ids)
 	totalDeps := 0
 	totalDefers := 0
+	totalLabels := 0
 	totalParentEdges := 0
 	for idx := 0; idx < n; idx++ {
 		src := &issues[lastRow[idx]]
 		if src.DeferUntil != nil {
 			totalDefers++
 		}
+		totalLabels += len(src.Labels)
 		for _, dep := range src.Dependencies {
 			if dep != nil {
 				totalDeps++
@@ -98,6 +103,10 @@ func NewReadinessIndex(issues []Issue) *ReadinessIndex {
 	if totalDefers > 0 {
 		deferSlab = make([]time.Time, totalDefers)
 	}
+	var labelSlab []string
+	if totalLabels > 0 {
+		labelSlab = make([]string, totalLabels)
+	}
 
 	ownedIssues := make([]readinessIssue, n)
 	var childDeg []int32
@@ -108,6 +117,7 @@ func NewReadinessIndex(issues []Issue) *ReadinessIndex {
 
 	depPos := 0
 	deferPos := 0
+	labelPos := 0
 	for idx := 0; idx < n; idx++ {
 		src := &issues[lastRow[idx]]
 		owned := readinessIssue{
@@ -122,6 +132,14 @@ func NewReadinessIndex(issues []Issue) *ReadinessIndex {
 			deferSlab[deferPos] = *src.DeferUntil
 			owned.DeferUntil = &deferSlab[deferPos]
 			deferPos++
+		}
+		if len(src.Labels) > 0 {
+			lStart := labelPos
+			for _, lbl := range src.Labels {
+				labelSlab[labelPos] = lbl
+				labelPos++
+			}
+			owned.Labels = labelSlab[lStart:labelPos:labelPos]
 		}
 		if len(src.Dependencies) > 0 {
 			start := depPos
@@ -238,12 +256,14 @@ func NewReadinessIndexFromMap(issues map[string]Issue, extra *Issue) *ReadinessI
 
 	totalDeps := 0
 	totalDefers := 0
+	totalLabels := 0
 	totalParentEdges := 0
 	for _, id := range ids {
 		src := lookup(id)
 		if src.DeferUntil != nil {
 			totalDefers++
 		}
+		totalLabels += len(src.Labels)
 		for _, dep := range src.Dependencies {
 			if dep != nil {
 				totalDeps++
@@ -262,6 +282,10 @@ func NewReadinessIndexFromMap(issues map[string]Issue, extra *Issue) *ReadinessI
 	if totalDefers > 0 {
 		deferSlab = make([]time.Time, totalDefers)
 	}
+	var labelSlab []string
+	if totalLabels > 0 {
+		labelSlab = make([]string, totalLabels)
+	}
 
 	ownedIssues := make([]readinessIssue, n)
 	var childDeg []int32
@@ -272,6 +296,7 @@ func NewReadinessIndexFromMap(issues map[string]Issue, extra *Issue) *ReadinessI
 
 	depPos := 0
 	deferPos := 0
+	labelPos := 0
 	for idx, id := range ids {
 		src := lookup(id)
 		owned := readinessIssue{
@@ -286,6 +311,14 @@ func NewReadinessIndexFromMap(issues map[string]Issue, extra *Issue) *ReadinessI
 			deferSlab[deferPos] = *src.DeferUntil
 			owned.DeferUntil = &deferSlab[deferPos]
 			deferPos++
+		}
+		if len(src.Labels) > 0 {
+			lStart := labelPos
+			for _, lbl := range src.Labels {
+				labelSlab[labelPos] = lbl
+				labelPos++
+			}
+			owned.Labels = labelSlab[lStart:labelPos:labelPos]
 		}
 		if len(src.Dependencies) > 0 {
 			start := depPos
@@ -471,6 +504,64 @@ func (r *ReadinessIndex) Ready(id string, now time.Time) bool {
 		!issue.isWithheldFromReady() && !issue.isDeferredAt(now) && r.states[idx] == DependenciesSatisfied
 }
 
+// WithNotReadyLabels returns a concurrency-safe shallow copy of r whose
+// Claimable() and IsNotReady() methods withhold issues carrying any label in
+// labels (case-insensitive, trimmed). Dependency readiness (Ready()) stays
+// unchanged so execution-plan topology and blocker checks remain intact (W39-2).
+func (r *ReadinessIndex) WithNotReadyLabels(labels []string) *ReadinessIndex {
+	if r == nil {
+		return nil
+	}
+	normSet := make(map[string]struct{}, len(labels))
+	for _, raw := range labels {
+		if n := strings.ToLower(strings.TrimSpace(raw)); n != "" {
+			normSet[n] = struct{}{}
+		}
+	}
+	if len(normSet) == 0 {
+		if len(r.notReady) == 0 {
+			return r
+		}
+		cp := *r
+		cp.notReady = nil
+		return &cp
+	}
+	mask := make([]bool, len(r.issues))
+	anyMarked := false
+	for i := range r.issues {
+		for _, lbl := range r.issues[i].Labels {
+			if _, hit := normSet[strings.ToLower(strings.TrimSpace(lbl))]; hit {
+				mask[i] = true
+				anyMarked = true
+				break
+			}
+		}
+	}
+	cp := *r
+	if anyMarked {
+		cp.notReady = mask
+	} else {
+		cp.notReady = nil
+	}
+	return &cp
+}
+
+func (r *ReadinessIndex) isNotReadyAt(idx int) bool {
+	return idx >= 0 && idx < len(r.notReady) && r.notReady[idx]
+}
+
+// IsNotReady reports whether id carries a configured not-ready label.
+func (r *ReadinessIndex) IsNotReady(id string) bool {
+	if r == nil || len(r.notReady) == 0 {
+		return false
+	}
+	idx, exists := r.idToIdx[id]
+	if !exists {
+		return false
+	}
+	return r.isNotReadyAt(idx)
+}
+
 func (r *ReadinessIndex) Claimable(id string, now time.Time) bool {
 	if r == nil {
 		return false
@@ -480,7 +571,7 @@ func (r *ReadinessIndex) Claimable(id string, now time.Time) bool {
 		return false
 	}
 	issue := &r.issues[idx]
-	return issue.Status == StatusOpen && !issue.isWithheldFromReady() && !issue.isDeferredAt(now) &&
+	return issue.Status == StatusOpen && !issue.isWithheldFromReady() && !r.isNotReadyAt(idx) && !issue.isDeferredAt(now) &&
 		r.states[idx] == DependenciesSatisfied &&
 		issue.Assignee == "" && issue.IssueType != TypeEpic && !r.hasOpenChildrenAt(idx)
 }

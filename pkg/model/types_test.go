@@ -1740,3 +1740,78 @@ func TestIssue_MutationAction_SetPriority(t *testing.T) {
 		t.Fatalf("expected missing origin rejection, got cmd=%+v reason=%q", cmd, reason)
 	}
 }
+
+func TestReadinessIndex_WithNotReadyLabels(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	issues := []Issue{
+		{ID: "NR-1", Title: "Needs spec work", Status: StatusOpen, Priority: 1, Labels: []string{"Backend", "Needs-Spec"}},
+		{ID: "NR-2", Title: "Draft work", Status: StatusOpen, Priority: 2, Labels: []string{"draft"}},
+		{ID: "OK-1", Title: "Ready work", Status: StatusOpen, Priority: 1, Labels: []string{"backend"}},
+		{
+			ID:       "BLK-1",
+			Title:    "Blocked on NR-1",
+			Status:   StatusOpen,
+			Priority: 1,
+			Dependencies: []*Dependency{
+				{IssueID: "BLK-1", DependsOnID: "NR-1", Type: DepBlocks},
+			},
+		},
+	}
+	issueMap := make(map[string]Issue, len(issues))
+	for i := range issues {
+		issueMap[issues[i].ID] = issues[i]
+	}
+
+	for _, tc := range []struct {
+		name string
+		base *ReadinessIndex
+	}{
+		{name: "from_slice", base: NewReadinessIndex(issues)},
+		{name: "from_map", base: NewReadinessIndexFromMap(issueMap, nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Base index has no not-ready labels configured: NR-1 and NR-2 are both Ready and Claimable.
+			if !tc.base.Ready("NR-1", now) || !tc.base.Claimable("NR-1", now) || tc.base.IsNotReady("NR-1") {
+				t.Fatalf("base index expected NR-1 ready+claimable, got ready=%v claimable=%v notReady=%v",
+					tc.base.Ready("NR-1", now), tc.base.Claimable("NR-1", now), tc.base.IsNotReady("NR-1"))
+			}
+
+			// Shallow copy with case-insensitive/trimmed not-ready labels.
+			scoped := tc.base.WithNotReadyLabels([]string{"  needs-spec ", "DRAFT"})
+
+			// Original base must remain unmutated (concurrency safety).
+			if !tc.base.Claimable("NR-1", now) || tc.base.IsNotReady("NR-1") {
+				t.Fatalf("WithNotReadyLabels mutated original base ReadinessIndex")
+			}
+
+			// Not-ready issues stay Ready() (dependency topology faithful) while Claimable() becomes false.
+			for _, id := range []string{"NR-1", "NR-2"} {
+				if !scoped.Ready(id, now) {
+					t.Fatalf("%s: expected Ready()==true under not-ready label", id)
+				}
+				if scoped.Claimable(id, now) {
+					t.Fatalf("%s: expected Claimable()==false under not-ready label", id)
+				}
+				if !scoped.IsNotReady(id) {
+					t.Fatalf("%s: expected IsNotReady()==true", id)
+				}
+			}
+
+			// Unlabeled/other-labeled open issue stays both Ready and Claimable.
+			if !scoped.Ready("OK-1", now) || !scoped.Claimable("OK-1", now) || scoped.IsNotReady("OK-1") {
+				t.Fatalf("OK-1: expected ready=true claimable=true notReady=false")
+			}
+
+			// Dependency-blocked issue remains non-ready and non-claimable.
+			if scoped.Ready("BLK-1", now) || scoped.Claimable("BLK-1", now) || scoped.IsNotReady("BLK-1") {
+				t.Fatalf("BLK-1: expected ready=false claimable=false notReady=false")
+			}
+
+			// Clearing with empty slice restores claimability.
+			cleared := scoped.WithNotReadyLabels(nil)
+			if !cleared.Claimable("NR-1", now) || cleared.IsNotReady("NR-1") {
+				t.Fatalf("WithNotReadyLabels(nil) failed to clear not-ready labels")
+			}
+		})
+	}
+}
