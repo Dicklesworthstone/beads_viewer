@@ -1753,6 +1753,51 @@ function populatePanelContent(prefix, node) {
     if (node.commit_count > 0) addMeta('Commits', String(node.commit_count));
     if (DATA.git_range) addMeta('Git Range', DATA.git_range);
 
+    // Verified tracker action buttons (claim / show) from embedded triage payload
+    const nodeActions = getStandaloneIssueActions(node.id, node.status);
+    if (nodeActions) {
+        const actionItem = document.createElement('div');
+        actionItem.className = 'hover-meta-item';
+        actionItem.style.gridColumn = '1 / -1';
+        const actionLbl = document.createElement('span');
+        actionLbl.className = 'hover-meta-label';
+        actionLbl.textContent = 'Tracker Actions';
+        const actionRow = document.createElement('div');
+        actionRow.style.display = 'flex';
+        actionRow.style.flexWrap = 'wrap';
+        actionRow.style.gap = '6px';
+        actionRow.style.marginTop = '4px';
+        if (nodeActions.claimShell) {
+            const claimBtn = document.createElement('button');
+            claimBtn.type = 'button';
+            claimBtn.setAttribute('data-standalone-claim-cmd', nodeActions.claimShell);
+            claimBtn.textContent = '📋 Copy Claim';
+            claimBtn.title = nodeActions.claimShell;
+            claimBtn.style.cssText = 'background:rgba(80,250,123,0.14);color:var(--green);border:1px solid rgba(80,250,123,0.45);border-radius:6px;padding:3px 8px;font-size:11px;cursor:pointer;';
+            claimBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                copyContextField(nodeActions.claimShell, 'Claim command');
+            });
+            actionRow.appendChild(claimBtn);
+        }
+        if (nodeActions.showShell) {
+            const showBtn = document.createElement('button');
+            showBtn.type = 'button';
+            showBtn.setAttribute('data-standalone-show-cmd', nodeActions.showShell);
+            showBtn.textContent = '📋 Copy Show';
+            showBtn.title = nodeActions.showShell;
+            showBtn.style.cssText = 'background:rgba(139,233,253,0.12);color:var(--cyan);border:1px solid rgba(139,233,253,0.4);border-radius:6px;padding:3px 8px;font-size:11px;cursor:pointer;';
+            showBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                copyContextField(nodeActions.showShell, 'Show command');
+            });
+            actionRow.appendChild(showBtn);
+        }
+        actionItem.appendChild(actionLbl);
+        actionItem.appendChild(actionRow);
+        metaEl.appendChild(actionItem);
+    }
+
     // Root Blockers ("Start Here") for blocked active issues
     const rootBlkSection = document.getElementById(prefix + 'root-blockers');
     const rootBlkTitle = document.getElementById(prefix + 'root-blockers-title');
@@ -2783,9 +2828,71 @@ function checkStandaloneDep(fromId, toId) {
         DATA.source_kind !== 'workspace' &&
         !DATA.as_of && !DATA.as_of_commit;
     if (allowCmd && !res.crossRepo && isSafeDepArg(fromId) && isSafeDepArg(toId)) {
-        res.command = 'br dep add ' + quoteStandaloneWord(fromId) + ' ' + quoteStandaloneWord(toId);
+        res.command = resolveStandaloneTrackerCLI() + ' dep add ' + quoteStandaloneWord(fromId) + ' ' + quoteStandaloneWord(toId);
     }
     return res;
+}
+function extractStandaloneTrackerCLIFromArgv(argv) {
+    if (!Array.isArray(argv)) return '';
+    for (let i = 0; i < argv.length; i++) {
+        const tok = String(argv[i] || '').trim();
+        if (!tok) continue;
+        if (i === 0 && /(^|[\\/])env(\.exe)?$/i.test(tok)) continue;
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) continue;
+        if (/(^|[\\/])bd(\.exe)?$/i.test(tok)) return 'bd';
+        if (/(^|[\\/])br(\.exe)?$/i.test(tok)) return 'br';
+        break;
+    }
+    return '';
+}
+function resolveStandaloneTrackerCLI() {
+    const explicit = String(DATA.tracker_cli || '').trim().toLowerCase();
+    if (explicit === 'bd' || explicit === 'br') return explicit;
+    if (String(DATA.source_kind || '').trim().toLowerCase() === 'dolt') return 'bd';
+    const recs = DATA.triage && Array.isArray(DATA.triage.recommendations) ? DATA.triage.recommendations : [];
+    for (let i = 0; i < recs.length; i++) {
+        const a = recs[i] && recs[i].actions;
+        if (!a) continue;
+        const declared = String(a.tracker || '').trim().toLowerCase();
+        if (declared === 'bd' || declared === 'br') return declared;
+        const fromClaim = extractStandaloneTrackerCLIFromArgv(a.claim && a.claim.argv);
+        if (fromClaim) return fromClaim;
+        const fromShow = extractStandaloneTrackerCLIFromArgv(a.show && a.show.argv);
+        if (fromShow) return fromShow;
+    }
+    return 'br';
+}
+function getStandaloneIssueActions(issueId, issueStatus) {
+    if (!issueId) return null;
+    const t = DATA.triage;
+    if (!t) return null;
+    const pools = [
+        Array.isArray(t.recommendations) ? t.recommendations : [],
+        t.quick_ref && Array.isArray(t.quick_ref.top_picks) ? t.quick_ref.top_picks : [],
+    ];
+    let found = null;
+    for (let p = 0; p < pools.length && !found; p++) {
+        for (let i = 0; i < pools[p].length; i++) {
+            const rec = pools[p][i];
+            if (rec && rec.id === issueId && rec.actions) {
+                found = rec.actions;
+                break;
+            }
+        }
+    }
+    if (!found) return null;
+    const isHistorical = Boolean(DATA.as_of || DATA.as_of_commit);
+    if (isHistorical) return null;
+    const isWorkspace = DATA.source_kind === 'workspace';
+    const hasRoute = (shell, actionObj) => !isWorkspace || Boolean(actionObj && typeof actionObj.working_directory === 'string' && actionObj.working_directory.trim()) || /^cd\s+--\s+/.test(shell);
+    const statusOkForClaim = !issueStatus || isActiveNodeStatus(issueStatus);
+    const allowMut = statusOkForClaim && !(DATA.source_authority && DATA.source_authority.claim_safe === false);
+    const rawClaim = allowMut && found.claim && typeof found.claim.shell === 'string' ? found.claim.shell.trim() : '';
+    const claimShell = rawClaim && hasRoute(rawClaim, found.claim) ? rawClaim : '';
+    const rawShow = found.show && typeof found.show.shell === 'string' ? found.show.shell.trim() : '';
+    const showShell = rawShow && hasRoute(rawShow, found.show) ? rawShow : '';
+    if (!claimShell && !showShell) return null;
+    return { claimShell, showShell };
 }
 function startStandaloneCheckDep(fromId) {
     if (!fromId) return;
@@ -3114,7 +3221,7 @@ function checkStandaloneDepRemoval(fromIdRaw, toIdRaw) {
         DATA.source_kind !== 'workspace' &&
         !DATA.as_of && !DATA.as_of_commit;
     if (allowCmd && !res.crossRepo && isSafeDepArg(fromId) && isSafeDepArg(toId)) {
-        res.command = 'br dep remove ' + quoteStandaloneWord(fromId) + ' ' + quoteStandaloneWord(toId);
+        res.command = resolveStandaloneTrackerCLI() + ' dep remove ' + quoteStandaloneWord(fromId) + ' ' + quoteStandaloneWord(toId);
     }
     return res;
 }

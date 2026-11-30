@@ -1166,3 +1166,64 @@ func TestWave36_StandaloneGraphAdvancedInsightsAndStructuralTab(t *testing.T) {
 		t.Fatalf("P28-A9 regression: CandidateIDs-scoped advanced_insights leaked 1-hop non-candidate V-1: %s", string(scopedPayload.AdvancedInsights))
 	}
 }
+
+func TestWave39_1_ExportTrackerCLIResolution(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	bdOrigin := &model.IssueOrigin{Tracker: "bd", LocalID: "BD-1", WorkingDirectory: "/repo", Executable: "/usr/bin/bd"}
+	brOrigin := &model.IssueOrigin{Tracker: "br", LocalID: "BR-1", WorkingDirectory: "/repo", Executable: "/usr/bin/br"}
+
+	// Helper cases for resolveExportTrackerCLI & resolveExportTrackerCLIPtrs
+	if got := resolveExportTrackerCLI([]model.Issue{{ID: "BD-1", Origin: bdOrigin}}); got != "bd" {
+		t.Fatalf("expected bd, got %q", got)
+	}
+	if got := resolveExportTrackerCLI([]model.Issue{{ID: "BR-1", Origin: brOrigin}}); got != "br" {
+		t.Fatalf("expected br, got %q", got)
+	}
+	if got := resolveExportTrackerCLI([]model.Issue{{ID: "BD-1", Origin: bdOrigin}, {ID: "BR-1", Origin: brOrigin}}); got != "" {
+		t.Fatalf("expected empty tracker_cli for mixed br+bd corpus, got %q", got)
+	}
+	if got := resolveExportTrackerCLI([]model.Issue{{ID: "NO-ORIGIN"}}); got != "" {
+		t.Fatalf("expected empty tracker_cli when origins are nil, got %q", got)
+	}
+	if got := resolveExportTrackerCLI([]model.Issue{{ID: "BR-1", Origin: brOrigin}, {ID: "NO-ORIGIN"}}); got != "" {
+		t.Fatalf("P34-A13 expected empty tracker_cli for mixed verified+unverified corpus, got %q", got)
+	}
+	if got := resolveExportTrackerCLIPtrs([]*model.Issue{{ID: "BD-1", Origin: bdOrigin}, nil}); got != "bd" {
+		t.Fatalf("expected bd for pointer slice with nil element, got %q", got)
+	}
+
+	// End-to-end Standalone HTML DATA.tracker_cli check for bd corpus.
+	bdIssues := []model.Issue{
+		{ID: "BD-1", Title: "Dolt issue", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeTask, Origin: bdOrigin},
+	}
+	an := analysis.NewAnalyzer(bdIssues)
+	stats := an.Analyze()
+	outPath, err := GenerateInteractiveGraphHTML(InteractiveGraphOptions{
+		Issues:     bdIssues,
+		Stats:      &stats,
+		Readiness:  an.Readiness(),
+		ExportedAt: now,
+		Title:      "Wave 39 BD Tracker CLI",
+		Path:       filepath.Join(t.TempDir(), "bd_graph.html"),
+	})
+	if err != nil {
+		t.Fatalf("GenerateInteractiveGraphHTML(bd): %v", err)
+	}
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	html := string(raw)
+	prefix := "const DATA = "
+	start := strings.Index(html, prefix)
+	end := strings.Index(html[start+len(prefix):], ";\n")
+	var payload struct {
+		TrackerCLI string `json:"tracker_cli"`
+	}
+	if err := json.Unmarshal([]byte(html[start+len(prefix):start+len(prefix)+end]), &payload); err != nil {
+		t.Fatalf("unmarshal DATA: %v", err)
+	}
+	if payload.TrackerCLI != "bd" {
+		t.Fatalf("W39-1 expected DATA.tracker_cli=\"bd\", got %q", payload.TrackerCLI)
+	}
+}

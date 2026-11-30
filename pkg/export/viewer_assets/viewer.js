@@ -1445,10 +1445,52 @@ function checkProposedDependency(fromIdRaw, toIdRaw, opts = {}) {
 
   base.canAdd = true;
   const isSafeDepArg = (s) => typeof s === 'string' && s.length > 0 && !s.startsWith('-') && !/[\x00-\x1f\x7f-\x9f]/.test(s);
+  const metaCtx = typeof window !== 'undefined' ? window.BV_META : null;
+  const trackerCLI = (opts.trackerCLI === 'bd' || opts.trackerCLI === 'br')
+    ? opts.trackerCLI
+    : resolveTrackerCLI(metaCtx, LATEST_TRIAGE_DATA);
   if (opts.allowCommand !== false && !base.crossRepo && isSafeDepArg(fromId) && isSafeDepArg(toId)) {
-    base.command = `br dep add ${shellQuoteArg(fromId)} ${shellQuoteArg(toId)}`;
+    base.command = `${trackerCLI} dep add ${shellQuoteArg(fromId)} ${shellQuoteArg(toId)}`;
   }
   return base;
+}
+
+function extractTrackerCLIFromArgv(argv) {
+  if (!Array.isArray(argv)) return '';
+  for (let i = 0; i < argv.length; i++) {
+    const tok = String(argv[i] || '').trim();
+    if (!tok) continue;
+    if (i === 0 && /(^|[\\/])env(\.exe)?$/i.test(tok)) continue;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) continue;
+    if (/(^|[\\/])bd(\.exe)?$/i.test(tok)) return 'bd';
+    if (/(^|[\\/])br(\.exe)?$/i.test(tok)) return 'br';
+    break;
+  }
+  return '';
+}
+
+function resolveTrackerCLI(meta, triageData) {
+  const explicit = String(meta?.tracker_cli || triageData?.tracker_cli || '').trim().toLowerCase();
+  if (explicit === 'bd' || explicit === 'br') return explicit;
+  const srcKind = String(meta?.source_kind || triageData?.source_kind || '').trim().toLowerCase();
+  if (srcKind === 'dolt') return 'bd';
+  const pools = [
+    Array.isArray(triageData?.recommendations) && triageData.recommendations.length > 0 ? triageData.recommendations : [],
+    Array.isArray(triageData?.triage?.recommendations) && triageData.triage.recommendations.length > 0 ? triageData.triage.recommendations : [],
+  ];
+  for (const recs of pools) {
+    for (const r of recs) {
+      const a = r?.actions;
+      if (!a) continue;
+      const declared = String(a.tracker || '').trim().toLowerCase();
+      if (declared === 'bd' || declared === 'br') return declared;
+      const fromClaim = extractTrackerCLIFromArgv(a.claim?.argv);
+      if (fromClaim) return fromClaim;
+      const fromShow = extractTrackerCLIFromArgv(a.show?.argv);
+      if (fromShow) return fromShow;
+    }
+  }
+  return 'br';
 }
 
 if (typeof window !== 'undefined') {
@@ -1777,8 +1819,12 @@ function checkProposedDepRemoval(fromIdRaw, toIdRaw, opts = {}) {
   base.newlyUnblocked = newly;
 
   const isSafeDepArg = (s) => typeof s === 'string' && s.length > 0 && !s.startsWith('-') && !/[\x00-\x1f\x7f-\x9f]/.test(s);
+  const metaCtx = typeof window !== 'undefined' ? window.BV_META : null;
+  const trackerCLI = (opts.trackerCLI === 'bd' || opts.trackerCLI === 'br')
+    ? opts.trackerCLI
+    : resolveTrackerCLI(metaCtx, LATEST_TRIAGE_DATA);
   if (opts.allowCommand !== false && !base.crossRepo && isSafeDepArg(fromId) && isSafeDepArg(toId)) {
-    base.command = `br dep remove ${shellQuoteArg(fromId)} ${shellQuoteArg(toId)}`;
+    base.command = `${trackerCLI} dep remove ${shellQuoteArg(fromId)} ${shellQuoteArg(toId)}`;
   }
   return base;
 }
@@ -9062,7 +9108,6 @@ function beadsApp() {
       const target = String(id || '').trim();
       if (!target) return [];
       const list = Array.isArray(this.suggestionsData?.suggestions) ? this.suggestionsData.suggestions : [];
-      const canEmit = this.canEmitMutationCommand();
       const matched = [];
       for (const s of list) {
         if (!s || typeof s !== 'object') continue;
@@ -9077,7 +9122,8 @@ function beadsApp() {
           target_bead: String(s.target_bead || ''),
           related_bead: String(s.related_bead || ''),
           other_bead: otherId,
-          action_command: canEmit && typeof s.action_command === 'string' ? s.action_command.trim() : '',
+          action: s.action || null,
+          action_command: this.getRoutedActionCommand(s.action_command, s.action),
         });
       }
       return matched.sort((a, b) => (b.confidence - a.confidence) || a.summary.localeCompare(b.summary)).slice(0, 6);
@@ -9366,17 +9412,35 @@ function beadsApp() {
       return Array.isArray(raw) ? raw : [];
     },
 
-    getIssueActionCommands(issueId) {
-      if (!issueId) return null;
-      const rec = this.getTriageRecommendations().find(r => r && r.id === issueId);
-      const actions = rec?.actions || null;
-      if (!actions) return null;
-      if (!this.canEmitRoutedMutationCommand()) {
-        if (!actions.show) return null;
-        const { claim: _claim, ...rest } = actions;
-        return rest;
+    getIssueActionCommands(issueId, issueStatus = null) {
+      if (!issueId || this.isHistoricalSnapshot()) return null;
+      const pools = [
+        this.getTriageRecommendations(),
+        Array.isArray(this.triageData?.quick_ref?.top_picks) ? this.triageData.quick_ref.top_picks : [],
+        Array.isArray(this.triageData?.triage?.quick_ref?.top_picks) ? this.triageData.triage.quick_ref.top_picks : [],
+      ];
+      let actions = null;
+      for (const pool of pools) {
+        const rec = pool.find(r => r && r.id === issueId && r.actions);
+        if (rec) {
+          actions = rec.actions;
+          break;
+        }
       }
-      return actions;
+      if (!actions) return null;
+      const statusOkForClaim = !issueStatus || this.isActiveNodeStatus(issueStatus);
+      const claimShell = statusOkForClaim
+        ? this.getRoutedActionCommand(actions.claim?.shell, actions.claim)
+        : '';
+      const rawShow = typeof actions.show?.shell === 'string' ? actions.show.shell.trim() : '';
+      const isWorkspace = this.meta?.source_kind === 'workspace' || this.triageData?.source_kind === 'workspace';
+      const showHasRoute = !isWorkspace || Boolean(actions.show?.working_directory && String(actions.show.working_directory).trim()) || /^cd\s+--\s+/.test(rawShow);
+      const showShell = rawShow && showHasRoute ? rawShow : '';
+      if (!claimShell && !showShell) return null;
+      const out = {};
+      if (claimShell) out.claim = Object.assign({}, actions.claim, { shell: claimShell });
+      if (showShell) out.show = Object.assign({}, actions.show, { shell: showShell });
+      return out;
     },
 
     async copyShellCommand(cmd, toastMsg = 'Command copied') {
@@ -9520,9 +9584,13 @@ function beadsApp() {
       return true;
     },
 
+    getTrackerCLI() {
+      return resolveTrackerCLI(this.meta, this.triageData);
+    },
+
     evaluateGraphCheckDep(fromId, toId) {
       const allowCommand = this.canEmitMutationCommand();
-      const result = checkProposedDependency(fromId, toId, { allowCommand });
+      const result = checkProposedDependency(fromId, toId, { allowCommand, trackerCLI: this.getTrackerCLI() });
       this.graphCheckDepMode = false;
       this.graphCheckDepFromId = result.fromId;
       this.graphCheckDepResult = result;
@@ -9553,13 +9621,30 @@ function beadsApp() {
 
     // Go-verified origin-routed commands (claim, priority, orphan confirm) are valid in
     // single-repo and multi-repo workspaces, but suppressed for provisional/read-only/time-travel snapshots.
+    isHistoricalSnapshot() {
+      return Boolean(
+        this.meta?.as_of ||
+        this.meta?.as_of_commit ||
+        this.triageData?.as_of ||
+        this.triageData?.as_of_commit ||
+        this.timeTravelActive
+      );
+    },
+
     canEmitRoutedMutationCommand() {
-      return !this.hasProvisionalSourceAuthority() &&
-        !this.meta?.as_of &&
-        !this.meta?.as_of_commit &&
-        !this.triageData?.as_of &&
-        !this.triageData?.as_of_commit &&
-        !this.timeTravelActive;
+      return !this.hasProvisionalSourceAuthority() && !this.isHistoricalSnapshot();
+    },
+
+    getRoutedActionCommand(cmd, actionObj = null) {
+      if (!this.canEmitRoutedMutationCommand()) return '';
+      const trimmed = typeof cmd === 'string' ? cmd.trim() : '';
+      if (!trimmed) return '';
+      const isWorkspace = this.meta?.source_kind === 'workspace' || this.triageData?.source_kind === 'workspace';
+      if (isWorkspace) {
+        const hasWorkDir = Boolean(actionObj && typeof actionObj.working_directory === 'string' && actionObj.working_directory.trim());
+        if (!hasWorkDir && !/^cd\s+--\s+/.test(trimmed)) return '';
+      }
+      return trimmed;
     },
 
     // JS-synthesized CLI commands (dep add/remove) additionally require non-workspace single-tracker context.
@@ -9571,7 +9656,7 @@ function beadsApp() {
 
     evaluateModalDepRemoval(fromId, toId) {
       const allowCommand = this.canEmitMutationCommand();
-      const result = checkProposedDepRemoval(fromId, toId, { allowCommand });
+      const result = checkProposedDepRemoval(fromId, toId, { allowCommand, trackerCLI: this.getTrackerCLI() });
       this.modalDepRemovalResult = result;
       return result;
     },
@@ -9597,7 +9682,7 @@ function beadsApp() {
         return this.modalCheckAddResult;
       }
       const allowCommand = this.canEmitMutationCommand();
-      const result = checkProposedDependency(from, to, { allowCommand });
+      const result = checkProposedDependency(from, to, { allowCommand, trackerCLI: this.getTrackerCLI() });
       this.modalCheckAddResult = result;
       return result;
     },
@@ -9745,7 +9830,7 @@ function beadsApp() {
 
     evaluateGraphCheckDepRemoval(fromId, toId) {
       const allowCommand = this.canEmitMutationCommand();
-      const result = checkProposedDepRemoval(fromId, toId, { allowCommand });
+      const result = checkProposedDepRemoval(fromId, toId, { allowCommand, trackerCLI: this.getTrackerCLI() });
       this.graphCheckDepMode = false;
       this.graphCheckDepFromId = result.fromId;
       this.graphCheckDepResult = result;

@@ -920,6 +920,9 @@ func (e *SQLiteExporter) insertMeta(db *sql.DB) error {
 	if e.Config.Title != "" {
 		meta["title"] = e.Config.Title
 	}
+	if trackerCLI := resolveExportTrackerCLIPtrs(e.Issues); trackerCLI != "" {
+		meta["tracker_cli"] = trackerCLI
+	}
 	// P20B-1: Persist RobotEnvelope source authority & scope metadata directly in export_meta
 	// so viewer.js getMeta() holds authoritative values synchronously before triage.json loads.
 	for _, key := range []string{"source_kind", "as_of", "as_of_commit"} {
@@ -1040,12 +1043,60 @@ func (e *SQLiteExporter) writeRobotOutputs(bundle *Bundle, dataDir string) error
 		HasForecast:    e.Config.HasForecast,
 		HasDiff:        e.Config.HasDiff,
 		HasDrift:       e.Config.HasDrift,
+		TrackerCLI:     resolveExportTrackerCLIPtrs(e.Issues),
 	}
 	if err := e.writeRobotJSON(bundle, filepath.Join(dataDir, "meta.json"), meta); err != nil {
 		return fmt.Errorf("write meta.json: %w", err)
 	}
 
 	return nil
+}
+
+func mergeExportTrackerCLI(found string, origin *model.IssueOrigin) (string, bool) {
+	if origin == nil {
+		return "", false
+	}
+	t := strings.ToLower(strings.TrimSpace(origin.Tracker))
+	if t != "br" && t != "bd" {
+		return "", false
+	}
+	if found == "" {
+		return t, true
+	}
+	if found != t {
+		return "", false
+	}
+	return found, true
+}
+
+// resolveExportTrackerCLI returns "bd" or "br" when every issue with an Origin
+// agrees on a single tracker CLI, or "" when unknown or mixed (W39-1).
+func resolveExportTrackerCLI(issues []model.Issue) string {
+	found := ""
+	for i := range issues {
+		var ok bool
+		found, ok = mergeExportTrackerCLI(found, issues[i].Origin)
+		if !ok {
+			return ""
+		}
+	}
+	return found
+}
+
+// resolveExportTrackerCLIPtrs is the pointer-slice counterpart of resolveExportTrackerCLI.
+func resolveExportTrackerCLIPtrs(issues []*model.Issue) string {
+	found := ""
+	for _, iss := range issues {
+		if iss == nil {
+			continue
+		}
+		var ok bool
+		found, ok = mergeExportTrackerCLI(found, iss.Origin)
+		if !ok {
+			return ""
+		}
+	}
+	return found
 }
 
 func (e *SQLiteExporter) buildTriageScoresMap() map[string]float64 {

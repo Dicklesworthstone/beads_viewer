@@ -1034,6 +1034,9 @@ func GenerateInteractiveGraphHTML(opts InteractiveGraphOptions) (string, error) 
 		"has_cycles":      hasCycles,
 		"exported_at_ms":  exportTime.UTC().UnixMilli(),
 	}
+	if trackerCLI := resolveExportTrackerCLI(opts.Issues); trackerCLI != "" {
+		graphData["tracker_cli"] = trackerCLI
+	}
 	if len(exportedCycles) > 0 {
 		graphData["cycles"] = exportedCycles
 	}

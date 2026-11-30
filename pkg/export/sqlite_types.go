@@ -91,6 +91,7 @@ type ExportMeta struct {
 	HasForecast    bool      `json:"has_forecast,omitempty"`
 	HasDiff        bool      `json:"has_diff,omitempty"`
 	HasDrift       bool      `json:"has_drift,omitempty"`
+	TrackerCLI     string    `json:"tracker_cli,omitempty"`
 }
 
 // SQLiteExportConfig configures the SQLite export process.

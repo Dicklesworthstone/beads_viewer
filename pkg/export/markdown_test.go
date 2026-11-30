@@ -4709,3 +4709,56 @@ func TestWave37_JSONReportExecutiveParity(t *testing.T) {
 		t.Fatalf("P32 A#7 expected TopHandoffBlockers re-sorted [V-3(2), V-1(1)], got %+v", decodedNoGraph.CrossRepoFlow)
 	}
 }
+
+func TestWave39_3_PriorityBriefCommandColumn(t *testing.T) {
+	triageJSON := []byte(`{"meta":{"generated_at":"2026-05-01T12:00:00Z","issue_count":1},"quick_ref":{"open_count":1,"actionable_count":1,"blocked_count":0,"in_progress_count":0},"recommendations":[{"id":"PRIO-1","title":"Core blocker","type":"task","status":"open","priority":3,"score":0.9}]}`)
+
+	// When a verified ActionCommand is attached, the Priority Misalignment table renders a Command column.
+	cfgWithCmd := DefaultPriorityBriefConfig()
+	cfgWithCmd.PriorityRecommendations = []analysis.PriorityRecommendation{
+		{
+			IssueID:           "PRIO-1",
+			Title:             "Core blocker",
+			CurrentPriority:   3,
+			SuggestedPriority: 1,
+			Confidence:        0.9,
+			Direction:         "increase",
+			Reasoning:         []string{"high PageRank"},
+			ActionCommand:     "cd -- /repo && br update --json --priority=1 -- PRIO-1",
+		},
+	}
+	mdWithCmd, err := GeneratePriorityBriefFromTriageJSON(triageJSON, cfgWithCmd)
+	if err != nil {
+		t.Fatalf("GeneratePriorityBriefFromTriageJSON(withCmd): %v", err)
+	}
+	if !strings.Contains(mdWithCmd, "| Issue | Change | Confidence | Primary Signal | Command |") {
+		t.Fatalf("W39-3 expected Command column header in Priority Brief:\n%s", mdWithCmd)
+	}
+	if !strings.Contains(mdWithCmd, "`cd -- /repo && br update --json --priority=1 -- PRIO-1`") {
+		t.Fatalf("W39-3 expected verified priority command cell in Priority Brief:\n%s", mdWithCmd)
+	}
+
+	// When no ActionCommand is present (read-only/historical snapshot), the Command column is omitted cleanly.
+	cfgReadOnly := DefaultPriorityBriefConfig()
+	cfgReadOnly.PriorityRecommendations = []analysis.PriorityRecommendation{
+		{
+			IssueID:           "PRIO-1",
+			Title:             "Core blocker",
+			CurrentPriority:   3,
+			SuggestedPriority: 1,
+			Confidence:        0.9,
+			Direction:         "increase",
+			Reasoning:         []string{"high PageRank"},
+		},
+	}
+	mdReadOnly, err := GeneratePriorityBriefFromTriageJSON(triageJSON, cfgReadOnly)
+	if err != nil {
+		t.Fatalf("GeneratePriorityBriefFromTriageJSON(readOnly): %v", err)
+	}
+	if strings.Contains(mdReadOnly, "| Command |") {
+		t.Fatalf("W39-3 read-only Priority Brief must omit Command column:\n%s", mdReadOnly)
+	}
+	if !strings.Contains(mdReadOnly, "| Issue | Change | Confidence | Primary Signal |") {
+		t.Fatalf("W39-3 read-only Priority Brief missing standard 4-column header:\n%s", mdReadOnly)
+	}
+}

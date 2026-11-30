@@ -3611,12 +3611,12 @@
                   <p class="font-medium text-gray-800 dark:text-gray-200" x-text="sug.summary"></p>
                   <p x-show="sug.reason" class="text-[11px] text-gray-500 dark:text-gray-400" x-text="sug.reason"></p>
                 </div>
-                <div x-show="sug.action_command && canEmitMutationCommand()" class="min-w-0 max-w-full flex items-center gap-1.5">
+                <div x-show="getRoutedActionCommand(sug.action_command, sug.action)" class="min-w-0 max-w-full flex items-center gap-1.5">
                   <button type="button"
-                          @click="copySuggestionCommand(sug.action_command)"
+                          @click="copySuggestionCommand(getRoutedActionCommand(sug.action_command, sug.action))"
                           class="px-2.5 py-1 rounded-lg bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-200 dark:hover:bg-emerald-800/60 font-mono text-[11px] transition-colors max-w-full sm:max-w-[260px] truncate"
-                          :title="'Copy command: ' + sug.action_command"
-                          x-text="'📋 ' + sug.action_command"></button>
+                          :title="'Copy command: ' + getRoutedActionCommand(sug.action_command, sug.action)"
+                          x-text="'📋 ' + getRoutedActionCommand(sug.action_command, sug.action)"></button>
                 </div>
               </div>
             </template>
@@ -4215,7 +4215,7 @@
                       </div>
                     </div>
                     <!-- Action command badges (claim / show) -->
-                    <div x-show="(canEmitRoutedMutationCommand() && rec.actions?.claim?.shell) || rec.actions?.show?.shell" class="mt-2 flex flex-wrap items-center gap-1.5">
+                    <div x-show="!isHistoricalSnapshot() && ((canEmitRoutedMutationCommand() && rec.actions?.claim?.shell) || rec.actions?.show?.shell)" class="mt-2 flex flex-wrap items-center gap-1.5">
                       <button x-show="canEmitRoutedMutationCommand() && rec.actions?.claim?.shell"
                               type="button"
                               data-rec-claim-cmd
@@ -4225,7 +4225,7 @@
                         <span>📋</span>
                         <span x-text="rec.actions?.claim?.shell"></span>
                       </button>
-                      <button x-show="rec.actions?.show?.shell"
+                      <button x-show="!isHistoricalSnapshot() && rec.actions?.show?.shell"
                               type="button"
                               data-rec-show-cmd
                               @click.stop="copyShellCommand(rec.actions.show.shell)"
@@ -4380,7 +4380,7 @@
                       </div>
                     </div>
                     <!-- Action Commands in Selected Recommendation -->
-                    <div x-show="(canEmitRoutedMutationCommand() && selectedRec.actions?.claim?.shell) || selectedRec.actions?.show?.shell" class="mt-4 pt-3 border-t border-gray-200 dark:border-gray-600 space-y-1.5">
+                    <div x-show="!isHistoricalSnapshot() && ((canEmitRoutedMutationCommand() && selectedRec.actions?.claim?.shell) || selectedRec.actions?.show?.shell)" class="mt-4 pt-3 border-t border-gray-200 dark:border-gray-600 space-y-1.5">
                       <h5 class="text-xs font-semibold text-gray-600 dark:text-gray-400 uppercase tracking-wide">CLI Actions</h5>
                       <div class="flex flex-wrap gap-1.5">
                         <button x-show="canEmitRoutedMutationCommand() && selectedRec.actions?.claim?.shell"
@@ -4390,7 +4390,7 @@
                           <span>📋</span>
                           <span x-text="selectedRec.actions?.claim?.shell"></span>
                         </button>
-                        <button x-show="selectedRec.actions?.show?.shell"
+                        <button x-show="!isHistoricalSnapshot() && selectedRec.actions?.show?.shell"
                                 type="button"
                                 @click="copyShellCommand(selectedRec.actions.show.shell)"
                                 class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-300 dark:hover:bg-gray-600 text-xs font-mono">
@@ -5248,9 +5248,8 @@
                         type="button"
                         @click="copyShellCommand(graphCheckDepResult.command)"
                         :title="graphCheckDepResult.command"
-                        class="px-1.5 py-0.5 rounded bg-emerald-600 text-white hover:bg-emerald-700 text-[10px] font-mono">
-                  Copy br dep remove
-                </button>
+                        class="px-1.5 py-0.5 rounded bg-emerald-600 text-white hover:bg-emerald-700 text-[10px] font-mono"
+                        x-text="'Copy ' + getTrackerCLI() + ' dep remove'"></button>
               </div>
             </template>
             <template x-if="graphCheckDepResult && graphCheckDepResult.operation !== 'remove'">
@@ -5269,9 +5268,8 @@
                         type="button"
                         @click="copyShellCommand(graphCheckDepResult.command)"
                         :title="graphCheckDepResult.command"
-                        class="px-1.5 py-0.5 rounded bg-emerald-600 text-white hover:bg-emerald-700 text-[10px] font-mono">
-                  Copy br dep add
-                </button>
+                        class="px-1.5 py-0.5 rounded bg-emerald-600 text-white hover:bg-emerald-700 text-[10px] font-mono"
+                        x-text="'Copy ' + getTrackerCLI() + ' dep add'"></button>
               </div>
             </template>
             <button type="button"
@@ -5659,13 +5657,36 @@
                             :class="getIssuePriorityHint(selectedIssue?.id)?.direction === 'increase' ? 'bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 border-amber-200 dark:border-amber-800' : 'bg-sky-100 dark:bg-sky-900/40 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800'"
                             class="px-2 py-0.5 text-xs font-mono font-semibold rounded-full border"
                             x-text="getIssuePriorityHint(selectedIssue?.id) ? ((getIssuePriorityHint(selectedIssue?.id).direction === 'increase' ? '↑ ' : '↓ ') + 'Suggest P' + getIssuePriorityHint(selectedIssue?.id).suggested_priority) : ''"></span>
-                      <span x-show="(selectedIssue.comment_count || (selectedIssue.comments && selectedIssue.comments.length) || 0) > 0"
+                      <button x-show="isActiveNodeStatus(selectedIssue?.status) && getRoutedActionCommand(getIssuePriorityHint(selectedIssue?.id)?.action_command, getIssuePriorityHint(selectedIssue?.id)?.action)"
+                              type="button"
+                              data-modal-priority-copy-btn
+                              @click="copyShellCommand(getRoutedActionCommand(getIssuePriorityHint(selectedIssue?.id)?.action_command, getIssuePriorityHint(selectedIssue?.id)?.action), 'Copied priority command for ' + selectedIssue?.id)"
+                              :title="'Copy verified command: ' + getRoutedActionCommand(getIssuePriorityHint(selectedIssue?.id)?.action_command, getIssuePriorityHint(selectedIssue?.id)?.action)"
+                              :aria-label="'Copy priority update command for ' + (selectedIssue?.id || '')"
+                              class="px-1.5 py-0.5 text-[11px] font-mono rounded border border-amber-300 dark:border-amber-700 bg-white dark:bg-gray-800 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40">📋 Fix Prio</button>
+                      <span x-show="(selectedIssue?.comment_count || (selectedIssue?.comments && selectedIssue.comments.length) || 0) > 0"
                             class="px-2 py-0.5 text-xs font-medium rounded-full bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300">
-                        💬 <span x-text="selectedIssue.comment_count || (selectedIssue.comments ? selectedIssue.comments.length : 0)"></span>
+                        💬 <span x-text="selectedIssue?.comment_count || (selectedIssue?.comments ? selectedIssue.comments.length : 0)"></span>
                       </span>
                     </div>
-                    <h2 class="text-lg font-semibold text-gray-900 dark:text-white leading-snug" x-text="selectedIssue.title"></h2>
-                    <button @click="copyIssueLink()" class="mt-2 px-3 py-2 text-sm rounded-lg bg-beads-100 dark:bg-beads-900 text-beads-700 dark:text-beads-200">Copy link</button>
+                    <h2 class="text-lg font-semibold text-gray-900 dark:text-white leading-snug" x-text="selectedIssue?.title"></h2>
+                    <div class="mt-2 flex flex-wrap items-center gap-2">
+                      <button type="button" @click="copyIssueLink()" class="px-3 py-1.5 text-xs sm:text-sm rounded-lg bg-beads-100 dark:bg-beads-900 text-beads-700 dark:text-beads-200 hover:bg-beads-200 dark:hover:bg-beads-800">Copy link</button>
+                      <button x-show="getIssueActionCommands(selectedIssue?.id, selectedIssue?.status)?.claim?.shell"
+                              type="button"
+                              data-modal-claim-cmd
+                              @click="copyShellCommand(getIssueActionCommands(selectedIssue?.id, selectedIssue?.status)?.claim?.shell, 'Copied claim command for ' + selectedIssue?.id)"
+                              :title="getIssueActionCommands(selectedIssue?.id, selectedIssue?.status)?.claim?.shell || ''"
+                              :aria-label="'Copy claim command for ' + (selectedIssue?.id || '')"
+                              class="px-2.5 py-1.5 text-xs font-mono rounded-lg bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-200 dark:hover:bg-emerald-800/60">📋 Copy Claim</button>
+                      <button x-show="getIssueActionCommands(selectedIssue?.id, selectedIssue?.status)?.show?.shell"
+                              type="button"
+                              data-modal-show-cmd
+                              @click="copyShellCommand(getIssueActionCommands(selectedIssue?.id, selectedIssue?.status)?.show?.shell, 'Copied show command for ' + selectedIssue?.id)"
+                              :title="getIssueActionCommands(selectedIssue?.id, selectedIssue?.status)?.show?.shell || ''"
+                              :aria-label="'Copy show command for ' + (selectedIssue?.id || '')"
+                              class="px-2.5 py-1.5 text-xs font-mono rounded-lg bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-200 dark:hover:bg-gray-600">📋 Copy Show</button>
+                    </div>
                     <p class="mt-1 text-xs break-words" role="status" aria-live="polite" x-text="copyLinkMessage"></p>
                   </div>
                   <button @click="closeIssue()" class="p-2 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg shrink-0 ml-4 transition-colors">
@@ -5930,11 +5951,11 @@
                                 class="px-2 py-0.5 rounded bg-white dark:bg-gray-800 border border-indigo-200 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/40 font-mono text-[11px]"
                                 x-text="'View ' + sug.other_bead"></button>
                         <button type="button"
-                                x-show="sug.action_command && canEmitMutationCommand()"
-                                @click="copySuggestionCommand(sug.action_command)"
-                                :title="'Copy command: ' + sug.action_command"
+                                x-show="getRoutedActionCommand(sug.action_command, sug.action)"
+                                @click="copySuggestionCommand(getRoutedActionCommand(sug.action_command, sug.action))"
+                                :title="'Copy command: ' + getRoutedActionCommand(sug.action_command, sug.action)"
                                 class="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white font-mono text-[10px] max-w-full break-all text-left"
-                                x-text="'📋 ' + sug.action_command"></button>
+                                x-text="'📋 ' + getRoutedActionCommand(sug.action_command, sug.action)"></button>
                       </div>
                     </div>
                   </template>
@@ -6479,7 +6500,7 @@
     </div>
 
     <!-- Toast Notifications -->
-    <div class="fixed bottom-20 right-4 z-40 space-y-2 max-w-sm pointer-events-none">
+    <div class="fixed bottom-20 right-4 z-[60] space-y-2 max-w-sm pointer-events-none">
       <template x-for="toast in toasts" :key="toast.id">
         <div x-transition:enter="transition ease-out duration-300"
              x-transition:enter-start="opacity-0 translate-x-4 scale-95"

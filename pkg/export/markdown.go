@@ -4338,13 +4338,25 @@ func GeneratePriorityBriefFromTriageJSON(triageJSON []byte, config PriorityBrief
 	// Priority Misalignment Alerts
 	if len(config.PriorityRecommendations) > 0 {
 		sb.WriteString("## ⚖️ Priority Misalignment Alerts\n\n")
-		sb.WriteString("| Issue | Change | Confidence | Primary Signal |\n")
-		sb.WriteString("|-------|:------:|:----------:|----------------|\n")
 		maxAlerts := config.MaxPriorityAlerts
 		if maxAlerts <= 0 {
 			maxAlerts = 5
 		}
 		limit := min(len(config.PriorityRecommendations), maxAlerts)
+		hasActionCmd := false
+		for i := 0; i < limit; i++ {
+			if strings.TrimSpace(config.PriorityRecommendations[i].ActionCommand) != "" {
+				hasActionCmd = true
+				break
+			}
+		}
+		if hasActionCmd {
+			sb.WriteString("| Issue | Change | Confidence | Primary Signal | Command |\n")
+			sb.WriteString("|-------|:------:|:----------:|----------------|---------|\n")
+		} else {
+			sb.WriteString("| Issue | Change | Confidence | Primary Signal |\n")
+			sb.WriteString("|-------|:------:|:----------:|----------------|\n")
+		}
 		for i := 0; i < limit; i++ {
 			pr := config.PriorityRecommendations[i]
 			arrow := "↓"
@@ -4355,13 +4367,28 @@ func GeneratePriorityBriefFromTriageJSON(triageJSON []byte, config PriorityBrief
 			if len(pr.Reasoning) > 0 {
 				reason = truncateString(pr.Reasoning[0], 45)
 			}
-			sb.WriteString(fmt.Sprintf("| **%s** %s | %s P%d→P%d | %.0f%% | %s |\n",
-				escapeTableText(pr.IssueID),
-				escapeTableText(truncateString(pr.Title, 28)),
-				arrow, pr.CurrentPriority, pr.SuggestedPriority,
-				pr.Confidence*100,
-				escapeTableText(reason),
-			))
+			if hasActionCmd {
+				cmdCell := "-"
+				if strings.TrimSpace(pr.ActionCommand) != "" {
+					cmdCell = "`" + escapeTableCodeSpan(pr.ActionCommand) + "`"
+				}
+				sb.WriteString(fmt.Sprintf("| **%s** %s | %s P%d→P%d | %.0f%% | %s | %s |\n",
+					escapeTableText(pr.IssueID),
+					escapeTableText(truncateString(pr.Title, 28)),
+					arrow, pr.CurrentPriority, pr.SuggestedPriority,
+					pr.Confidence*100,
+					escapeTableText(reason),
+					cmdCell,
+				))
+			} else {
+				sb.WriteString(fmt.Sprintf("| **%s** %s | %s P%d→P%d | %.0f%% | %s |\n",
+					escapeTableText(pr.IssueID),
+					escapeTableText(truncateString(pr.Title, 28)),
+					arrow, pr.CurrentPriority, pr.SuggestedPriority,
+					pr.Confidence*100,
+					escapeTableText(reason),
+				))
+			}
 		}
 		sb.WriteString("\n")
 	}
