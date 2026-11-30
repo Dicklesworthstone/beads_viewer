@@ -374,14 +374,13 @@ func (t *TreeModel) ToggleWhatIfBatch(id string) bool {
 			}
 		}
 		t.whatIfBatchIDs = filtered
-		if len(t.whatIfBatchIDs) == 0 {
-			t.whatIfBatchResult = nil
-		}
+		t.whatIfBatchResult = nil
 		t.ensureCursorVisible()
 		return false
 	}
 	t.whatIfBatchSet[id] = true
 	t.whatIfBatchIDs = append(t.whatIfBatchIDs, id)
+	t.whatIfBatchResult = nil
 	t.ensureCursorVisible()
 	return true
 }
@@ -433,6 +432,9 @@ func (t *TreeModel) SyncWhatIfBatch() bool {
 	if len(kept) == 0 {
 		t.ClearWhatIfBatch()
 		return false
+	}
+	if len(kept) != len(t.whatIfBatchIDs) {
+		t.whatIfBatchResult = nil
 	}
 	t.whatIfBatchIDs = kept
 	t.whatIfBatchSet = nextSet

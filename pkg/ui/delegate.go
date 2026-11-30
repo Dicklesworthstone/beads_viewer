@@ -28,6 +28,9 @@ type IssueDelegate struct {
 	MetricValues      map[string]map[string]float64
 	BlockerCounts     map[string]int
 	ReferenceNow      time.Time
+	SortMode          SortMode                        // Active list sort mode (drives Risk/ETA badge visibility)
+	RiskByID          map[string]analysis.RiskSignals // Scoped operational risk signals for active issues
+	WhatIfBatchSet    map[string]bool                 // Issue IDs selected in main-list Batch What-If
 }
 
 // IssueGroupItem is a navigable header in the existing issue list. It carries
@@ -103,6 +106,46 @@ func (d IssueDelegate) Render(w io.Writer, m list.Model, index int, listItem lis
 	rightWidth := 0
 	var rightParts []string
 
+	// Operational Risk & ETA telemetry badges for active issues (W39-4)
+	if width >= 72 && !isClosedLikeStatus(i.Issue.Status) {
+		riskScore := 0.0
+		hasRisk := false
+		if d.RiskByID != nil {
+			if sig, ok := d.RiskByID[i.Issue.ID]; ok && sig.CompositeRisk > 0 {
+				riskScore = sig.CompositeRisk
+				hasRisk = true
+			}
+		} else if i.HasRisk && i.RiskScore > 0 {
+			riskScore = i.RiskScore
+			hasRisk = true
+		}
+		if hasRisk && (d.SortMode == SortRisk || riskScore >= 0.45) {
+			pct := int(riskScore*100 + 0.5)
+			if pct > 100 {
+				pct = 100
+			} else if pct < 0 {
+				pct = 0
+			}
+			riskStr := fmt.Sprintf("⚠%d%%", pct)
+			var riskStyled string
+			switch {
+			case riskScore >= 0.65:
+				riskStyled = t.Renderer.NewStyle().Foreground(ColorDanger).Bold(true).Render(riskStr)
+			case riskScore >= 0.45:
+				riskStyled = t.Renderer.NewStyle().Foreground(ColorWarning).Bold(true).Render(riskStr)
+			default:
+				riskStyled = t.MutedText.Render(riskStr)
+			}
+			rightParts = append(rightParts, riskStyled)
+			rightWidth += lipgloss.Width(riskStr) + 1
+		}
+		if d.SortMode == SortETA && i.HasETA && i.ETADays > 0 {
+			etaStr := fmt.Sprintf("~%.1fd", i.ETADays)
+			rightParts = append(rightParts, t.InfoText.Render(etaStr))
+			rightWidth += lipgloss.Width(etaStr) + 1
+		}
+	}
+
 	// Show Age and Comments only if we have reasonable width
 	if width > 60 {
 		// Age - with subtle styling (using pre-computed style)
@@ -148,9 +191,16 @@ func (d IssueDelegate) Render(w io.Writer, m list.Model, index int, listItem lis
 	}
 
 	// Left side fixed columns with polished badges
-	// [selector 2] [repo-badge 0-6] [icon 1-2] [prio-badge 3] [hint 1-2] [status-badge 6] [id dynamic] [space]
+	// [selector 2] [whatif 0-4] [repo-badge 0-6] [icon 1-2] [prio-badge 3] [hint 1-2] [status-badge 6] [id dynamic] [space]
 	// Use measured iconDisplayWidth instead of hardcoded value for proper alignment
 	leftFixedWidth := 2 + iconDisplayWidth + 1 // selector(2) + icon(measured) + space(1)
+
+	// Batch What-If badge (W39-4)
+	var whatIfBadge string
+	if d.WhatIfBatchSet != nil && d.WhatIfBatchSet[i.Issue.ID] {
+		whatIfBadge = t.PrimaryBold.Render("[W]")
+		leftFixedWidth += lipgloss.Width(whatIfBadge) + 1
+	}
 
 	// Repo badge width (workspace mode)
 	var repoBadge string
@@ -233,6 +283,12 @@ func (d IssueDelegate) Render(w io.Writer, m list.Model, index int, listItem lis
 		leftSide.WriteString(t.PrimaryBold.Render("▸ "))
 	} else {
 		leftSide.WriteString("  ")
+	}
+
+	// Batch What-If indicator (W39-4)
+	if whatIfBadge != "" {
+		leftSide.WriteString(whatIfBadge)
+		leftSide.WriteString(" ")
 	}
 
 	// Repo badge (workspace mode)
@@ -435,6 +491,9 @@ func (d IssueDelegate) renderConfiguredRow(w io.Writer, m list.Model, index int,
 		}
 	}
 	var inlineBadges []string
+	if d.WhatIfBatchSet != nil && d.WhatIfBatchSet[item.Issue.ID] {
+		inlineBadges = append(inlineBadges, "[W]")
+	}
 	if !hasPriorityColumn && priorityArrow != "" {
 		inlineBadges = append(inlineBadges, priorityArrow)
 	}
@@ -450,6 +509,31 @@ func (d IssueDelegate) renderConfiguredRow(w io.Writer, m list.Model, index int,
 	}
 	if diffBadge := item.DiffStatus.Badge(); diffBadge != "" {
 		inlineBadges = append(inlineBadges, diffBadge)
+	}
+	if width >= 72 && !isClosedLikeStatus(item.Issue.Status) {
+		riskScore := 0.0
+		hasRisk := false
+		if d.RiskByID != nil {
+			if sig, ok := d.RiskByID[item.Issue.ID]; ok && sig.CompositeRisk > 0 {
+				riskScore = sig.CompositeRisk
+				hasRisk = true
+			}
+		} else if item.HasRisk && item.RiskScore > 0 {
+			riskScore = item.RiskScore
+			hasRisk = true
+		}
+		if hasRisk && (d.SortMode == SortRisk || riskScore >= 0.45) {
+			pct := int(riskScore*100 + 0.5)
+			if pct > 100 {
+				pct = 100
+			} else if pct < 0 {
+				pct = 0
+			}
+			inlineBadges = append(inlineBadges, fmt.Sprintf("⚠%d%%", pct))
+		}
+		if d.SortMode == SortETA && item.HasETA && item.ETADays > 0 {
+			inlineBadges = append(inlineBadges, fmt.Sprintf("~%.1fd", item.ETADays))
+		}
 	}
 	badgePrefix := ""
 	if len(inlineBadges) > 0 {

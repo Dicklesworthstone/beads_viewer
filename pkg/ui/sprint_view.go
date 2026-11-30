@@ -350,6 +350,9 @@ func (m *Model) renderSprintDashboardWithFocus(keepBeadVisible bool) string {
 				statusStyle = statusStyle.Bold(true).Foreground(t.Primary)
 			}
 			var metaParts []string
+			if m.listWhatIfBatchSet != nil && m.listWhatIfBatchSet[iss.ID] {
+				metaParts = append(metaParts, "W")
+			}
 			metaParts = append(metaParts, fmt.Sprintf("P%d", iss.Priority))
 			if iss.EstimatedMinutes != nil && *iss.EstimatedMinutes > 0 {
 				if *iss.EstimatedMinutes >= 60 {
@@ -427,7 +430,7 @@ func (m *Model) renderSprintDashboardWithFocus(keepBeadVisible bool) string {
 		return line
 	}
 	footerLine := clampLine(t.Renderer.NewStyle().Foreground(t.Muted).Italic(true).Render(
-		"P/esc: close • j/k: sprint • tab/n/p: bead • ctrl+d/u: scroll • Enter: jump"))
+		"P/esc: close • j/k: sprint • tab/n/p: bead • y/C/O/V: act • W: what-if • Enter: jump"))
 	rawBodyLines := strings.Split(strings.TrimRight(sb.String(), "\n"), "\n")
 	bodyLines := make([]string, len(rawBodyLines))
 	for i, line := range rawBodyLines {
@@ -553,6 +556,7 @@ func (m *Model) openSprintView() (*Model, tea.Cmd) {
 	m.exitGraphView()
 	m.exitBoardView()
 	m.exitActionableView()
+	m.exitTreeView()
 	m.exitHistoryView()
 	if !m.isSplitView {
 		// The dashboard replaces the detail pane; closing it lands on the list.
@@ -583,6 +587,23 @@ func (m *Model) sprintScopedIssues() []model.Issue {
 		}
 	}
 	return out
+}
+
+// selectedSprintIssue returns the currently highlighted bead in the Sprint dashboard,
+// resolved against live model issues, or nil if the active sprint has no visible beads.
+func (m *Model) selectedSprintIssue() *model.Issue {
+	sprintIssues := m.sprintScopedIssues()
+	if len(sprintIssues) == 0 {
+		return nil
+	}
+	idx := m.sprintBeadCursor
+	if idx < 0 {
+		idx = 0
+	} else if idx >= len(sprintIssues) {
+		idx = len(sprintIssues) - 1
+	}
+	sel := sprintIssues[idx]
+	return m.resolveLiveIssue(sel.ID, &sel)
 }
 
 // handleSprintKeys handles keyboard input when in sprint view (bv-161)

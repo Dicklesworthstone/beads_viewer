@@ -1408,7 +1408,7 @@ func LoadHistoryCmd(
 	beadsPath string,
 	dataGeneration, requestGeneration uint64,
 ) tea.Cmd {
-	return loadHistoryForWorkDirAtRevisionCmd(ctx, beads, beadsPath, "", "", time.Time{}, dataGeneration, requestGeneration)
+	return loadHistoryForWorkDirAtRevisionCmd(ctx, beads, beadsPath, "", "", time.Time{}, nil, dataGeneration, requestGeneration)
 }
 
 func loadHistoryForWorkDirCmd(
@@ -1418,7 +1418,7 @@ func loadHistoryForWorkDirCmd(
 	workDir string,
 	dataGeneration, requestGeneration uint64,
 ) tea.Cmd {
-	return loadHistoryForWorkDirAtRevisionCmd(ctx, beads, beadsPath, workDir, "", time.Time{}, dataGeneration, requestGeneration)
+	return loadHistoryForWorkDirAtRevisionCmd(ctx, beads, beadsPath, workDir, "", time.Time{}, nil, dataGeneration, requestGeneration)
 }
 
 func loadHistoryForWorkDirAtRevisionCmd(
@@ -1428,6 +1428,7 @@ func loadHistoryForWorkDirAtRevisionCmd(
 	workDir string,
 	revision string,
 	referenceNow time.Time,
+	candidateIDs map[string]bool,
 	dataGeneration, requestGeneration uint64,
 ) tea.Cmd {
 	if ctx == nil {
@@ -1555,8 +1556,12 @@ func loadHistoryForWorkDirAtRevisionCmd(
 			if orphanNow.IsZero() {
 				orphanNow = time.Now().UTC()
 			}
-			if orphRep, oErr := correlation.NewOrphanDetectorAt(report, orphanGitRoot, orphanNow).
-				WithStoreDirs(storeDirs...).
+			detector := correlation.NewOrphanDetectorAt(report, orphanGitRoot, orphanNow).
+				WithStoreDirs(storeDirs...)
+			if candidateIDs != nil {
+				detector.WithScopeFilter(candidateIDs)
+			}
+			if orphRep, oErr := detector.
 				DetectOrphans(correlation.ExtractOptions{Limit: 500, Revision: resolvedRev}); oErr == nil && orphRep != nil {
 				orphanRatio = orphRep.Stats.OrphanRatio
 				for _, c := range orphRep.Candidates {
@@ -1758,6 +1763,7 @@ func loadWorkspaceHistoryAtRevisionCmd(
 	workDir string,
 	revision string,
 	scopeRepoFilter string,
+	candidateIDs map[string]bool,
 	dataHash string,
 	referenceNow time.Time,
 	dataGeneration, requestGeneration uint64,
@@ -2491,7 +2497,7 @@ func loadWorkspaceHistoryAtRevisionCmd(
 			}
 			grpReport := &correlation.HistoryReport{
 				Stats:       correlation.HistoryStats{FeedbackApplied: grp.feedbackApplied},
-				Histories:   grp.scopedHistories,
+				Histories:   grp.allRootHistories,
 				CommitIndex: correlation.BuildCommitIndex(grp.allRootHistories),
 			}
 			for _, rs := range grp.rejectSources {
@@ -2503,6 +2509,15 @@ func loadWorkspaceHistoryAtRevisionCmd(
 			}
 			detector := correlation.NewOrphanDetectorAt(grpReport, grp.gitRoot, orphanNow).
 				WithStoreDirs(grp.storeDirs...)
+			if candidateIDs != nil || len(grp.scopedHistories) < len(grp.allRootHistories) {
+				grpScope := make(map[string]bool, len(grp.scopedHistories))
+				for id := range grp.scopedHistories {
+					if candidateIDs == nil || candidateIDs[id] {
+						grpScope[id] = true
+					}
+				}
+				detector.WithScopeFilter(grpScope)
+			}
 			if normScopeRepo != "" && grp.totalRootTargets > 1 {
 				if grp.matchedRootStore && len(grp.unmatchedSubtree) > 0 {
 					detector.WithSubtreeScope(nil, grp.unmatchedSubtree)
@@ -2752,6 +2767,9 @@ type Model struct {
 	snapshotListGeneration uint64 // Pristine rows installed from the current snapshot.
 	listDataGeneration     uint64
 	listQueryGeneration    uint64
+	listWhatIfBatchIDs     []string
+	listWhatIfBatchSet     map[string]bool
+	listWhatIfBatchResult  *analysis.WhatIfBatchResult
 	pendingFilterTerm      string
 	pendingSelectedID      string
 	viewport               viewport.Model
@@ -3677,6 +3695,12 @@ func (m *Model) shouldShowSearchScores() bool {
 }
 
 func (m *Model) updateListDelegate() {
+	var riskByID map[string]analysis.RiskSignals
+	if m.sortMode == SortRisk {
+		riskByID = m.activeScopeRiskMap()
+	} else {
+		riskByID = m.cachedScopeRiskMap()
+	}
 	delegate := IssueDelegate{
 		Theme:             m.theme,
 		ShowPriorityHints: m.showPriorityHints,
@@ -3687,6 +3711,9 @@ func (m *Model) updateListDelegate() {
 		MetricValues:      m.recipeMetricValues,
 		BlockerCounts:     m.recipeBlockerCounts,
 		ReferenceNow:      m.referenceNow,
+		SortMode:          m.sortMode,
+		RiskByID:          riskByID,
+		WhatIfBatchSet:    m.listWhatIfBatchSet,
 	}
 	if m.activeRecipe != nil {
 		delegate.Columns = m.activeRecipe.View.Columns
@@ -3854,6 +3881,15 @@ func (m *Model) startHistoryLoadForce(force bool) tea.Cmd {
 				originBeadsDir: originBeadsDir,
 			}
 		}
+		var candCopy map[string]bool
+		if m.candidateIDs != nil {
+			candCopy = make(map[string]bool, len(m.candidateIDs))
+			for id, ok := range m.candidateIDs {
+				if ok {
+					candCopy[id] = true
+				}
+			}
+		}
 		refNow := m.analysisReferenceTime().UTC()
 		repos := append([]WorkspaceRepoTarget(nil), m.workspaceInfo.Repos...)
 		cmd = loadWorkspaceHistoryAtRevisionCmd(
@@ -3863,6 +3899,7 @@ func (m *Model) startHistoryLoadForce(force bool) tea.Cmd {
 			m.workDir,
 			m.asOfRevision,
 			m.scopeRepoFilter,
+			candCopy,
 			analysis.ComputeDataHash(m.issues),
 			refNow,
 			m.historyLoadDataGeneration,
@@ -3878,6 +3915,15 @@ func (m *Model) startHistoryLoadForce(force bool) tea.Cmd {
 				ID:     m.issues[i].ID,
 				Title:  m.issues[i].Title,
 				Status: string(m.issues[i].Status),
+			}
+		}
+		var candCopy map[string]bool
+		if m.candidateIDs != nil {
+			candCopy = make(map[string]bool, len(m.candidateIDs))
+			for id, ok := range m.candidateIDs {
+				if ok {
+					candCopy[id] = true
+				}
 			}
 		}
 		if m.historyLoadCommand != nil {
@@ -3896,6 +3942,7 @@ func (m *Model) startHistoryLoadForce(force bool) tea.Cmd {
 				m.workDir,
 				m.asOfRevision,
 				m.analysisReferenceTime().UTC(),
+				candCopy,
 				m.historyLoadDataGeneration,
 				m.historyLoadRequestGeneration,
 			)
@@ -5314,6 +5361,35 @@ func (m *Model) activeScopePriorityHints() map[string]*analysis.PriorityRecommen
 	}
 	_, _, _ = m.activeScopeAnalysis()
 	return m.boardScopedPrioHints
+}
+
+// cachedScopeRiskMap returns the already-computed operational risk cache if it
+// is still fresh for the active snapshot/scope, without allocating on hot swap paths.
+func (m *Model) cachedScopeRiskMap() map[string]analysis.RiskSignals {
+	if m == nil || m.scopedRiskCache == nil {
+		return nil
+	}
+	scopeStats := m.analysis
+	if m.workspaceMode && m.activeRepos != nil {
+		_, scopeStats, _ = m.activeScopeAnalysis()
+	}
+	if scopeStats == nil || m.scopedRiskStatsRef != scopeStats {
+		return nil
+	}
+	if m.scopedRiskPhase2 != scopeStats.IsPhase2Ready() ||
+		m.scopedRiskDataGen != m.semanticDataGeneration ||
+		m.scopedRiskScopeKey != m.etaScopeKey() {
+		return nil
+	}
+	now := m.analysisReferenceTime()
+	nowBucket := now.Unix() / 60
+	if !m.referenceNow.IsZero() || m.analyzer != nil {
+		nowBucket = now.UnixNano()
+	}
+	if m.scopedRiskRefNow != nowBucket {
+		return nil
+	}
+	return m.scopedRiskCache
 }
 
 // activeScopeRiskMap computes and caches operational risk signals for all active issues
@@ -6932,6 +7008,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.labelHealthCached = false
 		m.attentionCached = false
 		m.priorityHints = retainPriorityHintsForReload(m.priorityHints, m.issueMap)
+		hadRiskCache := m.scopedRiskCache != nil
 		m.scopedRiskCache = nil
 		if m.labelDrilldownCache == nil {
 			m.labelDrilldownCache = make(map[string][]model.Issue)
@@ -7198,6 +7275,10 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Restore board selection after SetIssues/applyRecipe rebuilds columns (bv-6n4c).
 		if boardSelectedID != "" {
 			_ = m.board.SelectIssueByID(boardSelectedID)
+		}
+		m.syncListWhatIfBatch()
+		if m.sortMode == SortRisk || hadRiskCache {
+			m.updateListDelegate()
 		}
 
 		// If the tree view is active or already built, rebuild it from the new snapshot
@@ -7711,6 +7792,8 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if underlyingFocus == focusTree || m.tree.IsBuilt() {
 			m.refreshTreeView()
 		}
+		m.syncListWhatIfBatch()
+		m.updateListDelegate()
 		if m.isSprintView || underlyingFocus == focusSprint {
 			m.sprintViewText = m.renderSprintDashboard()
 		}
@@ -9091,12 +9174,26 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// Close the sprint dashboard if open (bv-161); the global esc
 				// handler runs before the per-focus dispatch, so without this
 				// branch esc in the dashboard fell through to quit-confirm.
+				// First Esc clears any active Batch What-If (matching List/Graph/Board/Actionable/Tree).
 				if m.focused == focusSprint {
+					if m.hasListWhatIfBatch() {
+						m.clearListWhatIfBatch()
+						m.sprintViewText = m.renderSprintDashboardWithFocus(true)
+						m.statusMsg = "Batch What-If cleared"
+						m.statusIsError = false
+						return m, nil
+					}
 					m.isSprintView = false
 					m.focused = focusList
 					return m, nil
 				}
-				// At main list - first ESC clears filters, second shows quit confirm
+				// At main list - first ESC clears batch What-If, next clears filters, then quit confirm
+				if m.hasListWhatIfBatch() {
+					m.clearListWhatIfBatch()
+					m.statusMsg = "Batch What-If cleared"
+					m.statusIsError = false
+					return m, nil
+				}
 				if m.hasActiveFilters() {
 					m.clearAllFilters()
 					return m, nil
@@ -9204,6 +9301,11 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 						} else {
 							m.statusMsg = "Press X on a cycle first to preflight a cycle-cut removal command"
 							m.statusIsError = false
+						}
+						viewToggleHandled = true
+					} else if m.insightsPanel.focusedPanel == PanelPriority {
+						if cmdCopy := m.copyInsightsPriorityOrClaimCommandCmd(); cmdCopy != nil {
+							cmds = append(cmds, cmdCopy)
 						}
 						viewToggleHandled = true
 					}
@@ -9569,10 +9671,34 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 
 			case focusSprint:
-				// Sprint uses P/esc/j/k/tab/shift+tab/n/p/ctrl+d/ctrl+u/pgdown/pgup/enter — no conflicts with view-toggles.
+				// Sprint uses P/esc/j/k/tab/shift+tab/n/p/ctrl+d/ctrl+u/pgdown/pgup/enter
+				// plus bead action parity y/C/O/V/W.
 				switch keyStr {
 				case "P", "esc", "j", "k", "up", "down", "tab", "shift+tab", "n", "p", "ctrl+d", "ctrl+u", "pgdown", "pgup", "enter":
 					m = m.handleSprintKeys(msg)
+					viewToggleHandled = true
+				case "y":
+					if sel := m.selectedSprintIssue(); sel != nil {
+						cmds = append(cmds, m.copyIssueIDByIDCmd(sel.ID))
+					} else {
+						m.statusMsg = "❌ No sprint bead selected"
+						m.statusIsError = true
+					}
+					viewToggleHandled = true
+				case "C":
+					cmds = append(cmds, m.copyIssueToClipboard())
+					viewToggleHandled = true
+				case "O":
+					if editorCmd := m.openInEditor(); editorCmd != nil {
+						cmds = append(cmds, editorCmd)
+					}
+					viewToggleHandled = true
+				case "V":
+					cmds = append(cmds, m.showCassSessionModal())
+					viewToggleHandled = true
+				case "W":
+					m.handleListWhatIfBatchToggle(m.selectedSprintIssue())
+					m.sprintViewText = m.renderSprintDashboardWithFocus(true)
 					viewToggleHandled = true
 				}
 
@@ -11544,6 +11670,202 @@ func (m *Model) handleTreeWhatIfBatchKey() {
 	m.statusIsError = false
 }
 
+func (m *Model) copyInsightsPriorityOrClaimCommandCmd() tea.Cmd {
+	if m.insightsPanel.showHeatmap && !m.insightsPanel.heatmapDrill {
+		m.statusMsg = "Press Enter on a heatmap cell first to select a specific issue"
+		m.statusIsError = false
+		return nil
+	}
+	selID := m.insightsPanel.SelectedIssueID()
+	if selID == "" {
+		m.statusMsg = "No issue selected in Priority panel"
+		m.statusIsError = false
+		return nil
+	}
+	if !m.sessionCommandsWritable() || m.hasReadOnlyIssueOrigin(selID) {
+		m.statusMsg = "Read-only/historical snapshot: tracker commands disabled"
+		m.statusIsError = false
+		return nil
+	}
+	iss := m.resolveLiveIssue(selID, nil)
+	if iss == nil {
+		m.statusMsg = "Selected issue is not available"
+		m.statusIsError = false
+		return nil
+	}
+	if hint := m.activeScopePriorityHints()[selID]; hint != nil && hint.SuggestedPriority != hint.CurrentPriority {
+		if cmd, _ := iss.MutationAction(model.MutationSetPriority, nil, strconv.Itoa(hint.SuggestedPriority)); cmd != nil &&
+			(!m.workspaceMode || strings.TrimSpace(cmd.WorkingDirectory) != "") {
+			return m.copyTextToClipboardCmd(cmd.Shell, "📋 Copied: "+cmd.Shell)
+		}
+	}
+	readiness := m.exportReadiness()
+	if nrLabels := tuiNotReadyLabels(); len(nrLabels) > 0 && readiness != nil {
+		readiness = readiness.WithNotReadyLabels(nrLabels)
+	}
+	claimable := readiness != nil && readiness.Claimable(selID, m.analysisReferenceTime())
+	actions := iss.Actions(claimable)
+	if actions.Claim != nil && (!m.workspaceMode || strings.TrimSpace(actions.Claim.WorkingDirectory) != "") {
+		return m.copyTextToClipboardCmd(actions.Claim.Shell, "📋 Copied: "+actions.Claim.Shell)
+	}
+	if actions.Show != nil && (!m.workspaceMode || strings.TrimSpace(actions.Show.WorkingDirectory) != "") {
+		return m.copyTextToClipboardCmd(actions.Show.Shell, "📋 Copied show command: "+actions.Show.Shell)
+	}
+	reason := strings.TrimSpace(actions.UnavailableReason)
+	if reason == "" {
+		reason = "source has no verified live tracker route"
+	}
+	m.statusMsg = "No verified tracker command available: " + reason
+	m.statusIsError = false
+	return nil
+}
+
+func (m *Model) hasListWhatIfBatch() bool {
+	return len(m.listWhatIfBatchIDs) > 0
+}
+
+func (m *Model) clearListWhatIfBatch() {
+	m.listWhatIfBatchIDs = nil
+	m.listWhatIfBatchSet = nil
+	m.listWhatIfBatchResult = nil
+	m.updateListDelegate()
+}
+
+func (m *Model) syncListWhatIfBatch() {
+	if len(m.listWhatIfBatchIDs) == 0 {
+		return
+	}
+	scoped := m.candidateScopedIssues()
+	present := make(map[string]bool, len(scoped))
+	for _, iss := range scoped {
+		present[iss.ID] = true
+	}
+	if m.focused == focusList && m.currentFilter != "" && m.currentFilter != "all" {
+		visiblePresent := make(map[string]bool, len(m.list.Items()))
+		for _, raw := range m.list.Items() {
+			if ii, ok := raw.(IssueItem); ok && present[ii.Issue.ID] {
+				visiblePresent[ii.Issue.ID] = true
+			}
+		}
+		present = visiblePresent
+	}
+	kept := make([]string, 0, len(m.listWhatIfBatchIDs))
+	keptSet := make(map[string]bool, len(m.listWhatIfBatchIDs))
+	for _, id := range m.listWhatIfBatchIDs {
+		if present[id] && !keptSet[id] {
+			kept = append(kept, id)
+			keptSet[id] = true
+		}
+	}
+	if len(kept) == 0 {
+		m.clearListWhatIfBatch()
+		return
+	}
+	m.listWhatIfBatchIDs = kept
+	m.listWhatIfBatchSet = keptSet
+	m.listWhatIfBatchResult = nil
+	scopedAn, scopedStats, _ := m.activeScopeAnalysis()
+	if scopedAn == nil {
+		scopedAn = m.analyzer
+	}
+	if scopedStats == nil {
+		scopedStats = m.analysis
+	}
+	if scopedAn != nil {
+		m.listWhatIfBatchResult = scopedAn.ComputeWhatIfBatch(kept, scopedStats)
+	}
+	m.updateListDelegate()
+}
+
+func (m *Model) handleListWhatIfBatchKey() {
+	sel, errMsg := m.selectedIssueForActionWithReason()
+	if sel == nil {
+		if errMsg != "" {
+			m.statusMsg = errMsg
+		} else {
+			m.statusMsg = "No issue selected for Batch What-If"
+		}
+		m.statusIsError = false
+		return
+	}
+	m.handleListWhatIfBatchToggle(sel)
+}
+
+func (m *Model) handleListWhatIfBatchToggle(sel *model.Issue) {
+	if sel == nil {
+		m.statusMsg = "No issue selected for Batch What-If"
+		m.statusIsError = false
+		return
+	}
+	scopedAn, scopedStats, _ := m.activeScopeAnalysis()
+	if scopedAn == nil {
+		scopedAn = m.analyzer
+	}
+	if scopedStats == nil {
+		scopedStats = m.analysis
+	}
+	alreadySelected := m.listWhatIfBatchSet != nil && m.listWhatIfBatchSet[sel.ID]
+	if !alreadySelected && scopedAn == nil {
+		m.statusMsg = "Analysis unavailable for Batch What-If"
+		m.statusIsError = false
+		return
+	}
+	added := false
+	if alreadySelected {
+		nextIDs := make([]string, 0, len(m.listWhatIfBatchIDs))
+		nextSet := make(map[string]bool, len(m.listWhatIfBatchIDs))
+		for _, id := range m.listWhatIfBatchIDs {
+			if id == sel.ID {
+				continue
+			}
+			nextIDs = append(nextIDs, id)
+			nextSet[id] = true
+		}
+		m.listWhatIfBatchIDs = nextIDs
+		m.listWhatIfBatchSet = nextSet
+	} else {
+		added = true
+		nextSet := make(map[string]bool, len(m.listWhatIfBatchSet)+1)
+		for k, v := range m.listWhatIfBatchSet {
+			nextSet[k] = v
+		}
+		nextSet[sel.ID] = true
+		m.listWhatIfBatchIDs = append(append([]string(nil), m.listWhatIfBatchIDs...), sel.ID)
+		m.listWhatIfBatchSet = nextSet
+	}
+	m.listWhatIfBatchResult = nil
+	if len(m.listWhatIfBatchIDs) == 0 {
+		m.clearListWhatIfBatch()
+		m.statusMsg = "Batch What-If cleared"
+		m.statusIsError = false
+		return
+	}
+	if scopedAn == nil {
+		m.updateListDelegate()
+		m.statusMsg = "Analysis unavailable for Batch What-If"
+		m.statusIsError = false
+		return
+	}
+	res := scopedAn.ComputeWhatIfBatch(m.listWhatIfBatchIDs, scopedStats)
+	m.listWhatIfBatchResult = res
+	m.updateListDelegate()
+	verb := "Added"
+	if !added {
+		verb = "Removed"
+	}
+	if res != nil {
+		extra := ""
+		if res.SynergyUnblocks > 0 {
+			extra = fmt.Sprintf(", ★ %d synergy", res.SynergyUnblocks)
+		}
+		m.statusMsg = fmt.Sprintf("⚡ Batch What-If (%d): %s %s → +%d direct (+%d total%s) • Esc clear",
+			len(m.listWhatIfBatchIDs), verb, sel.ID, res.Delta.DirectUnblocks, res.Delta.TransitiveUnblocks, extra)
+	} else {
+		m.statusMsg = fmt.Sprintf("⚡ Batch What-If (%d): %s %s", len(m.listWhatIfBatchIDs), verb, sel.ID)
+	}
+	m.statusIsError = false
+}
+
 // handleTreeKeys handles keyboard input when tree view is focused (bv-gllx)
 func (m *Model) handleTreeKeys(msg tea.KeyMsg) *Model {
 	switch msg.String() {
@@ -11588,6 +11910,7 @@ func (m *Model) handleTreeKeys(msg tea.KeyMsg) *Model {
 	case "tab":
 		// Toggle detail panel (sync selection and jump to detail)
 		if selected := m.tree.SelectedIssue(); selected != nil {
+			m.exitTreeView()
 			m.revealRecipeIssue(selected.ID)
 			// Sync detail panel with tree selection
 			m.selectListIssueByID(selected.ID)
@@ -12679,6 +13002,7 @@ func (m *Model) handleRecipePickerKeys(msg tea.KeyMsg) *Model {
 			if !m.isBoardView && !m.isGraphView {
 				m.exitInsightsView()
 				m.exitActionableView()
+				m.exitTreeView()
 				m.exitHistoryView()
 				m.isSprintView = false
 				m.savedViewFocus = focusList
@@ -12740,6 +13064,8 @@ func (m *Model) syncSecondaryViewsForRepoScope(targetFocus focus) {
 	m.labelDashboard.SetExtras(nil)
 	m.attentionCached = false
 	m.labelDrilldownCache = make(map[string][]model.Issue)
+	m.syncListWhatIfBatch()
+	m.updateListDelegate()
 
 	if targetFocus == focusTree {
 		m.refreshTreeView()
@@ -12913,6 +13239,7 @@ func (m *Model) handleLabelPickerKeys(msg tea.KeyMsg) (*Model, tea.Cmd) {
 			if !m.isBoardView && !m.isGraphView {
 				m.exitInsightsView()
 				m.exitActionableView()
+				m.exitTreeView()
 				m.exitHistoryView()
 				m.isSprintView = false
 				m.savedViewFocus = focusList
@@ -13128,6 +13455,9 @@ func (m *Model) handleListKeys(msg tea.KeyMsg) (*Model, tea.Cmd) {
 	case "y":
 		// Copy ID to clipboard (consistent with board view - bv-yg39)
 		cmd = m.copyIssueIDByIDCmd(m.selectedIssueIDForEditor())
+	case "W":
+		// Toggle selected issue in main-list Batch What-If (W39-4)
+		m.handleListWhatIfBatchKey()
 	}
 	return m, cmd
 }
@@ -15948,6 +16278,7 @@ func (m *Model) setActiveRecipe(r *recipe.Recipe) {
 		m.exitBoardView()
 		m.exitHistoryView()
 		m.exitActionableView()
+		m.exitTreeView()
 		m.isGraphView = true
 		m.isSprintView = false
 		m.showVelocityComparison = false
@@ -16375,6 +16706,8 @@ func (m *Model) applyFilter() {
 	if visible := len(m.list.VisibleItems()); visible > 0 && m.list.Index() >= visible {
 		m.selectListIndex(0)
 	}
+	m.syncListWhatIfBatch()
+	m.updateListDelegate()
 	m.updateViewportContent()
 }
 
@@ -16411,6 +16744,10 @@ func (m *Model) refreshListItemsPhase2() {
 		if index, ok := m.snapshot.listIndexByID[selectedID]; ok {
 			m.list.Select(index)
 		}
+		if m.sortMode == SortRisk || len(m.issues) <= 250 {
+			_ = m.activeScopeRiskMap()
+		}
+		m.updateListDelegate()
 		m.updateViewportContent()
 		return
 	}
@@ -16439,12 +16776,57 @@ func (m *Model) refreshListItemsPhase2() {
 				issuesForSort = append(issuesForSort, ii.Issue)
 			} else {
 				allIssueItems = false
-				break
 			}
 		}
-		if allIssueItems && len(items) > 1 {
+		if allIssueItems && len(items) > 0 {
 			m.sortFilteredItems(items, issuesForSort)
 			resorted = true
+		} else if !allIssueItems && len(issuesForSort) > 0 {
+			// Grouped recipes still receive updated Risk/ETA telemetry on their IssueItem rows.
+			riskScores, etaDays := m.buildSortDerivedMaps(issuesForSort)
+			stampTelemetry := func(slice []list.Item) {
+				for idx := range slice {
+					ii, ok := slice[idx].(IssueItem)
+					if !ok {
+						continue
+					}
+					if riskScores != nil {
+						if score, ok := riskScores[ii.Issue.ID]; ok && score > 0 {
+							ii.RiskScore = score
+							ii.HasRisk = true
+						} else {
+							ii.RiskScore = 0
+							ii.HasRisk = false
+						}
+					}
+					if etaDays != nil {
+						if days, ok := etaDays[ii.Issue.ID]; ok && days > 0 {
+							ii.ETADays = days
+							ii.HasETA = true
+						} else {
+							ii.ETADays = 0
+							ii.HasETA = false
+						}
+					} else {
+						ii.ETADays = 0
+						ii.HasETA = false
+					}
+					slice[idx] = ii
+				}
+			}
+			stampTelemetry(items)
+			if len(m.recipeListItems) > 0 {
+				for idx := range m.recipeListItems {
+					if ii, ok := m.recipeListItems[idx].(IssueItem); ok {
+						if m.analysis != nil {
+							ii.GraphScore = m.analysis.GetPageRankScore(ii.Issue.ID)
+							ii.Impact = m.analysis.GetCriticalPathScore(ii.Issue.ID)
+						}
+						m.recipeListItems[idx] = m.itemWithTriage(ii)
+					}
+				}
+				stampTelemetry(m.recipeListItems)
+			}
 		}
 	}
 
@@ -16456,6 +16838,10 @@ func (m *Model) refreshListItemsPhase2() {
 	} else {
 		m.replaceListPresentation(items, selectedID)
 	}
+	if m.sortMode == SortRisk || len(m.issues) <= 250 {
+		_ = m.activeScopeRiskMap()
+	}
+	m.updateListDelegate()
 	m.updateViewportContent()
 }
 
@@ -16470,7 +16856,7 @@ func (m *Model) cycleSortMode() {
 		}
 		m.ensureActiveRecipeIssueIDs()
 	}
-	m.applyFilter() // Re-apply filter with new sort
+	m.applyFilter() // Re-apply filter with new sort (also refreshes list delegate)
 }
 
 func isGraphSortIneligible(iss model.Issue) bool {
@@ -16483,24 +16869,18 @@ func (m *Model) buildSortDerivedMaps(issues []model.Issue) (riskScores map[strin
 	}
 	switch m.sortMode {
 	case SortRisk:
-		if m.analysis == nil {
+		riskMap := m.activeScopeRiskMap()
+		if len(riskMap) == 0 {
 			return nil, nil
 		}
-		now := m.analysisReferenceTime().UTC()
-		readiness := m.exportReadiness()
-		issueValMap := make(map[string]model.Issue, len(m.issues))
-		for _, iss := range m.issues {
-			issueValMap[iss.ID] = iss
-		}
-		weights := analysis.DefaultRiskWeights()
 		riskScores = make(map[string]float64, len(issues))
 		for _, iss := range issues {
 			if isGraphSortIneligible(iss) {
 				continue
 			}
-			issCopy := iss
-			sig := analysis.ComputeRiskSignalsWithReadiness(&issCopy, m.analysis, issueValMap, readiness, now, weights)
-			riskScores[iss.ID] = sig.CompositeRisk
+			if sig, ok := riskMap[iss.ID]; ok {
+				riskScores[iss.ID] = sig.CompositeRisk
+			}
 		}
 	case SortETA:
 		etaCtx := m.etaContext()
@@ -16662,11 +17042,36 @@ func (m *Model) sortFilteredItems(items []list.Item, issues []model.Issue) {
 		return m.compareIssuesWithSortMaps(iItem.Issue, jItem.Issue, riskScores, etaDays)
 	})
 
-	// Reorder items and issues based on sorted indices
+	// Reorder items and issues based on sorted indices and stamp derived Risk/ETA telemetry
 	sortedItems := make([]list.Item, len(items))
 	sortedIssues := make([]model.Issue, len(issues))
 	for newIdx, oldIdx := range indices {
-		sortedItems[newIdx] = items[oldIdx]
+		it := items[oldIdx]
+		if ii, ok := it.(IssueItem); ok {
+			if riskScores != nil {
+				if score, ok := riskScores[ii.Issue.ID]; ok && score > 0 {
+					ii.RiskScore = score
+					ii.HasRisk = true
+				} else {
+					ii.RiskScore = 0
+					ii.HasRisk = false
+				}
+			}
+			if etaDays != nil {
+				if days, ok := etaDays[ii.Issue.ID]; ok && days > 0 {
+					ii.ETADays = days
+					ii.HasETA = true
+				} else {
+					ii.ETADays = 0
+					ii.HasETA = false
+				}
+			} else {
+				ii.ETADays = 0
+				ii.HasETA = false
+			}
+			it = ii
+		}
+		sortedItems[newIdx] = it
 		sortedIssues[newIdx] = issues[oldIdx]
 	}
 	copy(items, sortedItems)
@@ -16732,6 +17137,8 @@ func (m *Model) applyRecipe(r *recipe.Recipe) {
 	if visible := len(m.list.VisibleItems()); visible > 0 && m.list.Index() >= visible {
 		m.list.Select(0)
 	}
+	m.syncListWhatIfBatch()
+	m.updateListDelegate()
 	m.updateViewportContent()
 }
 
@@ -17837,6 +18244,8 @@ func (m *Model) sessionCommandsWritable() bool {
 	return !m.authorityIncomplete &&
 		!m.timeTravelMode &&
 		strings.TrimSpace(m.asOfRevision) == "" &&
+		strings.TrimSpace(m.sourceStaleReason) == "" &&
+		m.workspaceFailedCount == 0 &&
 		!m.isExplicitDB &&
 		!m.sourceDegraded &&
 		!isHistoricalGitBeadsPath(m.beadsPath)
@@ -19133,14 +19542,16 @@ func (m *Model) appendTimeTravelOverviewLines(sb *strings.Builder) {
 }
 
 func (m *Model) scopeHistoryOrphansForActiveRepos(orphans []correlation.OrphanCandidate) ([]correlation.OrphanCandidate, float64) {
-	if !m.workspaceMode || m.activeRepos == nil {
+	hasRepoScope := m.workspaceMode && m.activeRepos != nil
+	hasCandScope := m.candidateIDs != nil
+	if !hasRepoScope && !hasCandScope {
 		if len(orphans) == 0 {
 			return nil, m.historyOrphanRatio
 		}
 		return orphans, m.historyOrphanRatio
 	}
 	scopedRatio := m.historyOrphanRatio
-	if len(m.historyOrphanRootStats) > 0 {
+	if hasRepoScope && len(m.historyOrphanRootStats) > 0 {
 		var orphanSum, totalSum int
 		for _, st := range m.historyOrphanRootStats {
 			include := len(st.RepoKeys) == 0
@@ -19164,25 +19575,73 @@ func (m *Model) scopeHistoryOrphansForActiveRepos(orphans []correlation.OrphanCa
 	if len(orphans) == 0 {
 		return nil, scopedRatio
 	}
-	out := make([]correlation.OrphanCandidate, 0, len(orphans))
-	for _, o := range orphans {
-		if lowSHA := strings.ToLower(strings.TrimSpace(o.SHA)); lowSHA != "" && m.historyOrphanRepoKeys != nil {
-			if rk := m.historyOrphanRepoKeys[lowSHA]; rk != "" && !m.activeRepos[rk] {
-				continue
+	isBeadInScope := func(id string) bool {
+		if hasCandScope && !m.candidateIDs[id] {
+			return false
+		}
+		if hasRepoScope {
+			iss := m.issueMap[id]
+			if iss == nil {
+				return false
+			}
+			if rk := issueRepoKey(*iss); rk != "" && !m.activeRepos[rk] {
+				return false
 			}
 		}
-		cloned := o
-		var kept []correlation.ProbableBead
-		for _, pb := range o.ProbableBeads {
-			if iss := m.issueMap[pb.BeadID]; iss != nil {
-				if rk := issueRepoKey(*iss); rk == "" || m.activeRepos[rk] {
-					kept = append(kept, pb)
+		return true
+	}
+	out := make([]correlation.OrphanCandidate, 0, len(orphans))
+	for _, o := range orphans {
+		if o.ExcludedByScope {
+			continue
+		}
+		if hasRepoScope {
+			if lowSHA := strings.ToLower(strings.TrimSpace(o.SHA)); lowSHA != "" && m.historyOrphanRepoKeys != nil {
+				if rk := m.historyOrphanRepoKeys[lowSHA]; rk != "" && !m.activeRepos[rk] {
+					continue
 				}
 			}
 		}
-		cloned.ProbableBeads = kept
+		cloned := o
+		if len(o.ProbableBeads) > 0 {
+			kept := make([]correlation.ProbableBead, 0, len(o.ProbableBeads))
+			for _, pb := range o.ProbableBeads {
+				if isBeadInScope(pb.BeadID) {
+					kept = append(kept, pb)
+				}
+			}
+			if len(kept) == 0 {
+				continue
+			}
+			cloned.ProbableBeads = kept
+		}
+		if len(o.Signals) > 0 {
+			keptSignals := make([]correlation.OrphanSignalHit, 0, len(o.Signals))
+			for _, sig := range o.Signals {
+				if sig.BeadID != "" && !isBeadInScope(sig.BeadID) {
+					continue
+				}
+				keptSignals = append(keptSignals, sig)
+			}
+			cloned.Signals = keptSignals
+			if len(keptSignals) != len(o.Signals) {
+				cloned.SuspicionScore = correlation.ComputeOrphanSuspicionScore(keptSignals)
+				if cloned.SuspicionScore < 30 {
+					continue
+				}
+			}
+		}
 		out = append(out, cloned)
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].SuspicionScore != out[j].SuspicionScore {
+			return out[i].SuspicionScore > out[j].SuspicionScore
+		}
+		if !out[i].Timestamp.Equal(out[j].Timestamp) {
+			return out[i].Timestamp.After(out[j].Timestamp)
+		}
+		return out[i].SHA < out[j].SHA
+	})
 	return out, scopedRatio
 }
 
@@ -20674,6 +21133,12 @@ func (m *Model) selectedIssueForActionWithReason() (*model.Issue, string) {
 			return nil, "❌ No issue selected"
 		}
 		return m.resolveLiveIssue(sel.ID, sel), ""
+	case focusSprint:
+		sel := m.selectedSprintIssue()
+		if sel == nil {
+			return nil, "❌ No issue selected in sprint view"
+		}
+		return sel, ""
 	case focusHistory:
 		var id string
 		if m.historyView.IsHotspotsMode() {
@@ -20694,8 +21159,6 @@ func (m *Model) selectedIssueForActionWithReason() (*model.Issue, string) {
 			return iss, ""
 		}
 		return nil, "❌ No issue selected"
-	case focusSprint:
-		return nil, "❌ No issue selected in sprint view"
 	case focusLabelDashboard:
 		return nil, "❌ No issue selected in label dashboard"
 	case focusAttention:
@@ -22809,7 +23272,9 @@ func (m *Model) focusedIssueForSessions() *model.Issue {
 			return nil
 		}
 		return m.resolveLiveIssue(id, nil)
-	case focusSprint, focusLabelDashboard, focusAttention, focusVelocityComparison:
+	case focusSprint:
+		return m.selectedSprintIssue()
+	case focusLabelDashboard, focusAttention, focusVelocityComparison:
 		return nil
 	case focusDetail:
 		if m.flowDetailID != "" {

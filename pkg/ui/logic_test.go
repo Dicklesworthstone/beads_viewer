@@ -13035,3 +13035,452 @@ func TestPass31_And_Wave38_TUI(t *testing.T) {
 		}
 	})
 }
+
+func TestPass33_And_Wave39_TUI(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("P33-2_ScopeHistoryOrphansCandidateIDsAndSignals", func(t *testing.T) {
+		issues := []model.Issue{
+			{ID: "IN-1", Title: "In scope", Status: model.StatusOpen, Priority: 1, CreatedAt: now},
+			{ID: "OUT-1", Title: "Out of scope", Status: model.StatusOpen, Priority: 1, CreatedAt: now},
+		}
+		m := NewModel(issues, nil, "")
+		defer m.Stop()
+		m.candidateIDs = map[string]bool{"IN-1": true}
+
+		orphs := []correlation.OrphanCandidate{
+			// ExcludedByScope must always be skipped.
+			{SHA: "aaa1111", ShortSHA: "aaa1111", SuspicionScore: 80, ExcludedByScope: true},
+			// Only out-of-scope probable bead -> dropped.
+			{
+				SHA:            "bbb2222",
+				ShortSHA:       "bbb2222",
+				SuspicionScore: 70,
+				ProbableBeads:  []correlation.ProbableBead{{BeadID: "OUT-1", Confidence: 80}},
+				Signals: []correlation.OrphanSignalHit{
+					{Signal: correlation.SignalOrphanFiles, Weight: 35, BeadID: "OUT-1"},
+					{Signal: correlation.SignalOrphanTiming, Weight: 35, BeadID: "OUT-1"},
+				},
+			},
+			// Mixed signals where stripping OUT-1 drops score below 30 -> dropped.
+			{
+				SHA:            "ccc3333",
+				ShortSHA:       "ccc3333",
+				SuspicionScore: 55,
+				ProbableBeads:  []correlation.ProbableBead{{BeadID: "IN-1", Confidence: 40}, {BeadID: "OUT-1", Confidence: 80}},
+				Signals: []correlation.OrphanSignalHit{
+					{Signal: correlation.SignalOrphanAuthor, Weight: 15, BeadID: "IN-1"},
+					{Signal: correlation.SignalOrphanFiles, Weight: 40, BeadID: "OUT-1"},
+				},
+			},
+			// Mixed signals where IN-1 alone scores 50 -> kept with OUT-1 stripped and score recomputed to 50.
+			{
+				SHA:            "ddd4444",
+				ShortSHA:       "ddd4444",
+				SuspicionScore: 90,
+				ProbableBeads:  []correlation.ProbableBead{{BeadID: "OUT-1", Confidence: 90}, {BeadID: "IN-1", Confidence: 70}},
+				Signals: []correlation.OrphanSignalHit{
+					{Signal: correlation.SignalOrphanFiles, Weight: 30, BeadID: "IN-1"},
+					{Signal: correlation.SignalOrphanTiming, Weight: 20, BeadID: "IN-1"},
+					{Signal: correlation.SignalOrphanMessage, Weight: 40, BeadID: "OUT-1"},
+				},
+			},
+		}
+
+		got, _ := m.scopeHistoryOrphansForActiveRepos(orphs)
+		if len(got) != 1 || got[0].SHA != "ddd4444" {
+			t.Fatalf("P33-2 expected only ddd4444 to survive candidateIDs scoping, got %+v", got)
+		}
+		if got[0].SuspicionScore != 50 {
+			t.Fatalf("P33-2 expected recomputed SuspicionScore=50, got %d", got[0].SuspicionScore)
+		}
+		if len(got[0].ProbableBeads) != 1 || got[0].ProbableBeads[0].BeadID != "IN-1" {
+			t.Fatalf("P33-2 leaked OUT-1 in ProbableBeads: %+v", got[0].ProbableBeads)
+		}
+		for _, sig := range got[0].Signals {
+			if sig.BeadID == "OUT-1" {
+				t.Fatalf("P33-2 leaked OUT-1 in Signals: %+v", got[0].Signals)
+			}
+		}
+	})
+
+	t.Run("P33-6_And_P33-7_TreeExitPathsAndBatchReset", func(t *testing.T) {
+		issues := []model.Issue{
+			{ID: "T-A", Title: "Root A", Status: model.StatusOpen, Priority: 1, CreatedAt: now},
+			{ID: "T-B", Title: "Root B", Status: model.StatusOpen, Priority: 1, CreatedAt: now},
+			{
+				ID:        "T-C",
+				Title:     "Child C",
+				Status:    model.StatusOpen,
+				Priority:  2,
+				CreatedAt: now,
+				Dependencies: []*model.Dependency{
+					{IssueID: "T-C", DependsOnID: "T-A", Type: model.DepBlocks},
+					{IssueID: "T-C", DependsOnID: "T-B", Type: model.DepBlocks},
+				},
+			},
+		}
+		m := NewModel(issues, nil, "")
+		defer m.Stop()
+		m.width = 140
+		m.height = 40
+		m.sprints = []model.Sprint{{ID: "sp-1", Name: "Sprint 1", BeadIDs: []string{"T-A", "T-B"}, StartDate: now.Add(-24 * time.Hour), EndDate: now.Add(72 * time.Hour)}}
+		if m.analysis != nil {
+			m.analysis.WaitForPhase2()
+		}
+
+		// P33-7: ToggleWhatIfBatch & SyncWhatIfBatch must clear stale whatIfBatchResult on non-empty shrink.
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
+		m.tree.ToggleWhatIfBatch("T-A")
+		m.tree.ToggleWhatIfBatch("T-B")
+		m.tree.SetWhatIfBatchResult(&analysis.WhatIfBatchResult{SynergyUnblocks: 1})
+		m.tree.ToggleWhatIfBatch("T-B") // Shrink from 2 -> 1
+		if m.tree.whatIfBatchResult != nil {
+			t.Fatalf("P33-7 ToggleWhatIfBatch retained stale whatIfBatchResult on 2->1 shrink")
+		}
+		m.tree.ToggleWhatIfBatch("T-B")
+		m.tree.SetWhatIfBatchResult(&analysis.WhatIfBatchResult{SynergyUnblocks: 1})
+		// Remove T-B from tree so SyncWhatIfBatch shrinks 2 -> 1
+		m.tree.BuildFromIssues(issues[:1])
+		if changed := m.tree.SyncWhatIfBatch(); !changed || m.tree.whatIfBatchResult != nil {
+			t.Fatalf("P33-7 SyncWhatIfBatch expected changed=true & nil whatIfBatchResult, got changed=%v res=%+v", changed, m.tree.whatIfBatchResult)
+		}
+
+		// P33-6: openSprintView, Tree tab, and setActiveRecipe must clear Tree batch via exitTreeView.
+		m.refreshTreeView()
+		m.tree.ToggleWhatIfBatch("T-A")
+		m.openSprintView()
+		if m.tree.HasWhatIfBatch() {
+			t.Fatalf("P33-6 openSprintView failed to clear Tree What-If batch")
+		}
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("P")}) // back to list
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")}) // tree
+		m.tree.ToggleWhatIfBatch("T-A")
+		m.handleTreeKeys(tea.KeyMsg{Type: tea.KeyTab})
+		if m.tree.HasWhatIfBatch() {
+			t.Fatalf("P33-6 Tree tab failed to clear Tree What-If batch")
+		}
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
+		m.tree.ToggleWhatIfBatch("T-A")
+		m.setActiveRecipe(&recipe.Recipe{Name: "graph-view", View: recipe.ViewConfig{ShowGraph: true}})
+		if m.tree.HasWhatIfBatch() {
+			t.Fatalf("P33-6 setActiveRecipe(ShowGraph) failed to clear Tree What-If batch")
+		}
+	})
+
+	t.Run("W39-3_InsightsPriorityPanelCopyCommand", func(t *testing.T) {
+		liveOrigin := &model.IssueOrigin{
+			LocalID:          "PRIO-1",
+			WorkingDirectory: "/repo",
+			TrackerDirectory: "/repo/.beads",
+			Database:         "/repo/.beads/beads.db",
+			Tracker:          "br",
+			Executable:       "/usr/bin/br",
+			SupportsClaim:    true,
+		}
+		issues := []model.Issue{
+			{ID: "PRIO-1", Title: "Priority target", Status: model.StatusOpen, Priority: 3, CreatedAt: now, Origin: liveOrigin},
+			{ID: "CLAIM-1", Title: "Claim target", Status: model.StatusOpen, Priority: 1, CreatedAt: now, Origin: &model.IssueOrigin{
+				LocalID:          "CLAIM-1",
+				WorkingDirectory: "/repo",
+				TrackerDirectory: "/repo/.beads",
+				Database:         "/repo/.beads/beads.db",
+				Tracker:          "br",
+				Executable:       "/usr/bin/br",
+				SupportsClaim:    true,
+			}},
+			{ID: "NR-1", Title: "Not-ready target", Status: model.StatusOpen, Priority: 1, Labels: []string{"needs-spec"}, CreatedAt: now, Origin: &model.IssueOrigin{
+				LocalID:          "NR-1",
+				WorkingDirectory: "/repo",
+				TrackerDirectory: "/repo/.beads",
+				Database:         "/repo/.beads/beads.db",
+				Tracker:          "br",
+				Executable:       "/usr/bin/br",
+				SupportsClaim:    true,
+			}},
+		}
+		m := NewModel(issues, nil, "")
+		defer m.Stop()
+		m.width = 140
+		m.height = 40
+		m.priorityHints = map[string]*analysis.PriorityRecommendation{
+			"PRIO-1": {IssueID: "PRIO-1", CurrentPriority: 3, SuggestedPriority: 1, Direction: "increase"},
+		}
+		m.insightsPanel.SetTopPicks([]analysis.TopPick{
+			{ID: "PRIO-1", Title: "Priority target"},
+			{ID: "CLAIM-1", Title: "Claim target"},
+			{ID: "NR-1", Title: "Not-ready target"},
+		})
+		m.insightsPanel.focusedPanel = PanelPriority
+		m.insightsPanel.selectedIndex[PanelPriority] = 0
+		m.focused = focusInsights
+
+		// Helper to extract the success toast (including copied shell command) from tea.Cmd / tea.BatchMsg.
+		extractCopySuccess := func(cmd tea.Cmd) string {
+			if cmd == nil {
+				return ""
+			}
+			msg := cmd()
+			if cs, ok := msg.(clipboardStatusMsg); ok {
+				return cs.success
+			}
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				for _, sub := range batch {
+					if sub == nil {
+						continue
+					}
+					if cs, ok := sub().(clipboardStatusMsg); ok {
+						return cs.success
+					}
+				}
+			}
+			return ""
+		}
+
+		// Pressing 'c' on PRIO-1 copies verified MutationSetPriority (--priority=1) command.
+		_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("c")})
+		prioToast := extractCopySuccess(cmd)
+		if !strings.Contains(prioToast, "--priority=1") || !strings.Contains(prioToast, "PRIO-1") {
+			t.Fatalf("W39-3 expected --priority=1 for PRIO-1 on PanelPriority 'c', got toast=%q status=%q", prioToast, m.statusMsg)
+		}
+		// Selecting CLAIM-1 (no priority hint) produces verified --claim command.
+		m.insightsPanel.selectedIndex[PanelPriority] = 1
+		_, claimCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("c")})
+		claimToast := extractCopySuccess(claimCmd)
+		if !strings.Contains(claimToast, "--claim") || !strings.Contains(claimToast, "CLAIM-1") {
+			t.Fatalf("W39-3 expected --claim for CLAIM-1 on PanelPriority 'c', got toast=%q status=%q", claimToast, m.statusMsg)
+		}
+
+		// P34-A9: BV_ROBOT_NOT_READY_LABELS withholds --claim on NR-1 and falls back to read-only show.
+		m.insightsPanel.selectedIndex[PanelPriority] = 2
+		t.Setenv("BV_ROBOT_NOT_READY_LABELS", "needs-spec")
+		_, nrCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("c")})
+		nrToast := extractCopySuccess(nrCmd)
+		if strings.Contains(nrToast, "--claim") || !strings.Contains(nrToast, "show") || !strings.Contains(nrToast, "NR-1") {
+			t.Fatalf("P34-A9 BV_ROBOT_NOT_READY_LABELS must withhold --claim on NR-1 and fall back to show, got toast=%q", nrToast)
+		}
+		t.Setenv("BV_ROBOT_NOT_READY_LABELS", "")
+		m.insightsPanel.selectedIndex[PanelPriority] = 1
+
+		// Heatmap overview (non-drilldown) must refuse to copy an invisible cell issue.
+		m.insightsPanel.showHeatmap = true
+		m.insightsPanel.heatmapDrill = false
+		_, hmCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("c")})
+		if hmCmd != nil || !strings.Contains(m.statusMsg, "heatmap") {
+			t.Fatalf("W39-3 heatmap overview must prompt drilldown before copying, got cmd=%v status=%q", hmCmd, m.statusMsg)
+		}
+		m.insightsPanel.showHeatmap = false
+
+		// P34-A9: Stale snapshot reason MUST withhold commands.
+		m.sourceStaleReason = "stale sqlite"
+		_, staleCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("c")})
+		if staleCmd != nil || !strings.Contains(m.statusMsg, "disabled") {
+			t.Fatalf("P34-A9 stale snapshot must withhold command on PanelPriority 'c', got cmd=%v status=%q", staleCmd, m.statusMsg)
+		}
+		m.sourceStaleReason = ""
+
+		// Historical / time-travel snapshot MUST withhold mutation commands cleanly.
+		m.timeTravelMode = true
+		_, blockedCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("c")})
+		if blockedCmd != nil || !strings.Contains(m.statusMsg, "disabled") {
+			t.Fatalf("W39-3 time-travel mode must withhold command on PanelPriority 'c', got cmd=%v status=%q", blockedCmd, m.statusMsg)
+		}
+	})
+
+	t.Run("W39-4_MainListRiskETABadgesAndBatchWhatIf", func(t *testing.T) {
+		est := 120
+		issues := []model.Issue{
+			{ID: "L-A", Title: "Blocker A", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeTask, EstimatedMinutes: &est, CreatedAt: now.Add(-10 * 24 * time.Hour), UpdatedAt: now.Add(-8 * 24 * time.Hour)},
+			{ID: "L-B", Title: "Blocker B", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeTask, EstimatedMinutes: &est, CreatedAt: now.Add(-10 * 24 * time.Hour), UpdatedAt: now.Add(-8 * 24 * time.Hour)},
+			{
+				ID:        "L-C",
+				Title:     "Diamond Blocked C",
+				Status:    model.StatusOpen,
+				Priority:  1,
+				IssueType: model.TypeTask,
+				CreatedAt: now.Add(-5 * 24 * time.Hour),
+				UpdatedAt: now.Add(-5 * 24 * time.Hour),
+				Dependencies: []*model.Dependency{
+					{IssueID: "L-C", DependsOnID: "L-A", Type: model.DepBlocks},
+					{IssueID: "L-C", DependsOnID: "L-B", Type: model.DepBlocks},
+				},
+			},
+		}
+		m := NewModel(issues, nil, "")
+		defer m.Stop()
+		m.referenceNow = now
+		m.width = 140
+		m.height = 40
+		m.list.SetSize(120, 30)
+		if m.analysis != nil {
+			m.analysis.WaitForPhase2()
+		}
+
+		// Direct IssueDelegate rendering checks for Risk, ETA, and [W] badges.
+		issueLA := *m.issueMap["L-A"]
+		del := IssueDelegate{
+			Theme:          m.theme,
+			SortMode:       SortRisk,
+			RiskByID:       map[string]analysis.RiskSignals{"L-A": {CompositeRisk: 0.72}},
+			WhatIfBatchSet: map[string]bool{"L-A": true},
+			ReferenceNow:   now,
+		}
+		var sbRisk strings.Builder
+		del.Render(&sbRisk, m.list, 0, IssueItem{Issue: issueLA, RiskScore: 0.72, HasRisk: true})
+		riskRow := ansi.Strip(sbRisk.String())
+		if !strings.Contains(riskRow, "⚠72%") || !strings.Contains(riskRow, "[W]") {
+			t.Fatalf("W39-4 expected ⚠72%% and [W] in Risk row, got %q", riskRow)
+		}
+
+		del.SortMode = SortETA
+		var sbETA strings.Builder
+		del.Render(&sbETA, m.list, 0, IssueItem{Issue: issueLA, ETADays: 2.5, HasETA: true})
+		etaRow := ansi.Strip(sbETA.String())
+		if !strings.Contains(etaRow, "~2.5d") {
+			t.Fatalf("W39-4 expected ~2.5d in ETA row, got %q", etaRow)
+		}
+
+		// P34-A8: Custom recipe columns (renderConfiguredRow) also render [W], Risk, and ETA inline badges.
+		del.Columns = []string{"id", "title", "status"}
+		del.SortMode = SortRisk
+		var sbCfgRisk strings.Builder
+		del.Render(&sbCfgRisk, m.list, 0, IssueItem{Issue: issueLA, RiskScore: 0.72, HasRisk: true})
+		cfgRiskRow := ansi.Strip(sbCfgRisk.String())
+		if !strings.Contains(cfgRiskRow, "[W]") || !strings.Contains(cfgRiskRow, "⚠72%") {
+			t.Fatalf("P34-A8 expected [W] and ⚠72%% in renderConfiguredRow, got %q", cfgRiskRow)
+		}
+		del.SortMode = SortETA
+		var sbCfgETA strings.Builder
+		del.Render(&sbCfgETA, m.list, 0, IssueItem{Issue: issueLA, ETADays: 2.5, HasETA: true})
+		cfgETARow := ansi.Strip(sbCfgETA.String())
+		if !strings.Contains(cfgETARow, "~2.5d") {
+			t.Fatalf("P34-A8 expected ~2.5d in renderConfiguredRow, got %q", cfgETARow)
+		}
+
+		// Cycle sort via 's' to SortRisk and SortETA on live Model.
+		m.focused = focusList
+		for m.sortMode != SortRisk {
+			m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+		}
+		if len(m.scopedRiskCache) == 0 {
+			t.Fatalf("W39-4 cycling 's' to SortRisk should warm scopedRiskCache")
+		}
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+		if m.sortMode != SortETA {
+			t.Fatalf("expected SortETA after SortRisk, got %v", m.sortMode)
+		}
+		// P34-A6: SnapshotReadyMsg on SortDefault drops stale RiskByID from IssueDelegate even when cache was warm.
+		m.sortMode = SortDefault
+		_ = m.activeScopeRiskMap()
+		m.updateListDelegate()
+		snap := NewSnapshotBuilder(issues).Build()
+		if snap.Analysis != nil {
+			snap.Analysis.WaitForPhase2()
+		}
+		m.Update(SnapshotReadyMsg{Snapshot: snap})
+		if m.scopedRiskCache != nil {
+			t.Fatalf("P34-A6 SnapshotReadyMsg must invalidate scopedRiskCache")
+		}
+
+		// Interactive W in focusList computes diamond synergy & 1st Esc clears batch without clearing active filter or opening quit confirm.
+		m.focused = focusList
+		m.currentFilter = "open"
+		m.applyFilter()
+		m.selectListIssueByID("L-A")
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("W")})
+		m.selectListIssueByID("L-B")
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("W")})
+		if len(m.listWhatIfBatchIDs) != 2 || !strings.Contains(m.statusMsg, "synergy") {
+			t.Fatalf("W39-4 expected 2 batched issues with synergy in statusMsg, got ids=%v status=%q", m.listWhatIfBatchIDs, m.statusMsg)
+		}
+		// 1st Esc clears list Batch What-If ONLY (keeps currentFilter="open" and focusList, no quit confirm).
+		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		if m.hasListWhatIfBatch() || m.currentFilter != "open" || m.focused != focusList || m.showQuitConfirm {
+			t.Fatalf("W39-4 1st Esc should clear batch only, got hasBatch=%v filter=%q focused=%v quit=%v",
+				m.hasListWhatIfBatch(), m.currentFilter, m.focused, m.showQuitConfirm)
+		}
+	})
+
+	t.Run("W39-6_SprintViewBeadActionParity", func(t *testing.T) {
+		issues := []model.Issue{
+			{ID: "SP-A", Title: "Sprint Bead A", Status: model.StatusOpen, Priority: 1, CreatedAt: now},
+			{ID: "SP-B", Title: "Sprint Bead B", Status: model.StatusOpen, Priority: 1, CreatedAt: now},
+			{
+				ID:        "SP-C",
+				Title:     "Sprint Blocked C",
+				Status:    model.StatusOpen,
+				Priority:  2,
+				CreatedAt: now,
+				Dependencies: []*model.Dependency{
+					{IssueID: "SP-C", DependsOnID: "SP-A", Type: model.DepBlocks},
+					{IssueID: "SP-C", DependsOnID: "SP-B", Type: model.DepBlocks},
+				},
+			},
+		}
+		m := NewModel(issues, nil, "")
+		defer m.Stop()
+		m.referenceNow = now
+		m.width = 140
+		m.height = 40
+		m.sprints = []model.Sprint{{
+			ID:        "sp-39",
+			Name:      "Sprint 39",
+			BeadIDs:   []string{"SP-A", "SP-B", "SP-C"},
+			StartDate: now.Add(-24 * time.Hour),
+			EndDate:   now.Add(72 * time.Hour),
+		}}
+		if m.analysis != nil {
+			m.analysis.WaitForPhase2()
+		}
+		m.openSprintView()
+		if m.focused != focusSprint {
+			t.Fatalf("expected focusSprint, got %v", m.focused)
+		}
+		// selectedIssueForActionWithReason must resolve the active sprint bead.
+		sel, errMsg := m.selectedIssueForActionWithReason()
+		if sel == nil || sel.ID != "SP-A" || errMsg != "" {
+			t.Fatalf("W39-6 expected selectedSprintIssue SP-A, got sel=%+v err=%q", sel, errMsg)
+		}
+		// 'y' copies selected sprint bead ID; 'C' copies full issue; 'V' resolves focusedIssueForSessions & opens Cass modal.
+		if _, yCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")}); yCmd == nil {
+			t.Fatalf("W39-6 'y' in focusSprint should return clipboard tea.Cmd")
+		}
+		if _, cCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("C")}); cCmd == nil {
+			t.Fatalf("W39-6 'C' in focusSprint should return clipboard tea.Cmd")
+		}
+		if sessIss := m.focusedIssueForSessions(); sessIss == nil || sessIss.ID != "SP-A" {
+			t.Fatalf("P34-A1 focusedIssueForSessions in focusSprint expected SP-A, got %+v", sessIss)
+		}
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("V")})
+		if strings.Contains(m.statusMsg, "No issue selected") {
+			t.Fatalf("P34-A1 'V' in focusSprint reported No issue selected: %q", m.statusMsg)
+		}
+		if m.showCassModal {
+			m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		}
+		// 'O' in focusSprint without live origin reports origin/editor error for SP-A (not "No issue selected").
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("O")})
+		if strings.Contains(m.statusMsg, "No issue selected") {
+			t.Fatalf("W39-6 'O' in focusSprint failed to resolve selected sprint bead: %q", m.statusMsg)
+		}
+		// 'W' toggles SP-A, Tab advances to SP-B, 'W' toggles SP-B -> synergy + [W] in sprint view.
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("W")})
+		m.Update(tea.KeyMsg{Type: tea.KeyTab})
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("W")})
+		if len(m.listWhatIfBatchIDs) != 2 || !strings.Contains(m.statusMsg, "synergy") {
+			t.Fatalf("W39-6 Sprint 'W' expected 2 batched beads + synergy, got ids=%v status=%q", m.listWhatIfBatchIDs, m.statusMsg)
+		}
+		if !strings.Contains(ansi.Strip(m.sprintViewText), "[W · P1") {
+			t.Fatalf("W39-6 Sprint dashboard missing W badge for batched bead:\n%s", ansi.Strip(m.sprintViewText))
+		}
+		// 1st Esc clears batch staying in focusSprint; 2nd Esc exits focusSprint to focusList.
+		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		if m.hasListWhatIfBatch() || m.focused != focusSprint {
+			t.Fatalf("W39-6 1st Esc in Sprint should clear batch and keep focusSprint, got hasBatch=%v focused=%v", m.hasListWhatIfBatch(), m.focused)
+		}
+		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		if m.focused != focusList || m.isSprintView {
+			t.Fatalf("W39-6 2nd Esc in Sprint should exit to focusList, got focused=%v isSprint=%v", m.focused, m.isSprintView)
+		}
+	})
+}

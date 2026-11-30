@@ -376,6 +376,8 @@ func (s *ShortcutsSidebar) hardcodedSections() []shortcutSection {
 				{"j/k", "Next / Prev sprint"},
 				{"Tab/n/p", "Next / Prev bead"},
 				{"Enter", "Jump to selected bead"},
+				{"y/C/O/V", "Copy ID / Copy / Edit / Cass"},
+				{"W", "Batch What-If"},
 				{"P/Esc", "Exit sprint view"},
 			},
 		},
@@ -437,6 +439,7 @@ func (s *ShortcutsSidebar) hardcodedSections() []shortcutSection {
 				{"!", "Alerts/Suggestions"},
 				{"U", "Self-update"},
 				{"V", "Cass sessions"},
+				{"W", "Batch What-If"},
 			},
 		},
 	}

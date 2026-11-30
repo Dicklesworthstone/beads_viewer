@@ -55,6 +55,12 @@ type IssueItem struct {
 	IsQuickWin    bool     // True if identified as a quick win
 	IsBlocker     bool     // True if this item blocks significant downstream work
 	UnblocksCount int      // Number of items this unblocks
+
+	// Operational risk and ETA telemetry (W39-4)
+	RiskScore float64
+	HasRisk   bool
+	ETADays   float64
+	HasETA    bool
 }
 
 func (i IssueItem) Title() string {
