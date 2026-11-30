@@ -4329,14 +4329,15 @@ bv has a comprehensive built-in help system:
 | **list** | `n` | Next changed issue (time travel) |
 |  | `N` | Previous changed issue (time travel) |
 | **list,detail** | `x` | Export to markdown |
-| **list,detail,board,graph,insights,tree,actionable,flow** | `y` | Copy issue ID |
+| **list,detail,board,graph,insights,tree,actionable,flow,sprint** | `y` | Copy issue ID |
 | **list,detail,insights** | `+` | Accept triage recommendation (tune weights) |
 |  | `-` | Ignore triage recommendation (tune weights) |
-| **list,detail,board,graph,insights,tree,actionable,flow,history** | `C` | Copy full issue |
-| **list,detail,board,graph,tree,actionable,insights,flow** | `O` | Open in $EDITOR |
+| **list,detail,board,graph,insights,tree,actionable,flow,history,sprint** | `C` | Copy full issue |
+| **list,detail,board,graph,tree,actionable,insights,flow,sprint** | `O` | Open in $EDITOR |
 | **list** | `'` | Recipe picker |
 |  | `U` | Self-update check |
-| **list,detail,board,graph,insights,tree,actionable,flow,history** | `V` | Cass sessions |
+| **list,detail,board,graph,insights,tree,actionable,flow,history,sprint** | `V` | Cass sessions |
+| **list,sprint** | `W` | Toggle issue in batch What-If |
 | **list,detail** | `\` | Toggle split view |
 |  | `tab` | Switch split pane focus |
 |  | `<` | Narrow list pane |
@@ -4404,7 +4405,7 @@ bv has a comprehensive built-in help system:
 |  | `<` | Widen detail panel |
 |  | `>` | Narrow detail panel |
 |  | `X` | Preflight cycle-cut removal |
-|  | `c` | Copy cycle-cut command |
+|  | `c` | Copy cycle-cut / priority / claim command |
 | **history** | `g` | Jump to graph view |
 |  | `v` | Toggle git/bead mode |
 |  | `/` | Search history |

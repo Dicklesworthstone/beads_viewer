@@ -14092,3 +14092,329 @@ func TestPass31_And_Wave38_CLI(t *testing.T) {
 		t.Fatalf("W38-7 data/forecast.json missing verified action_command for PRIO-MIS: %+v", fcPages.PriorityRecommendations)
 	}
 }
+
+func TestPass33_And_Wave39_CLI(t *testing.T) {
+	exe := buildTestBinary(t)
+	repo := t.TempDir()
+	beadsDir := filepath.Join(repo, ".beads")
+	if err := os.MkdirAll(beadsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bvDir := filepath.Join(repo, ".bv")
+	if err := os.MkdirAll(bvDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bvDir, "recipes.yaml"), []byte("recipes:\n  top4:\n    description: top 4 by id asc\n    sort:\n      field: id\n      direction: asc\n    view:\n      max_items: 4\n  top6:\n    description: top 6 by id asc\n    sort:\n      field: id\n      direction: asc\n    view:\n      max_items: 6\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	sprintStart := now.Add(-48 * time.Hour).Format(time.RFC3339)
+	sprintEnd := now.Add(96 * time.Hour).Format(time.RFC3339)
+	created := now.Add(-72 * time.Hour).Format(time.RFC3339)
+
+	// Cross-edge graph for P33-3:
+	//   ROOT-X <-> A-NODE (d=1), ROOT-X <-> Z-NODE (d=1), A-NODE <-> D-NODE (d=2),
+	//   Z-NODE <-> F-NODE (d=2), D-NODE <-> F-NODE (d=3 via D!)
+	// Sorted by ID asc: A-NODE, D-NODE, F-NODE, ROOT-X, Z-NODE.
+	// Without depth enforcement during expansion, top4 would pick {ROOT-X, A-NODE, D-NODE, F-NODE(d=3 via D)}
+	// and then drop F-NODE downstream (leaving only 3 nodes instead of 4!).
+	// Plus W39-2 not-ready blocker chain: BLK-TARGET -> NR-ROOT (label: needs-spec)
+	// Plus W39-3 priority misalignment: PRIO-MIS (P4 blocking 3 high-priority dependents)
+	// Plus W39-5 sprint with duplicate bead_ids + out-of-scope bead.
+	issuesJSONL := strings.Join([]string{
+		fmt.Sprintf(`{"id":"A-NODE","title":"Node A","status":"open","priority":2,"issue_type":"task","labels":["graph"],"created_at":%q,"updated_at":%q,"dependencies":[{"issue_id":"A-NODE","depends_on_id":"ROOT-X","type":"blocks"}]}`, created, created),
+		fmt.Sprintf(`{"id":"D-NODE","title":"Node D","status":"open","priority":2,"issue_type":"task","labels":["graph"],"created_at":%q,"updated_at":%q,"dependencies":[{"issue_id":"D-NODE","depends_on_id":"A-NODE","type":"blocks"}]}`, created, created),
+		fmt.Sprintf(`{"id":"F-NODE","title":"Node F","status":"open","priority":2,"issue_type":"task","labels":["graph"],"created_at":%q,"updated_at":%q,"dependencies":[{"issue_id":"F-NODE","depends_on_id":"D-NODE","type":"blocks"},{"issue_id":"F-NODE","depends_on_id":"Z-NODE","type":"blocks"}]}`, created, created),
+		fmt.Sprintf(`{"id":"ROOT-X","title":"Graph Root","status":"open","priority":2,"issue_type":"task","labels":["graph"],"created_at":%q,"updated_at":%q}`, created, created),
+		fmt.Sprintf(`{"id":"Z-NODE","title":"Node Z","status":"open","priority":2,"issue_type":"task","labels":["graph"],"created_at":%q,"updated_at":%q,"dependencies":[{"issue_id":"Z-NODE","depends_on_id":"ROOT-X","type":"blocks"}]}`, created, created),
+		fmt.Sprintf(`{"id":"NR-ROOT","title":"Spec Needed Root","status":"open","priority":1,"issue_type":"task","labels":["auth","needs-spec"],"created_at":%q,"updated_at":%q}`, created, created),
+		fmt.Sprintf(`{"id":"BLK-TARGET","title":"Blocked Auth Target","status":"open","priority":1,"issue_type":"task","labels":["auth"],"created_at":%q,"updated_at":%q,"dependencies":[{"issue_id":"BLK-TARGET","depends_on_id":"NR-ROOT","type":"blocks"}]}`, created, created),
+		fmt.Sprintf(`{"id":"AUTH-DONE","title":"Auth Done","status":"closed","priority":1,"issue_type":"task","labels":["auth"],"created_at":%q,"updated_at":%q,"closed_at":%q}`, created, created, created),
+		fmt.Sprintf(`{"id":"OUT-SPRINT","title":"Unrelated Billing","status":"open","priority":0,"issue_type":"bug","labels":["billing"],"created_at":%q,"updated_at":%q}`, created, created),
+		fmt.Sprintf(`{"id":"PRIO-MIS","title":"Misaligned Hub","status":"open","priority":4,"issue_type":"task","labels":["prio"],"created_at":%q,"updated_at":%q}`, created, created),
+		fmt.Sprintf(`{"id":"PRIO-D1","title":"Prio Dep 1","status":"open","priority":0,"issue_type":"bug","labels":["prio"],"created_at":%q,"updated_at":%q,"dependencies":[{"issue_id":"PRIO-D1","depends_on_id":"PRIO-MIS","type":"blocks"}]}`, created, created),
+		fmt.Sprintf(`{"id":"PRIO-D2","title":"Prio Dep 2","status":"open","priority":0,"issue_type":"bug","labels":["prio"],"created_at":%q,"updated_at":%q,"dependencies":[{"issue_id":"PRIO-D2","depends_on_id":"PRIO-MIS","type":"blocks"}]}`, created, created),
+		fmt.Sprintf(`{"id":"PRIO-D3","title":"Prio Dep 3","status":"open","priority":0,"issue_type":"bug","labels":["prio"],"created_at":%q,"updated_at":%q,"dependencies":[{"issue_id":"PRIO-D3","depends_on_id":"PRIO-MIS","type":"blocks"}]}`, created, created),
+		// P34-A4 depth-3 relaxation counterexample: ROOT-R <-> A-R (d=1), ROOT-R <-> Z-R (d=1),
+		// A-R <-> B-R (d=2), B-R <-> C-R (d=3 via B), Z-R <-> C-R (d=2 via Z!), C-R <-> D-R (d=3 via Z-C!).
+		// ID rank order: A-R < B-R < C-R < D-R < ROOT-R < Z-R.
+		fmt.Sprintf(`{"id":"A-R","title":"Relax A","status":"open","priority":2,"issue_type":"task","labels":["relax"],"created_at":%q,"updated_at":%q,"dependencies":[{"issue_id":"A-R","depends_on_id":"ROOT-R","type":"blocks"}]}`, created, created),
+		fmt.Sprintf(`{"id":"B-R","title":"Relax B","status":"open","priority":2,"issue_type":"task","labels":["relax"],"created_at":%q,"updated_at":%q,"dependencies":[{"issue_id":"B-R","depends_on_id":"A-R","type":"blocks"}]}`, created, created),
+		fmt.Sprintf(`{"id":"C-R","title":"Relax C","status":"open","priority":2,"issue_type":"task","labels":["relax"],"created_at":%q,"updated_at":%q,"dependencies":[{"issue_id":"C-R","depends_on_id":"B-R","type":"blocks"},{"issue_id":"C-R","depends_on_id":"Z-R","type":"blocks"}]}`, created, created),
+		fmt.Sprintf(`{"id":"D-R","title":"Relax D","status":"open","priority":2,"issue_type":"task","labels":["relax"],"created_at":%q,"updated_at":%q,"dependencies":[{"issue_id":"D-R","depends_on_id":"C-R","type":"blocks"}]}`, created, created),
+		fmt.Sprintf(`{"id":"ROOT-R","title":"Relax Root","status":"open","priority":2,"issue_type":"task","labels":["relax"],"created_at":%q,"updated_at":%q}`, created, created),
+		fmt.Sprintf(`{"id":"Z-R","title":"Relax Z","status":"open","priority":2,"issue_type":"task","labels":["relax"],"created_at":%q,"updated_at":%q,"dependencies":[{"issue_id":"Z-R","depends_on_id":"ROOT-R","type":"blocks"}]}`, created, created),
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(beadsDir, "issues.jsonl"), []byte(issuesJSONL), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sprintsJSONL := strings.Join([]string{
+		fmt.Sprintf(`{"id":"sprint-39","name":"Sprint 39","start_date":%q,"end_date":%q,"bead_ids":["NR-ROOT","BLK-TARGET","BLK-TARGET","AUTH-DONE","OUT-SPRINT"]}`, sprintStart, sprintEnd),
+		`{"id":"sprint-unsched","name":"Backlog Sprint","bead_ids":["NR-ROOT"]}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(beadsDir, "sprints.jsonl"), []byte(sprintsJSONL), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build matching SQLite beads.db + metadata.json + git commit so live routes & --as-of HEAD both work.
+	if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(`{"database":"beads.db","jsonl_export":"issues.jsonl"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	liveDB, err := sql.Open("sqlite", filepath.Join(beadsDir, "beads.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := liveDB.Exec(`
+		CREATE TABLE issues (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT, status TEXT NOT NULL, priority INTEGER DEFAULT 3, issue_type TEXT DEFAULT 'task', estimated_minutes INTEGER, created_at TEXT, updated_at TEXT, closed_at TEXT, tombstone INTEGER DEFAULT 0);
+		CREATE TABLE labels (issue_id TEXT NOT NULL, label TEXT NOT NULL);
+		CREATE TABLE dependencies (issue_id TEXT NOT NULL, depends_on_id TEXT NOT NULL, type TEXT NOT NULL);
+	`); err != nil {
+		_ = liveDB.Close()
+		t.Fatal(err)
+	}
+	loadedIssues, err := loader.LoadIssuesFromFile(filepath.Join(beadsDir, "issues.jsonl"))
+	if err != nil {
+		_ = liveDB.Close()
+		t.Fatal(err)
+	}
+	for _, iss := range loadedIssues {
+		var cl interface{}
+		if iss.ClosedAt != nil {
+			cl = iss.ClosedAt.UTC().Format(time.RFC3339)
+		}
+		if _, err := liveDB.Exec(
+			`INSERT INTO issues (id, title, description, status, priority, issue_type, created_at, updated_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			iss.ID, iss.Title, iss.Description, string(iss.Status), iss.Priority, string(iss.IssueType),
+			iss.CreatedAt.UTC().Format(time.RFC3339), iss.UpdatedAt.UTC().Format(time.RFC3339), cl,
+		); err != nil {
+			_ = liveDB.Close()
+			t.Fatal(err)
+		}
+		for _, lbl := range iss.Labels {
+			if _, err := liveDB.Exec(`INSERT INTO labels (issue_id, label) VALUES (?, ?)`, iss.ID, lbl); err != nil {
+				_ = liveDB.Close()
+				t.Fatal(err)
+			}
+		}
+		for _, dep := range iss.Dependencies {
+			if _, err := liveDB.Exec(`INSERT INTO dependencies (issue_id, depends_on_id, type) VALUES (?, ?, ?)`, dep.IssueID, dep.DependsOnID, string(dep.Type)); err != nil {
+				_ = liveDB.Close()
+				t.Fatal(err)
+			}
+		}
+	}
+	_ = liveDB.Close()
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("add", ".beads/issues.jsonl", ".beads/sprints.jsonl")
+	runGit("commit", "-m", "initial fixture")
+
+	fakeBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fakeBin, "br"), []byte("#!/usr/bin/env bash\necho \"--db --json --no-auto-import --no-auto-flush --claim\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// P33-3: --robot-graph --graph-root ROOT-X --graph-depth 2 --recipe top4 returns all 4 depth<=2 nodes (never 3!).
+	grOut, grErr, err := runCommandWithTimeout(t, repo, exe, "--robot-graph", "--label", "graph", "--graph-root", "ROOT-X", "--graph-depth", "2", "--recipe", "top4")
+	if err != nil {
+		t.Fatalf("P33-3 --robot-graph failed: %v\n%s", err, grErr)
+	}
+	var grResp struct {
+		Nodes     int `json:"nodes"`
+		Adjacency struct {
+			Nodes []struct {
+				ID string `json:"id"`
+			} `json:"nodes"`
+		} `json:"adjacency"`
+	}
+	if err := json.Unmarshal([]byte(grOut), &grResp); err != nil {
+		t.Fatalf("P33-3 decode --robot-graph: %v\n%s", err, grOut)
+	}
+	if grResp.Nodes != 4 || len(grResp.Adjacency.Nodes) != 4 {
+		t.Fatalf("P33-3 expected 4 depth<=2 nodes under --recipe top4, got count=%d adj=%+v", grResp.Nodes, grResp.Adjacency.Nodes)
+	}
+
+	// P34-A4: Depth relaxation on already-selected node C-R (d=3 via B-R -> relaxes to d=2 via Z-R) must unlock D-R (d=3).
+	grRelaxOut, grRelaxErr, err := runCommandWithTimeout(t, repo, exe, "--robot-graph", "--label", "relax", "--graph-root", "ROOT-R", "--graph-depth", "3", "--recipe", "top6")
+	if err != nil {
+		t.Fatalf("P34-A4 --robot-graph depth-3 relaxation failed: %v\n%s", err, grRelaxErr)
+	}
+	if !strings.Contains(grRelaxOut, `"nodes":6`) || !strings.Contains(grRelaxOut, `"D-R"`) {
+		t.Fatalf("P34-A4 expected all 6 depth<=3 nodes including D-R after selectedDepth relaxation:\n%s", grRelaxOut)
+	}
+
+	// W39-2 + P34-A5: --robot-blocker-chain honors --robot-not-ready-labels and emits explicit "claimable":false in raw JSON.
+	bcNR, bcNRErr, err := runCommandWithTimeout(t, repo, exe, "--robot-blocker-chain", "BLK-TARGET", "--robot-not-ready-labels", "needs-spec")
+	if err != nil {
+		t.Fatalf("W39-2 --robot-blocker-chain with not-ready label failed: %v\n%s", err, bcNRErr)
+	}
+	if !strings.Contains(bcNR, `"claimable":false`) || !strings.Contains(bcNR, `"not_ready":true`) {
+		t.Fatalf("P34-A5 expected explicit \"claimable\":false and \"not_ready\":true in raw JSON:\n%s", bcNR)
+	}
+	var parsedBC struct {
+		Result struct {
+			RootBlockers []struct {
+				ID         string `json:"id"`
+				Actionable bool   `json:"actionable"`
+				Claimable  bool   `json:"claimable"`
+				NotReady   bool   `json:"not_ready"`
+			} `json:"root_blockers"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(bcNR), &parsedBC); err != nil {
+		t.Fatalf("W39-2 decode --robot-blocker-chain: %v\n%s", err, bcNR)
+	}
+	if len(parsedBC.Result.RootBlockers) != 1 || parsedBC.Result.RootBlockers[0].ID != "NR-ROOT" ||
+		!parsedBC.Result.RootBlockers[0].Actionable || parsedBC.Result.RootBlockers[0].Claimable || !parsedBC.Result.RootBlockers[0].NotReady {
+		t.Fatalf("W39-2 expected NR-ROOT actionable=true claimable=false not_ready=true, got %+v", parsedBC.Result.RootBlockers)
+	}
+	bcLive, bcLiveErr, err := runCommandWithTimeout(t, repo, exe, "--robot-blocker-chain", "BLK-TARGET")
+	if err != nil {
+		t.Fatalf("W39-2 --robot-blocker-chain without not-ready label failed: %v\n%s", err, bcLiveErr)
+	}
+	var parsedBCLive struct {
+		Result struct {
+			RootBlockers []struct {
+				ID         string `json:"id"`
+				Actionable bool   `json:"actionable"`
+				Claimable  bool   `json:"claimable"`
+				NotReady   bool   `json:"not_ready"`
+			} `json:"root_blockers"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(bcLive), &parsedBCLive); err != nil {
+		t.Fatalf("W39-2 decode live --robot-blocker-chain: %v\n%s", err, bcLive)
+	}
+	if len(parsedBCLive.Result.RootBlockers) != 1 || !parsedBCLive.Result.RootBlockers[0].Claimable || parsedBCLive.Result.RootBlockers[0].NotReady {
+		t.Fatalf("W39-2 without not-ready label expected NR-ROOT claimable=true not_ready=false, got %+v", parsedBCLive.Result.RootBlockers)
+	}
+
+	// W39-3: --priority-brief emits verified --priority= Command column on live tracker, omits it on --as-of HEAD.
+	briefLivePath := filepath.Join(t.TempDir(), "brief_live.md")
+	if _, briefErr, err := runCommandWithTimeout(t, repo, exe, "--priority-brief", briefLivePath); err != nil {
+		t.Fatalf("W39-3 --priority-brief live failed: %v\n%s", err, briefErr)
+	}
+	briefLiveRaw, err := os.ReadFile(briefLivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(briefLiveRaw), "| Command |") || !strings.Contains(string(briefLiveRaw), "--priority=") {
+		t.Fatalf("W39-3 live --priority-brief missing verified priority Command column:\n%s", string(briefLiveRaw))
+	}
+	briefAsOfPath := filepath.Join(t.TempDir(), "brief_asof.md")
+	if _, briefErr, err := runCommandWithTimeout(t, repo, exe, "--priority-brief", briefAsOfPath, "--as-of", "HEAD"); err != nil {
+		t.Fatalf("W39-3 --priority-brief --as-of HEAD failed: %v\n%s", err, briefErr)
+	}
+	briefAsOfRaw, err := os.ReadFile(briefAsOfPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(briefAsOfRaw), "| Command |") || strings.Contains(string(briefAsOfRaw), "--priority=") {
+		t.Fatalf("W39-3 --as-of HEAD --priority-brief leaked mutation command:\n%s", string(briefAsOfRaw))
+	}
+
+	// W39-5 + P33-4: --robot-sprint-list --label auth honors CandidateIDs scope, deduplicates bead_ids,
+	// emits summary progress fields, and schemas match for robot-sprint-list & robot-sprint-show.
+	slOut, slErr, err := runCommandWithTimeout(t, repo, exe, "--robot-sprint-list", "--label", "auth")
+	if err != nil {
+		t.Fatalf("W39-5 --robot-sprint-list --label auth failed: %v\n%s", err, slErr)
+	}
+	if strings.Contains(slOut, "OUT-SPRINT") {
+		t.Fatalf("W39-5 --robot-sprint-list --label auth leaked OUT-SPRINT:\n%s", slOut)
+	}
+	var parsedSL struct {
+		SprintCount int `json:"sprint_count"`
+		Sprints     []struct {
+			ID              string   `json:"id"`
+			BeadIDs         []string `json:"bead_ids"`
+			Status          string   `json:"status"`
+			IsActive        bool     `json:"is_active"`
+			TotalIssues     int      `json:"total_issues"`
+			CompletedIssues int      `json:"completed_issues"`
+			RemainingIssues int      `json:"remaining_issues"`
+			PercentComplete float64  `json:"percent_complete"`
+		} `json:"sprints"`
+	}
+	if err := json.Unmarshal([]byte(slOut), &parsedSL); err != nil {
+		t.Fatalf("W39-5 decode --robot-sprint-list: %v\n%s", err, slOut)
+	}
+	if parsedSL.SprintCount != 2 || len(parsedSL.Sprints) != 2 {
+		t.Fatalf("W39-5 expected 2 sprints (active + unscheduled), got %+v", parsedSL)
+	}
+	sp := parsedSL.Sprints[0]
+	if sp.Status != "active" || !sp.IsActive || len(sp.BeadIDs) != 3 || sp.TotalIssues != 3 || sp.CompletedIssues != 1 || sp.RemainingIssues != 2 {
+		t.Fatalf("W39-5 unexpected enriched scoped sprint summary: %+v", sp)
+	}
+	spUnsched := parsedSL.Sprints[1]
+	if spUnsched.ID != "sprint-unsched" || spUnsched.Status != "unscheduled" || spUnsched.IsActive {
+		t.Fatalf("P34-A11 expected undated sprint to have status=\"unscheduled\" is_active=false, got %+v", spUnsched)
+	}
+	for _, sc := range []struct {
+		cmd  string
+		want string
+	}{
+		{cmd: "robot-sprint-list", want: "percent_complete"},
+		{cmd: "robot-sprint-list", want: `"created_at"`},
+		{cmd: "robot-sprint-show", want: `"signals"`},
+		{cmd: "robot-blocker-chain", want: `"claimable"`},
+		{cmd: "robot-blocker-chain", want: `"not_ready"`},
+	} {
+		scOut, scErr, err := runCommandWithTimeout(t, repo, exe, "--robot-schema", "--schema-command", sc.cmd)
+		if err != nil || !strings.Contains(scOut, sc.want) {
+			t.Fatalf("schema %s missing %q: err=%v stderr=%s out=%s", sc.cmd, sc.want, err, scErr, scOut)
+		}
+	}
+
+	// W39-1 + P34-B1: --export-pages writes tracker_cli="br" into BOTH data/meta.json AND SQLite export_meta,
+	// and --export-graph HTML emits tracker_cli="br".
+	pagesDir := filepath.Join(t.TempDir(), "pages_w39")
+	if _, pErr, err := runCommandWithTimeout(t, repo, exe, "--export-pages", pagesDir); err != nil {
+		t.Fatalf("W39-1 --export-pages failed: %v\n%s", err, pErr)
+	}
+	metaRaw, err := os.ReadFile(filepath.Join(pagesDir, "data", "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var metaDoc struct {
+		TrackerCLI string `json:"tracker_cli"`
+	}
+	if err := json.Unmarshal(metaRaw, &metaDoc); err != nil || metaDoc.TrackerCLI != "br" {
+		t.Fatalf("W39-1 expected meta.json tracker_cli=\"br\", got err=%v meta=%s", err, string(metaRaw))
+	}
+	expDB, err := sql.Open("sqlite", filepath.Join(pagesDir, "beads.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer expDB.Close()
+	var sqliteTrackerCLI string
+	if err := expDB.QueryRow(`SELECT value FROM export_meta WHERE key = 'tracker_cli'`).Scan(&sqliteTrackerCLI); err != nil || sqliteTrackerCLI != "br" {
+		t.Fatalf("P34-B1 expected SQLite export_meta tracker_cli=\"br\", got %q err=%v", sqliteTrackerCLI, err)
+	}
+	graphPath := filepath.Join(t.TempDir(), "graph_w39.html")
+	if _, gErr, err := runCommandWithTimeout(t, repo, exe, "--export-graph", graphPath); err != nil {
+		t.Fatalf("W39-1 --export-graph failed: %v\n%s", err, gErr)
+	}
+	graphHTML, err := os.ReadFile(graphPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(graphHTML), `"tracker_cli":"br"`) {
+		t.Fatalf("W39-1 standalone graph HTML missing \"tracker_cli\":\"br\"")
+	}
+}

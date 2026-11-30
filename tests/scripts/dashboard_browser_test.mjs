@@ -3171,6 +3171,179 @@ async function capabilitiesJourney(page) {
     modalClosedCleanly: true,
   }, `Wave 38 SPA checks (W38-1 feedback weights, W38-6 modal lifecycle, W38-7 guarded priority copy): ${JSON.stringify(wave38InsightsAndModalCheck)}`);
 
+  // Wave 39 & P33-5 + Pass 34 Hardening:
+  // - W39-1 / P34-B1/B2/B4/B6: resolveTrackerCLI handles meta.tracker_cli='bd', real env-prefixed argv fallback,
+  //   actions.tracker fallback, window.BV_META default, and checkProposedDependency/DepRemoval emit 'bd dep add'/'bd dep remove'.
+  // - W39-3 / P34-B3/B5/B8/B9: Issue Detail Modal renders [data-modal-claim-cmd], [data-modal-show-cmd], [data-modal-priority-copy-btn],
+  //   copies on click, hides claim/priority under provisional authority while keeping show, hides BOTH claim & show under
+  //   historical time-travel, hides claim on closed status while keeping show, and puts toasts above z-50 modal.
+  // - P33-5 / P34-B7/B10: Workspace routed Hygiene Suggestion copy button stays visible in #modal-issue-suggestions when
+  //   source_kind='workspace' & claim_safe=true, hides unrouted workspace commands, and hides when claim_safe=false.
+  const wave39AndP33Check = await evaluate(page, `(async () => {
+    const appData = Alpine.$data(document.querySelector('[x-data]'));
+    const origMeta = appData.meta;
+    const origWinMeta = window.BV_META;
+    const origTriage = appData.triageData;
+    const origForecast = appData.forecastData;
+    const origSuggestions = appData.suggestionsData;
+    const origCopied = appData.copiedCommandText;
+    const origTimeTravel = appData.timeTravelActive;
+    try {
+      // W39-1 + P34-B2 + P34-B6: explicit tracker_cli='bd', real Go env-prefixed argv fallback, actions.tracker fallback, and window.BV_META fallback.
+      const bdResolved = typeof resolveTrackerCLI === 'function' ? resolveTrackerCLI({ tracker_cli: 'bd' }, null) : '';
+      const envArgvResolved = typeof resolveTrackerCLI === 'function'
+        ? resolveTrackerCLI(null, { recommendations: [{ id: 'x', actions: { claim: { argv: ['env', 'BEADS_DIR=/repo/.beads', '/usr/local/bin/bd', 'update'] } } }] })
+        : '';
+      const declaredTrackerResolved = typeof resolveTrackerCLI === 'function'
+        ? resolveTrackerCLI(null, { recommendations: [{ id: 'x', actions: { tracker: 'bd' } }] })
+        : '';
+      window.BV_META = Object.assign({}, origMeta || {}, { tracker_cli: 'bd' });
+      const bdAddDefaultMeta = typeof checkProposedDependency === 'function'
+        ? checkProposedDependency('cap-billing-a', 'cap-hub-leaf', { allowCommand: true })
+        : null;
+      const bdRemDefaultMeta = typeof checkProposedDepRemoval === 'function'
+        ? checkProposedDepRemoval('cap-auth-ui', 'cap-auth-root', { allowCommand: true })
+        : null;
+      const bdTrackerCliOk = Boolean(
+        bdResolved === 'bd' &&
+        envArgvResolved === 'bd' &&
+        declaredTrackerResolved === 'bd' &&
+        bdAddDefaultMeta && typeof bdAddDefaultMeta.command === 'string' && bdAddDefaultMeta.command.startsWith('bd dep add ') &&
+        bdRemDefaultMeta && typeof bdRemDefaultMeta.command === 'string' && bdRemDefaultMeta.command.startsWith('bd dep remove ')
+      );
+
+      // W39-3 + P34-B3: Top-level triageData.recommendations drives Issue Detail Modal claim / show / priority copy buttons.
+      const claimCmd = 'cd -- /repo && bd update --json --claim -- cap-auth-root';
+      const showCmd = 'cd -- /repo && bd show --json -- cap-auth-root';
+      const prioCmd = 'cd -- /repo && bd update --json --priority=0 -- cap-auth-root';
+      appData.meta = Object.assign({}, origMeta || {}, { source_authority: { state: 'authoritative_sqlite', claim_safe: true }, source_kind: 'sqlite', tracker_cli: 'bd' });
+      appData.triageData = Object.assign({}, origTriage || {}, {
+        source_authority: { state: 'authoritative_sqlite', claim_safe: true },
+        source_kind: 'sqlite',
+        recommendations: [
+          { id: 'cap-auth-root', title: 'Auth root', actions: { tracker: 'bd', claim: { shell: claimCmd }, show: { shell: showCmd } } },
+        ],
+      });
+      appData.forecastData = Object.assign({}, origForecast || {}, {
+        priority_recommendations: [
+          { issue_id: 'cap-auth-root', current_priority: 2, suggested_priority: 0, direction: 'increase', confidence: 0.9, action_command: prioCmd },
+        ],
+      });
+      await appData.selectIssue('cap-auth-root');
+      await new Promise(r => setTimeout(r, 80));
+      const claimBtnLive = document.querySelector('[data-modal-claim-cmd]');
+      const showBtnLive = document.querySelector('[data-modal-show-cmd]');
+      const prioBtnLive = document.querySelector('[data-modal-priority-copy-btn]');
+      const modalLiveButtonsOk = Boolean(
+        claimBtnLive && claimBtnLive.offsetParent !== null && (claimBtnLive.getAttribute('aria-label') || '').includes('cap-auth-root') &&
+        showBtnLive && showBtnLive.offsetParent !== null && (showBtnLive.getAttribute('aria-label') || '').includes('cap-auth-root') &&
+        prioBtnLive && prioBtnLive.offsetParent !== null
+      );
+      let modalClaimCopiedOk = false;
+      if (claimBtnLive) {
+        claimBtnLive.click();
+        await new Promise(r => setTimeout(r, 40));
+        modalClaimCopiedOk = appData.copiedCommandText === claimCmd;
+      }
+      let modalPrioCopiedOk = false;
+      if (prioBtnLive) {
+        prioBtnLive.click();
+        await new Promise(r => setTimeout(r, 40));
+        modalPrioCopiedOk = appData.copiedCommandText === prioCmd;
+      }
+
+      // Provisional authority must hide Claim & Priority copy buttons while keeping Show visible.
+      appData.meta = Object.assign({}, appData.meta, { source_authority: { state: 'provisional_jsonl', claim_safe: false } });
+      appData.triageData = Object.assign({}, appData.triageData, { source_authority: { state: 'provisional_jsonl', claim_safe: false } });
+      await new Promise(r => setTimeout(r, 80));
+      const claimBtnProv = document.querySelector('[data-modal-claim-cmd]');
+      const showBtnProv = document.querySelector('[data-modal-show-cmd]');
+      const prioBtnProv = document.querySelector('[data-modal-priority-copy-btn]');
+      const modalProvisionalGuardOk = Boolean(
+        (!claimBtnProv || claimBtnProv.offsetParent === null) &&
+        (!prioBtnProv || prioBtnProv.offsetParent === null) &&
+        (showBtnProv && showBtnProv.offsetParent !== null)
+      );
+
+      // P34-B5: Historical snapshot / Time-Travel active hides BOTH Claim AND Show.
+      appData.meta = Object.assign({}, appData.meta, { source_authority: { state: 'authoritative_sqlite', claim_safe: true } });
+      appData.triageData = Object.assign({}, appData.triageData, { source_authority: { state: 'authoritative_sqlite', claim_safe: true } });
+      appData.timeTravelActive = true;
+      await new Promise(r => setTimeout(r, 80));
+      const claimBtnHist = document.querySelector('[data-modal-claim-cmd]');
+      const showBtnHist = document.querySelector('[data-modal-show-cmd]');
+      const modalHistoricalGuardOk = Boolean(
+        (!claimBtnHist || claimBtnHist.offsetParent === null) &&
+        (!showBtnHist || showBtnHist.offsetParent === null)
+      );
+      appData.timeTravelActive = false;
+      await new Promise(r => setTimeout(r, 40));
+
+      // P34-B9: Closed issue status withholds Claim while keeping Show.
+      const closedActions = appData.getIssueActionCommands('cap-auth-root', 'closed');
+      const closedClaimWithheldOk = Boolean(closedActions && !closedActions.claim && closedActions.show && closedActions.show.shell === showCmd);
+
+      // P33-5 + P34-B7/B10: Workspace routed Hygiene Suggestion copy button stays visible in #modal-issue-suggestions
+      // when source_kind='workspace' & claim_safe=true, hides unrouted commands, and hides when claim_safe=false.
+      appData.meta = Object.assign({}, origMeta || {}, { source_authority: { state: 'authoritative_workspace', claim_safe: true }, source_kind: 'workspace' });
+      appData.triageData = Object.assign({}, origTriage || {}, { source_authority: { state: 'authoritative_workspace', claim_safe: true }, source_kind: 'workspace' });
+      appData.suggestionsData = {
+        suggestions: [
+          { type: 'missing_dependency', target_bead: 'cap-auth-root', summary: 'Routed dep', confidence: 0.9, action_command: 'cd -- /ws/api && br dep add --json -- cap-auth-root cap-hub-leaf' },
+          { type: 'missing_dependency', target_bead: 'cap-auth-root', summary: 'Unrouted dep', confidence: 0.8, action_command: 'br dep add --json -- cap-auth-root cap-hub-leaf' },
+        ],
+      };
+      await new Promise(r => setTimeout(r, 80));
+      const modalSugVisibleWorkspace = appData.canEmitRoutedMutationCommand() === true && appData.canEmitMutationCommand() === false;
+      const modalSugButtons = [...document.querySelectorAll('#modal-issue-suggestions button')].filter(b => b.offsetParent !== null);
+      const hasRoutedBtn = modalSugButtons.some(b => (b.title || '').includes('cd -- /ws/api && br dep add'));
+      const hasUnroutedBtn = modalSugButtons.some(b => (b.title || '') === 'Copy command: br dep add --json -- cap-auth-root cap-hub-leaf');
+      const workspaceSugCopyVisible = Boolean(modalSugVisibleWorkspace && hasRoutedBtn && !hasUnroutedBtn);
+
+      appData.meta = Object.assign({}, appData.meta, { source_authority: { state: 'provisional_workspace', claim_safe: false } });
+      appData.triageData = Object.assign({}, appData.triageData, { source_authority: { state: 'provisional_workspace', claim_safe: false } });
+      await new Promise(r => setTimeout(r, 80));
+      const modalSugCopyBtnProv = [...document.querySelectorAll('#modal-issue-suggestions button')].find(b => b.offsetParent !== null && (b.title || '').includes('cd -- /ws/api && br dep add'));
+      const workspaceSugCopyHiddenProvisional = !modalSugCopyBtnProv && appData.canEmitRoutedMutationCommand() === false;
+
+      appData.closeIssue();
+      await new Promise(r => setTimeout(r, 60));
+
+      return {
+        bdTrackerCliOk,
+        modalLiveButtonsOk,
+        modalClaimCopiedOk,
+        modalPrioCopiedOk,
+        modalProvisionalGuardOk,
+        modalHistoricalGuardOk,
+        closedClaimWithheldOk,
+        workspaceSugCopyVisible,
+        workspaceSugCopyHiddenProvisional,
+      };
+    } finally {
+      if (appData.selectedIssue) appData.closeIssue();
+      appData.timeTravelActive = origTimeTravel;
+      appData.meta = origMeta;
+      window.BV_META = origWinMeta;
+      appData.triageData = origTriage;
+      appData.forecastData = origForecast;
+      appData.suggestionsData = origSuggestions;
+      appData.copiedCommandText = origCopied;
+      await new Promise(r => setTimeout(r, 40));
+    }
+  })()`);
+  assert.deepEqual(wave39AndP33Check, {
+    bdTrackerCliOk: true,
+    modalLiveButtonsOk: true,
+    modalClaimCopiedOk: true,
+    modalPrioCopiedOk: true,
+    modalProvisionalGuardOk: true,
+    modalHistoricalGuardOk: true,
+    closedClaimWithheldOk: true,
+    workspaceSugCopyVisible: true,
+    workspaceSugCopyHiddenProvisional: true,
+  }, `Wave 39 & P33-5 SPA checks (W39-1 bd dep cmd, W39-3 modal claim/show/priority + historical/closed guards, P33-5 workspace routed suggestion): ${JSON.stringify(wave39AndP33Check)}`);
+
   // Wave 25: Issues quick filters (#filter-in-cycle-btn, #filter-articulation-btn), new sorts (pagerank/betweenness/due/estimate), and Detail Modal K-Core/Slack/Correlated Commits
   await click(page, 'a[href="#/issues"]');
   await waitFor(page, `${app}.view === 'issues'`, 'navigated to issues for Wave 25 quick filter and structural metric check');
@@ -5423,6 +5596,70 @@ async function standaloneGraphJourney(page) {
   assert.deepEqual(recentAndPathAudit.recentIds, ['cap-hub-leaf']);
   assert.equal(recentAndPathAudit.startAfterFirst, 'cap-hub-leaf');
   assert.equal(recentAndPathAudit.pathLen, 3, 'bfsPath highlights 3-node path cap-hub-leaf -> cap-auth-root -> cap-auth-ui');
+
+  // Wave 39 (W39-1 + W39-3) + Pass 34 Standalone HTML Graph: tracker_cli='bd' & env-argv resolution + guarded node action copy buttons.
+  const wave39StandaloneAudit = await evaluate(page, `(() => {
+    const origTracker = DATA.tracker_cli;
+    const origAuth = DATA.source_authority;
+    const origTriage = DATA.triage;
+    const origDockedMetaHTML = document.getElementById('docked-meta')?.innerHTML || '';
+    try {
+      DATA.tracker_cli = 'bd';
+      const bdCli = typeof resolveStandaloneTrackerCLI === 'function' ? resolveStandaloneTrackerCLI() : '';
+      const bdDepRes = typeof window.bvCheckStandaloneDep === 'function'
+        ? window.bvCheckStandaloneDep('cap-billing-a', 'cap-hub-leaf')
+        : null;
+      // P34-B2: env-prefixed argv fallback when tracker_cli is unset.
+      DATA.tracker_cli = '';
+      DATA.triage = Object.assign({}, origTriage || {}, {
+        recommendations: [{ id: 'cap-hub-leaf', actions: { claim: { argv: ['env', 'BEADS_DB=/repo/.beads/beads.db', '/usr/local/bin/bd', 'update'] } } }],
+      });
+      const envFallbackCli = typeof resolveStandaloneTrackerCLI === 'function' ? resolveStandaloneTrackerCLI() : '';
+      DATA.tracker_cli = 'bd';
+      const bdDepCmdOk = Boolean(bdCli === 'bd' && envFallbackCli === 'bd' && bdDepRes && typeof bdDepRes.command === 'string' && bdDepRes.command.startsWith('bd dep add '));
+
+      const node = DATA.nodes.find(n => n.id === 'cap-hub-leaf');
+      const claimShell = 'cd -- /repo && bd update --json --claim -- cap-hub-leaf';
+      const showShell = 'cd -- /repo && bd show --json -- cap-hub-leaf';
+      DATA.source_authority = { state: 'authoritative_sqlite', claim_safe: true };
+      DATA.triage = Object.assign({}, origTriage || {}, {
+        recommendations: [{ id: 'cap-hub-leaf', actions: { tracker: 'bd', claim: { shell: claimShell }, show: { shell: showShell } } }],
+      });
+      populatePanelContent('docked-', node);
+      const claimBtnLive = document.querySelector('#docked-meta [data-standalone-claim-cmd]');
+      const showBtnLive = document.querySelector('#docked-meta [data-standalone-show-cmd]');
+      const liveActionsOk = Boolean(
+        claimBtnLive && claimBtnLive.getAttribute('data-standalone-claim-cmd') === claimShell &&
+        showBtnLive && showBtnLive.getAttribute('data-standalone-show-cmd') === showShell
+      );
+
+      // P34-B9: Closed node withholds claim while keeping show.
+      populatePanelContent('docked-', Object.assign({}, node, { status: 'closed' }));
+      const claimBtnClosed = document.querySelector('#docked-meta [data-standalone-claim-cmd]');
+      const showBtnClosed = document.querySelector('#docked-meta [data-standalone-show-cmd]');
+      const closedGuardOk = Boolean(!claimBtnClosed && showBtnClosed && showBtnClosed.getAttribute('data-standalone-show-cmd') === showShell);
+
+      DATA.source_authority = { state: 'provisional_jsonl', claim_safe: false };
+      populatePanelContent('docked-', node);
+      const claimBtnProv = document.querySelector('#docked-meta [data-standalone-claim-cmd]');
+      const showBtnProv = document.querySelector('#docked-meta [data-standalone-show-cmd]');
+      const provisionalGuardOk = Boolean(!claimBtnProv && showBtnProv && showBtnProv.getAttribute('data-standalone-show-cmd') === showShell);
+
+      return { bdDepCmdOk, liveActionsOk, closedGuardOk, provisionalGuardOk };
+    } finally {
+      DATA.tracker_cli = origTracker;
+      DATA.source_authority = origAuth;
+      DATA.triage = origTriage;
+      const metaEl = document.getElementById('docked-meta');
+      if (metaEl) metaEl.innerHTML = origDockedMetaHTML;
+    }
+  })()`);
+  assert.deepEqual(wave39StandaloneAudit, {
+    bdDepCmdOk: true,
+    liveActionsOk: true,
+    closedGuardOk: true,
+    provisionalGuardOk: true,
+  }, `Wave 39 standalone graph checks (W39-1 bd CLI + env argv, W39-3 guarded node actions): ${JSON.stringify(wave39StandaloneAudit)}`);
   assert.equal(recentAndPathAudit.highlightedLenOn, 3);
   assert.match(recentAndPathAudit.dimmedHeatmapColor, /^hsla\(.*0\.15\)$/, 'heatmap mode preserves path dimming');
   assert.equal(recentAndPathAudit.highlightedLenAfterOff, 0, 'toggling Path Finder OFF clears highlightedNodes dimming');

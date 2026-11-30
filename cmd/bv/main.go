@@ -3593,6 +3593,9 @@ func main() {
 			}
 		}
 		readiness := model.NewReadinessIndex(authorityIssues)
+		if nrLabels := resolveNotReadyLabels(phaseThreeRobotHandlerConfig{NotReadyLabels: robotNotReadyLabels}); len(nrLabels) > 0 {
+			readiness = readiness.WithNotReadyLabels(nrLabels)
+		}
 		issuesForSearch := issues
 		robotDispatchContext.Issues = issues
 		robotDispatchContext.TombstoneIDs = sourceTombstoneIDs
@@ -10568,20 +10571,12 @@ func generateHistoryForExportContext(ctx RobotContext) (*TimeTravelHistory, erro
 				orphanBaseReport = fullRep
 			}
 		}
-		orphanDetectorReport := orphanBaseReport
-		if enforceScope && orphanBaseReport != nil {
-			filteredHist := make(map[string]correlation.BeadHistory, len(orphanBaseReport.Histories))
-			for bid, hist := range orphanBaseReport.Histories {
-				if exportedIDSet[bid] {
-					filteredHist[bid] = hist
-				}
-			}
-			cp := *orphanBaseReport
-			cp.Histories = filteredHist
-			orphanDetectorReport = &cp
+		orphanDetector := correlation.NewOrphanDetectorAt(orphanBaseReport, orphanGitRoot, relNow).
+			WithStoreDirs(orphanStoreDirs...)
+		if enforceScope {
+			orphanDetector.WithScopeFilter(exportedIDSet)
 		}
-		if rep, oErr := correlation.NewOrphanDetectorAt(orphanDetectorReport, orphanGitRoot, relNow).
-			WithStoreDirs(orphanStoreDirs...).
+		if rep, oErr := orphanDetector.
 			DetectOrphans(correlation.ExtractOptions{Limit: commitLimit, Revision: ctx.AsOfCommit}); oErr == nil && rep != nil {
 			rawOrphanReport = rep
 		}
@@ -11667,7 +11662,8 @@ func robotCommandDocs() map[string]robotCommandDoc {
 		"robot-sprint-list": {
 			Flag:        "--robot-sprint-list",
 			NeedsSprint: true,
-			Description: "List all sprints as JSON.",
+			Description: "List all sprints as JSON with computed status, completion progress, on-track flag, and at-risk count.",
+			KeyFields:   []string{"sprint_count", "sprints"},
 			NeedsIssues: true,
 		},
 		"robot-sprint-show": {
@@ -12827,8 +12823,29 @@ func generateRobotSchemas() RobotSchemas {
 				"version":       map[string]interface{}{"type": "string"},
 				"sprint_count":  map[string]interface{}{"type": "integer"},
 				"sprints": map[string]interface{}{
-					"type":  "array",
-					"items": sprintSchema(),
+					"type": "array",
+					"items": map[string]interface{}{
+						"type": "object",
+						"properties": map[string]interface{}{
+							"id":               map[string]interface{}{"type": "string"},
+							"name":             map[string]interface{}{"type": "string"},
+							"start_date":       map[string]interface{}{"type": "string", "format": "date-time"},
+							"end_date":         map[string]interface{}{"type": "string", "format": "date-time"},
+							"bead_ids":         map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
+							"velocity_target":  map[string]interface{}{"type": "number"},
+							"created_at":       map[string]interface{}{"type": "string", "format": "date-time"},
+							"updated_at":       map[string]interface{}{"type": "string", "format": "date-time"},
+							"status":           map[string]interface{}{"type": "string", "enum": []string{"active", "upcoming", "completed", "unscheduled"}},
+							"is_active":        map[string]interface{}{"type": "boolean"},
+							"total_issues":     map[string]interface{}{"type": "integer"},
+							"completed_issues": map[string]interface{}{"type": "integer"},
+							"remaining_issues": map[string]interface{}{"type": "integer"},
+							"percent_complete": map[string]interface{}{"type": "number"},
+							"on_track":         map[string]interface{}{"type": "boolean"},
+							"at_risk_count":    map[string]interface{}{"type": "integer"},
+						},
+						"required": []string{"id", "name", "status", "is_active", "total_issues", "completed_issues", "remaining_issues", "percent_complete", "on_track", "at_risk_count"},
+					},
 				},
 			},
 			"required": []string{"generated_at", "data_hash", "output_format", "version", "sprint_count", "sprints"},
@@ -12844,7 +12861,7 @@ func generateRobotSchemas() RobotSchemas {
 				"output_format": map[string]interface{}{"type": "string", "enum": []string{"json", "toon"}},
 				"version":       map[string]interface{}{"type": "string"},
 				"sprint":        sprintSchema(),
-				"status":        map[string]interface{}{"type": "string", "enum": []string{"active", "upcoming", "completed"}},
+				"status":        map[string]interface{}{"type": "string", "enum": []string{"active", "upcoming", "completed", "unscheduled"}},
 				"is_active":     map[string]interface{}{"type": "boolean"},
 				"summary": map[string]interface{}{
 					"type": "object",
@@ -12863,15 +12880,22 @@ func generateRobotSchemas() RobotSchemas {
 					},
 				},
 				"at_risk": map[string]interface{}{
-					"type": "array",
+					"type": []string{"array", "null"},
 					"items": map[string]interface{}{
 						"type": "object",
 						"properties": map[string]interface{}{
 							"id":       map[string]interface{}{"type": "string"},
 							"title":    map[string]interface{}{"type": "string"},
-							"reasons":  map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
-							"severity": map[string]interface{}{"type": "string"},
+							"status":   map[string]interface{}{"type": "string"},
+							"priority": map[string]interface{}{"type": "integer"},
+							"signals": map[string]interface{}{
+								"type":  "array",
+								"items": map[string]interface{}{"type": "string"},
+							},
+							"since":  map[string]interface{}{"type": "string", "format": "date-time"},
+							"detail": map[string]interface{}{"type": "string"},
 						},
+						"required": []string{"id", "status", "priority", "signals", "since", "detail"},
 					},
 				},
 				"capacity": robotPlanCapacitySchema(),
@@ -13875,6 +13899,8 @@ func robotBlockerChainEntrySchema() map[string]interface{} {
 			"depth":        map[string]interface{}{"type": "integer"},
 			"is_root":      map[string]interface{}{"type": "boolean"},
 			"actionable":   map[string]interface{}{"type": "boolean"},
+			"claimable":    map[string]interface{}{"type": "boolean"},
+			"not_ready":    map[string]interface{}{"type": "boolean"},
 			"blocks_count": map[string]interface{}{"type": "integer"},
 		},
 	}
@@ -14487,7 +14513,7 @@ func cliModifierFlagRules(isNonTUICLIInvocation bool) []modifierFlagRule {
 			"export-pages", "pages", "emit-script", "priority-brief", "agent-brief",
 		}},
 		{modifier: "robot-not-ready-labels", requires: []string{
-			"robot-triage", "robot-triage-by-track", "robot-triage-by-label", "robot-next", "robot-plan",
+			"robot-triage", "robot-triage-by-track", "robot-triage-by-label", "robot-next", "robot-plan", "robot-blocker-chain",
 			"search", "robot-search",
 			"emit-script", "priority-brief", "agent-brief", "export", "export-md", "export-pages", "pages", "export-graph",
 		}},
@@ -14525,7 +14551,7 @@ func cliModifierFlagRules(isNonTUICLIInvocation bool) []modifierFlagRule {
 		modifierRules = append(modifierRules,
 			modifierFlagRule{modifier: "graph-root", requires: []string{
 				"robot-graph", "robot-triage", "robot-triage-by-track", "robot-triage-by-label", "robot-next",
-				"robot-plan", "robot-insights", "robot-priority", "robot-forecast", "robot-capacity", "robot-burndown", "robot-sprint-show",
+				"robot-plan", "robot-insights", "robot-priority", "robot-forecast", "robot-capacity", "robot-burndown", "robot-sprint-list", "robot-sprint-show",
 				"robot-alerts", "robot-suggest", "robot-label-health", "robot-label-flow", "robot-label-attention",
 				"robot-blocker-chain", "robot-whatif", "robot-check-dep",
 				"robot-history", "bead-history", "robot-orphans", "robot-file-hotspots",
@@ -15608,9 +15634,15 @@ func populatePriorityBriefExecutiveData(config *export.PriorityBriefConfig, ctx 
 		selectionMode = analysis.SelectionAllScopedCandidates
 	}
 	eligiblePriorityIDs := analyzer.CandidateIssueSet(selectionMode)
+	issueByIDForPrio := make(map[string]model.Issue, len(graphIssues))
+	for _, iss := range graphIssues {
+		issueByIDForPrio[iss.ID] = iss
+	}
 	recs := analyzer.GenerateRecommendationsFromStats(&stats, analysis.DefaultThresholds())
 	for _, rec := range recs {
 		if visibleIDs[rec.IssueID] && eligiblePriorityIDs[rec.IssueID] {
+			iss, ok := issueByIDForPrio[rec.IssueID]
+			attachPriorityRecommendationAction(&rec, iss, ok, ctx)
 			config.PriorityRecommendations = append(config.PriorityRecommendations, rec)
 			if len(config.PriorityRecommendations) >= limit {
 				break

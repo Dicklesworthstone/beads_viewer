@@ -529,22 +529,7 @@ func withEnvelope(env RobotEnvelope, payload any) (map[string]json.RawMessage, e
 // answering from the wrong point in time.
 func unsupportedScopeFor(command string, ctx RobotContext) []string {
 	switch normalizeRobotFlagName(command) {
-	case "robot-sprint-list":
-		var out []string
-		if ctx.AsOf != "" {
-			out = append(out, "as_of")
-		}
-		if ctx.LabelScope != "" {
-			out = append(out, "label")
-		}
-		if ctx.Recipe != "" {
-			out = append(out, "recipe")
-		}
-		if strings.TrimSpace(ctx.GraphRoot) != "" {
-			out = append(out, "graph_root")
-		}
-		return out
-	case "robot-sprint-show":
+	case "robot-sprint-list", "robot-sprint-show":
 		if ctx.AsOf != "" {
 			return []string{"as_of"}
 		}
@@ -1716,16 +1701,36 @@ func registerPhaseTwoRobotHandlers(registry *RobotRegistry, cfg phaseTwoRobotHan
 									}
 								}
 								selected := map[string]bool{rootIssueID: true}
-								frontier := make(map[string]bool)
-								for _, nb := range adj[rootIssueID] {
-									if !selected[nb] {
-										frontier[nb] = true
+								selectedDepth := map[string]int{rootIssueID: 0}
+								frontierDepth := make(map[string]int)
+								relaxFrom := func(startID string) {
+									queue := []string{startID}
+									for len(queue) > 0 {
+										cur := queue[0]
+										queue = queue[1:]
+										nextDepth := selectedDepth[cur] + 1
+										if graphDepth > 0 && nextDepth > graphDepth {
+											continue
+										}
+										for _, nb := range adj[cur] {
+											if selected[nb] {
+												if nextDepth < selectedDepth[nb] {
+													selectedDepth[nb] = nextDepth
+													queue = append(queue, nb)
+												}
+												continue
+											}
+											if prev, ok := frontierDepth[nb]; !ok || nextDepth < prev {
+												frontierDepth[nb] = nextDepth
+											}
+										}
 									}
 								}
-								for len(selected) < maxItems && len(frontier) > 0 {
+								relaxFrom(rootIssueID)
+								for len(selected) < maxItems && len(frontierDepth) > 0 {
 									bestID := ""
 									bestRank := len(uncappedApplied) + 1
-									for cand := range frontier {
+									for cand := range frontierDepth {
 										r := rankByID[cand]
 										if bestID == "" || r < bestRank || (r == bestRank && cand < bestID) {
 											bestID = cand
@@ -1735,13 +1740,11 @@ func registerPhaseTwoRobotHandlers(registry *RobotRegistry, cfg phaseTwoRobotHan
 									if bestID == "" {
 										break
 									}
-									delete(frontier, bestID)
+									d := frontierDepth[bestID]
+									delete(frontierDepth, bestID)
 									selected[bestID] = true
-									for _, nb := range adj[bestID] {
-										if !selected[nb] {
-											frontier[nb] = true
-										}
-									}
+									selectedDepth[bestID] = d
+									relaxFrom(bestID)
 								}
 								capped := make([]model.Issue, 0, len(selected))
 								for _, iss := range uncappedApplied {
@@ -2251,7 +2254,7 @@ func registerPhaseTwoRobotHandlers(registry *RobotRegistry, cfg phaseTwoRobotHan
 		Name:        "robot-sprint-list",
 		FlagName:    "robot-sprint-list",
 		FlagPtr:     cfg.RobotSprintListFlag,
-		Description: "Output all sprints as JSON",
+		Description: "Output all sprints as JSON with computed status, progress, and at-risk summary",
 		Handler: func(ctx RobotContext) error {
 			workDir, err := ctx.WorkDirOrDefault()
 			if err != nil {
@@ -2265,14 +2268,89 @@ func registerPhaseTwoRobotHandlers(registry *RobotRegistry, cfg phaseTwoRobotHan
 				sprints = sprints[:*cfg.RobotMaxResults]
 			}
 
+			// W39-5: Honor active CandidateIDs scope and enrich each sprint entry with computed
+			// status, active flag, completion progress, on-track flag, and at-risk count while
+			// preserving all embedded model.Sprint fields verbatim.
+			now := ctx.ReferenceNow()
+			sprintGraphIssues := ctx.GraphIssues()
+			if len(ctx.FullIssues) > 0 {
+				sprintGraphIssues = labelAnalysisIssuesForContext(ctx)
+			}
+			readiness := ctx.Readiness
+			if readiness == nil {
+				readiness = model.NewReadinessIndex(sprintGraphIssues)
+			}
+			projectDir, _ := ctx.ProjectDirOrDefault()
+			driftCfg, cfgErr := drift.LoadConfig(projectDir)
+			if cfgErr != nil || driftCfg == nil {
+				driftCfg = drift.DefaultConfig()
+			}
+			thresholds := driftCfg.AtRiskThresholds()
+
+			type sprintListItem struct {
+				model.Sprint
+				Status          string  `json:"status"`
+				IsActive        bool    `json:"is_active"`
+				TotalIssues     int     `json:"total_issues"`
+				CompletedIssues int     `json:"completed_issues"`
+				RemainingIssues int     `json:"remaining_issues"`
+				PercentComplete float64 `json:"percent_complete"`
+				OnTrack         bool    `json:"on_track"`
+				AtRiskCount     int     `json:"at_risk_count"`
+			}
+
+			items := make([]sprintListItem, 0, len(sprints))
+			for _, sp := range sprints {
+				scopedSprint := sp
+				seen := make(map[string]bool, len(scopedSprint.BeadIDs))
+				filteredBeads := make([]string, 0, len(scopedSprint.BeadIDs))
+				for _, bid := range scopedSprint.BeadIDs {
+					if seen[bid] {
+						continue
+					}
+					if ctx.CandidateIDs != nil && !ctx.CandidateIDs[bid] {
+						continue
+					}
+					seen[bid] = true
+					filteredBeads = append(filteredBeads, bid)
+				}
+				scopedSprint.BeadIDs = filteredBeads
+
+				bd := calculateBurndownAtWithThresholds(&scopedSprint, sprintGraphIssues, readiness, now, thresholds)
+				isActive := scopedSprint.IsActiveAt(now)
+				status := "active"
+				if scopedSprint.StartDate.IsZero() || scopedSprint.EndDate.IsZero() {
+					status = "unscheduled"
+				} else if now.Before(scopedSprint.StartDate) {
+					status = "upcoming"
+				} else if now.After(scopedSprint.EndDate) {
+					status = "completed"
+				}
+				pctComplete := 0.0
+				if bd.TotalIssues > 0 {
+					pctComplete = math.Round(float64(bd.CompletedIssues)/float64(bd.TotalIssues)*1000) / 10
+				}
+				items = append(items, sprintListItem{
+					Sprint:          scopedSprint,
+					Status:          status,
+					IsActive:        isActive,
+					TotalIssues:     bd.TotalIssues,
+					CompletedIssues: bd.CompletedIssues,
+					RemainingIssues: bd.RemainingIssues,
+					PercentComplete: pctComplete,
+					OnTrack:         bd.OnTrack,
+					AtRiskCount:     len(bd.AtRisk),
+				})
+			}
+
 			output := struct {
 				RobotEnvelope
-				SprintCount int            `json:"sprint_count"`
-				Sprints     []model.Sprint `json:"sprints"`
+				SprintCount int              `json:"sprint_count"`
+				Sprints     []sprintListItem `json:"sprints"`
 			}{
 				RobotEnvelope: ctx.Envelope(),
-				SprintCount:   len(sprints),
-				Sprints:       sprints,
+				SprintCount:   len(items),
+				Sprints:       items,
 			}
 			if err := ctx.EncoderOrDefault().Encode(output); err != nil {
 				return fmt.Errorf("encoding sprints: %w", err)
@@ -6056,9 +6134,9 @@ func detectWorkspaceOrphans(ctx RobotContext, limit int) (*correlation.OrphanRep
 			allCandidates = append(allCandidates, cand)
 		}
 
-		aggStats.TotalCommits += partOrphans.Stats.TotalCommits - droppedScopedOrphans
+		aggStats.TotalCommits += max(0, partOrphans.Stats.TotalCommits-droppedScopedOrphans)
 		aggStats.CorrelatedCount += partOrphans.Stats.CorrelatedCount
-		aggStats.OrphanCount += partOrphans.Stats.OrphanCount - droppedScopedOrphans
+		aggStats.OrphanCount += max(0, partOrphans.Stats.OrphanCount-droppedScopedOrphans)
 		aggStats.BeadsOnlyCommits += partOrphans.Stats.BeadsOnlyCommits
 	}
 
@@ -6997,6 +7075,9 @@ func filterOrphanReportWithScope(orphanReport *correlation.OrphanReport, minScor
 				if orphanReport.Stats.OrphanCount > 0 {
 					orphanReport.Stats.OrphanCount--
 				}
+				if orphanReport.Stats.TotalCommits > 0 {
+					orphanReport.Stats.TotalCommits--
+				}
 				continue
 			}
 			if len(candidate.ProbableBeads) > 0 {
@@ -7010,6 +7091,9 @@ func filterOrphanReportWithScope(orphanReport *correlation.OrphanReport, minScor
 				if len(scopedProb) == 0 {
 					if orphanReport.Stats.OrphanCount > 0 {
 						orphanReport.Stats.OrphanCount--
+					}
+					if orphanReport.Stats.TotalCommits > 0 {
+						orphanReport.Stats.TotalCommits--
 					}
 					continue
 				}
@@ -7330,8 +7414,15 @@ func handleRobotBlockerChain(ctx RobotContext, cfg phaseThreeRobotHandlerConfig)
 	if len(ctx.FullIssues) > 0 {
 		graphIssues = ctx.FullIssues
 	}
+	readiness := ctx.Readiness
+	if nrLabels := resolveNotReadyLabels(cfg); len(nrLabels) > 0 {
+		if readiness == nil {
+			readiness = model.NewReadinessIndex(graphIssues)
+		}
+		readiness = readiness.WithNotReadyLabels(nrLabels)
+	}
 	analyzer := analysis.NewAnalyzer(graphIssues)
-	analyzer.SetReadinessScope(ctx.Readiness, ctx.CandidateIDs)
+	analyzer.SetReadinessScope(readiness, ctx.CandidateIDs)
 	analyzer.SetNow(ctx.ReferenceNow())
 	if cfg.ForceFullAnalysis != nil && *cfg.ForceFullAnalysis {
 		fullCfg := analysis.FullAnalysisConfig()
@@ -8347,9 +8438,11 @@ func handleRobotSprintShow(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) e
 	}
 	isActive := scopedSprint.IsActiveAt(now)
 	sprintStatus := "active"
-	if !scopedSprint.StartDate.IsZero() && now.Before(scopedSprint.StartDate) {
+	if scopedSprint.StartDate.IsZero() || scopedSprint.EndDate.IsZero() {
+		sprintStatus = "unscheduled"
+	} else if now.Before(scopedSprint.StartDate) {
 		sprintStatus = "upcoming"
-	} else if !scopedSprint.EndDate.IsZero() && now.After(scopedSprint.EndDate) {
+	} else if now.After(scopedSprint.EndDate) {
 		sprintStatus = "completed"
 	}
 	pctComplete := 0.0
