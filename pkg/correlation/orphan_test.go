@@ -694,3 +694,149 @@ func TestOrphanSignalHit_BeadIDPopulatedAndOmittedFromJSON(t *testing.T) {
 		t.Fatalf("P32 checkMessage expected BeadID=BEAD-A on SignalOrphanMessage, got %+v", msgCand.Signals)
 	}
 }
+
+func TestPass33_OrphanDetector_ExcludedByScopeGenericVerbAndStats(t *testing.T) {
+	repoDir := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Alice",
+			"GIT_AUTHOR_EMAIL=alice@example.com",
+			"GIT_COMMITTER_NAME=Alice",
+			"GIT_COMMITTER_EMAIL=alice@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init")
+	runGit("config", "user.name", "Alice")
+	runGit("config", "user.email", "alice@example.com")
+
+	writeAndCommitAs := func(relPath, content, msg, author, email string, ts time.Time) string {
+		t.Helper()
+		full := filepath.Join(repoDir, relPath)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", relPath, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", relPath, err)
+		}
+		runGit("add", relPath)
+		cmd := exec.Command("git", "commit", "-m", msg)
+		cmd.Dir = repoDir
+		dateStr := ts.UTC().Format(time.RFC3339)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME="+author,
+			"GIT_AUTHOR_EMAIL="+email,
+			"GIT_COMMITTER_NAME="+author,
+			"GIT_COMMITTER_EMAIL="+email,
+			"GIT_AUTHOR_DATE="+dateStr,
+			"GIT_COMMITTER_DATE="+dateStr,
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git commit %q failed: %v\n%s", msg, err, string(out))
+		}
+		return runGit("rev-parse", "HEAD")
+	}
+
+	baseTime := time.Date(2026, 4, 10, 12, 0, 0, 0, time.UTC)
+	// Correlated commits establishing disjoint windows, files, AND authors for BEAD-IN (Alice) vs BEAD-OUT (Bob).
+	inCorrSHA := writeAndCommitAs("pkg/in.go", "package in\n// v1\n", "implement BEAD-IN feature", "Alice", "alice@example.com", baseTime.Add(-48*time.Hour))
+	outCorrSHA := writeAndCommitAs("pkg/out.go", "package out\n// v1\n", "implement BEAD-OUT feature", "Bob", "bob@example.com", baseTime.Add(-12*time.Hour))
+
+	// Orphan commit matching ONLY BEAD-OUT (Bob's file/window/author) AND containing a generic action verb ("fix")
+	// that would otherwise give a positive SuspicionScore > 0 if ExcludedByScope weren't checked first.
+	outOrphanSHA := writeAndCommitAs("pkg/out.go", "package out\n// v2\n", "fix hidden worker edge case", "Bob", "bob@example.com", baseTime.Add(-11*time.Hour))
+
+	// Orphan commit matching BEAD-IN (Alice's file/window/author).
+	inOrphanSHA := writeAndCommitAs("pkg/in.go", "package in\n// v2\n", "fix in-scope parser edge case", "Alice", "alice@example.com", baseTime.Add(-47*time.Hour))
+
+	history := &HistoryReport{
+		Histories: map[string]BeadHistory{
+			"BEAD-IN": {
+				BeadID:     "BEAD-IN",
+				Title:      "In-scope bead",
+				Status:     "closed",
+				LastAuthor: "Alice",
+				Milestones: BeadMilestones{
+					Claimed: &BeadEvent{Timestamp: baseTime.Add(-49 * time.Hour)},
+					Closed:  &BeadEvent{Timestamp: baseTime.Add(-46 * time.Hour)},
+				},
+				Commits: []CorrelatedCommit{{
+					SHA:         inCorrSHA,
+					ShortSHA:    inCorrSHA[:7],
+					Author:      "Alice",
+					AuthorEmail: "alice@example.com",
+					Timestamp:   baseTime.Add(-48 * time.Hour),
+					Files:       []FileChange{{Path: "pkg/in.go", Action: "A"}},
+				}},
+			},
+			"BEAD-OUT": {
+				BeadID:     "BEAD-OUT",
+				Title:      "Out-of-scope bead",
+				Status:     "closed",
+				LastAuthor: "Bob",
+				Milestones: BeadMilestones{
+					Claimed: &BeadEvent{Timestamp: baseTime.Add(-13 * time.Hour)},
+					Closed:  &BeadEvent{Timestamp: baseTime.Add(-10 * time.Hour)},
+				},
+				Commits: []CorrelatedCommit{{
+					SHA:         outCorrSHA,
+					ShortSHA:    outCorrSHA[:7],
+					Author:      "Bob",
+					AuthorEmail: "bob@example.com",
+					Timestamp:   baseTime.Add(-12 * time.Hour),
+					Files:       []FileChange{{Path: "pkg/out.go", Action: "A"}},
+				}},
+			},
+		},
+		CommitIndex: map[string][]string{
+			inCorrSHA:  {"BEAD-IN"},
+			outCorrSHA: {"BEAD-OUT"},
+		},
+	}
+
+	det := NewOrphanDetectorAt(history, repoDir, baseTime).WithScopeFilter(map[string]bool{"BEAD-IN": true})
+	rep, err := det.DetectOrphans(ExtractOptions{Limit: 50})
+	if err != nil {
+		t.Fatalf("DetectOrphans failed: %v", err)
+	}
+
+	if rep.Stats.ExcludedByScopeCount != 1 {
+		t.Fatalf("P33-1 expected ExcludedByScopeCount=1 for out-of-scope-only orphan with generic 'fix' verb, got %+v", rep.Stats)
+	}
+	if rep.Stats.TotalCommits != 3 || rep.Stats.OrphanCount != 1 {
+		t.Fatalf("P34-A2 expected TotalCommits=3 and OrphanCount=1 after excluding 1 out-of-scope orphan, got %+v", rep.Stats)
+	}
+	wantRatio := 1.0 / 3.0
+	if rep.Stats.OrphanRatio < wantRatio-0.001 || rep.Stats.OrphanRatio > wantRatio+0.001 {
+		t.Fatalf("P34-A2 expected OrphanRatio=~0.3333 (1/3), got %v", rep.Stats.OrphanRatio)
+	}
+	if analyzedOut, isBeadsOnly, err := det.AnalyzeCommit(outOrphanSHA); err != nil || isBeadsOnly || analyzedOut != nil {
+		t.Fatalf("P34-A2 AnalyzeCommit on out-of-scope-only commit must return nil, got cand=%+v beadsOnly=%v err=%v", analyzedOut, isBeadsOnly, err)
+	}
+	for _, cand := range rep.Candidates {
+		if cand.SHA == outOrphanSHA {
+			t.Fatalf("P33-1 regression: out-of-scope orphan %s with generic 'fix' verb leaked into Candidates: %+v", outOrphanSHA[:7], cand)
+		}
+		for _, pb := range cand.ProbableBeads {
+			if pb.BeadID == "BEAD-OUT" {
+				t.Fatalf("P33-1 leaked BEAD-OUT in candidate %s: %+v", cand.ShortSHA, cand)
+			}
+		}
+	}
+	foundInOrphan := false
+	for _, cand := range rep.Candidates {
+		if cand.SHA == inOrphanSHA {
+			foundInOrphan = true
+		}
+	}
+	if !foundInOrphan {
+		t.Fatalf("P33-1 expected in-scope orphan %s in Candidates, got %+v", inOrphanSHA[:7], rep.Candidates)
+	}
+}

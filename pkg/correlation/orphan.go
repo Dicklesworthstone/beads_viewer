@@ -98,13 +98,14 @@ var orphanUsageHints = []string{
 
 // OrphanReportStats provides aggregate statistics.
 type OrphanReportStats struct {
-	TotalCommits     int     `json:"total_commits"`
-	CorrelatedCount  int     `json:"correlated_count"`
-	OrphanCount      int     `json:"orphan_count"`
-	BeadsOnlyCommits int     `json:"beads_only_commits"` // Window commits skipped because they changed nothing outside .beads/
-	CandidateCount   int     `json:"candidate_count"`    // Orphans with probable beads
-	OrphanRatio      float64 `json:"orphan_ratio"`
-	AvgSuspicion     float64 `json:"avg_suspicion_score"`
+	TotalCommits         int     `json:"total_commits"`
+	CorrelatedCount      int     `json:"correlated_count"`
+	OrphanCount          int     `json:"orphan_count"`
+	BeadsOnlyCommits     int     `json:"beads_only_commits"` // Window commits skipped because they changed nothing outside .beads/
+	CandidateCount       int     `json:"candidate_count"`    // Orphans with probable beads
+	OrphanRatio          float64 `json:"orphan_ratio"`
+	AvgSuspicion         float64 `json:"avg_suspicion_score"`
+	ExcludedByScopeCount int     `json:"-"` // Out-of-scope-only orphans excluded before candidate emission (P33)
 }
 
 // OrphanDetector finds commits that probably should be linked to beads.
@@ -303,11 +304,16 @@ func (od *OrphanDetector) DetectOrphans(opts ExtractOptions) (*OrphanReport, err
 	// Analyze each orphan
 	var totalSuspicion int
 	candidateCount := 0
+	excludedByScope := 0
 
 	for _, orphan := range orphans {
 		candidate, err := od.analyzeOrphan(orphan)
 		if err != nil {
 			return nil, fmt.Errorf("analyzing orphan commit %s: %w", orphan.SHA, err)
+		}
+		if candidate.ExcludedByScope {
+			excludedByScope++
+			continue
 		}
 
 		if candidate.SuspicionScore > 0 {
@@ -331,14 +337,28 @@ func (od *OrphanDetector) DetectOrphans(opts ExtractOptions) (*OrphanReport, err
 		return report.Candidates[i].SHA < report.Candidates[j].SHA
 	})
 
-	// Calculate stats
+	// Calculate stats (reflecting out-of-scope-only orphans excluded by WithScopeFilter
+	// so TotalCommits == CorrelatedCount + OrphanCount across single-repo and workspace paths).
+	orphanCount := stats.OrphanCommits - excludedByScope
+	if orphanCount < 0 {
+		orphanCount = 0
+	}
+	totalCommits := stats.TotalCommits - excludedByScope
+	if totalCommits < 0 {
+		totalCommits = 0
+	}
+	orphanRatio := 0.0
+	if totalCommits > 0 {
+		orphanRatio = float64(orphanCount) / float64(totalCommits)
+	}
 	report.Stats = OrphanReportStats{
-		TotalCommits:     stats.TotalCommits,
-		CorrelatedCount:  stats.CorrelatedCmts,
-		OrphanCount:      stats.OrphanCommits,
-		BeadsOnlyCommits: stats.BeadsOnlyCommits,
-		CandidateCount:   candidateCount,
-		OrphanRatio:      stats.OrphanRatio,
+		TotalCommits:         totalCommits,
+		CorrelatedCount:      stats.CorrelatedCmts,
+		OrphanCount:          orphanCount,
+		BeadsOnlyCommits:     stats.BeadsOnlyCommits,
+		CandidateCount:       candidateCount,
+		OrphanRatio:          orphanRatio,
+		ExcludedByScopeCount: excludedByScope,
 	}
 	if len(report.Candidates) > 0 {
 		report.Stats.AvgSuspicion = float64(totalSuspicion) / float64(len(report.Candidates))
@@ -392,7 +412,7 @@ func (od *OrphanDetector) AnalyzeCommit(sha string) (candidate *OrphanCandidate,
 	if err != nil {
 		return nil, false, err
 	}
-	if analyzed.SuspicionScore == 0 {
+	if analyzed.ExcludedByScope || analyzed.SuspicionScore == 0 {
 		return nil, false, nil
 	}
 	return &analyzed, false, nil
