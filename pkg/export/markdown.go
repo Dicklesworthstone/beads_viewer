@@ -4611,7 +4611,7 @@ func GeneratePriorityBriefFromTriageJSON(triageJSON []byte, config PriorityBrief
 			if hasCycleCmd {
 				cmdCell := "-"
 				if strings.TrimSpace(cb.ActionCommand) != "" {
-					cmdCell = "`" + escapeTableCodeSpan(cb.ActionCommand) + "`"
+					cmdCell = formatTableCodeSpan(cb.ActionCommand)
 				}
 				sb.WriteString(fmt.Sprintf("| `%s` → `%s` | %d | %d | %s | %s |\n",
 					escapeTableCodeSpan(cb.EdgeFrom),
