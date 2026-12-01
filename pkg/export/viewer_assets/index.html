@@ -1567,6 +1567,12 @@
                             class="px-2 py-0.5 text-xs font-medium rounded bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-300">
                         ↻ Cycle
                       </span>
+                      <span x-show="Boolean(Number(issue.is_not_ready))"
+                            data-issue-not-ready
+                            title="Excluded from claim recommendations by not-ready label"
+                            class="px-2 py-0.5 text-xs font-medium rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800/60">
+                        not-ready
+                      </span>
                       <span x-show="hasDiff && getIssueDiffInfo(issue.id)"
                             data-diff-badge
                             :class="diffBadgeClass(getIssueDiffInfo(issue.id)?.status)"
@@ -1733,6 +1739,9 @@
                       <div class="text-xs font-medium text-gray-900 dark:text-gray-100 line-clamp-2" x-text="issue.title"></div>
                       <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-gray-500 dark:text-gray-400">
                         <span class="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-700/80" x-text="issue.issue_type"></span>
+                        <span x-show="Boolean(Number(issue.is_not_ready))"
+                              data-board-not-ready
+                              class="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 font-semibold">not-ready</span>
                         <span x-show="hasDiff && getIssueDiffInfo(issue.id)"
                               data-diff-badge
                               :class="diffBadgeClass(getIssueDiffInfo(issue.id)?.status)"
@@ -1806,6 +1815,9 @@
                   <span class="text-sm font-medium text-gray-900 dark:text-gray-100 truncate" x-text="row.issue.title"></span>
                 </div>
                 <div class="flex flex-wrap items-center justify-end gap-1.5 shrink-0 max-w-full text-[11px] font-mono">
+                  <span x-show="Boolean(Number(row.issue.is_not_ready))"
+                        data-tree-not-ready
+                        class="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800/50 text-[10px] font-semibold">not-ready</span>
                   <span x-show="(row.issue.blocks_count || 0) > 0"
                         data-tree-unblocks
                         class="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/50 text-[10px]"
@@ -4243,23 +4255,23 @@
                       </div>
                     </div>
                     <!-- Action command badges (claim / show) -->
-                    <div x-show="resolveActionsForDisplay(rec.actions, rec.status)" class="mt-2 flex flex-wrap items-center gap-1.5">
-                      <button x-show="resolveActionsForDisplay(rec.actions, rec.status)?.claim?.shell"
+                    <div x-show="resolveActionsForDisplay(rec.actions, rec.status, rec)" class="mt-2 flex flex-wrap items-center gap-1.5">
+                      <button x-show="resolveActionsForDisplay(rec.actions, rec.status, rec)?.claim?.shell"
                               type="button"
                               data-rec-claim-cmd
-                              @click.stop="copyShellCommand(resolveActionsForDisplay(rec.actions, rec.status)?.claim?.shell)"
-                              :title="'Copy: ' + (resolveActionsForDisplay(rec.actions, rec.status)?.claim?.shell || '')"
+                              @click.stop="copyShellCommand(resolveActionsForDisplay(rec.actions, rec.status, rec)?.claim?.shell)"
+                              :title="'Copy: ' + (resolveActionsForDisplay(rec.actions, rec.status, rec)?.claim?.shell || '')"
                               class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-200 dark:hover:bg-emerald-800 text-[10px] font-mono">
                         <span>📋</span>
-                        <span x-text="resolveActionsForDisplay(rec.actions, rec.status)?.claim?.shell"></span>
+                        <span x-text="resolveActionsForDisplay(rec.actions, rec.status, rec)?.claim?.shell"></span>
                       </button>
-                      <button x-show="resolveActionsForDisplay(rec.actions, rec.status)?.show?.shell"
+                      <button x-show="resolveActionsForDisplay(rec.actions, rec.status, rec)?.show?.shell"
                               type="button"
                               data-rec-show-cmd
-                              @click.stop="copyShellCommand(resolveActionsForDisplay(rec.actions, rec.status)?.show?.shell)"
-                              :title="'Copy: ' + (resolveActionsForDisplay(rec.actions, rec.status)?.show?.shell || '')"
+                              @click.stop="copyShellCommand(resolveActionsForDisplay(rec.actions, rec.status, rec)?.show?.shell)"
+                              :title="'Copy: ' + (resolveActionsForDisplay(rec.actions, rec.status, rec)?.show?.shell || '')"
                               class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-600 text-[10px] font-mono">
-                        <span x-text="resolveActionsForDisplay(rec.actions, rec.status)?.show?.shell"></span>
+                        <span x-text="resolveActionsForDisplay(rec.actions, rec.status, rec)?.show?.shell"></span>
                       </button>
                     </div>
                     <!-- Mini breakdown bars -->
@@ -4408,21 +4420,21 @@
                       </div>
                     </div>
                     <!-- Action Commands in Selected Recommendation -->
-                    <div x-show="resolveActionsForDisplay(selectedRec?.actions, selectedRec?.status)" class="mt-4 pt-3 border-t border-gray-200 dark:border-gray-600 space-y-1.5">
+                    <div x-show="resolveActionsForDisplay(selectedRec?.actions, selectedRec?.status, selectedRec)" class="mt-4 pt-3 border-t border-gray-200 dark:border-gray-600 space-y-1.5">
                       <h5 class="text-xs font-semibold text-gray-600 dark:text-gray-400 uppercase tracking-wide">CLI Actions</h5>
                       <div class="flex flex-wrap gap-1.5">
-                        <button x-show="resolveActionsForDisplay(selectedRec?.actions, selectedRec?.status)?.claim?.shell"
+                        <button x-show="resolveActionsForDisplay(selectedRec?.actions, selectedRec?.status, selectedRec)?.claim?.shell"
                                 type="button"
-                                @click="copyShellCommand(resolveActionsForDisplay(selectedRec?.actions, selectedRec?.status)?.claim?.shell)"
+                                @click="copyShellCommand(resolveActionsForDisplay(selectedRec?.actions, selectedRec?.status, selectedRec)?.claim?.shell)"
                                 class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-200 dark:hover:bg-emerald-800 text-xs font-mono">
                           <span>📋</span>
-                          <span x-text="resolveActionsForDisplay(selectedRec?.actions, selectedRec?.status)?.claim?.shell"></span>
+                          <span x-text="resolveActionsForDisplay(selectedRec?.actions, selectedRec?.status, selectedRec)?.claim?.shell"></span>
                         </button>
-                        <button x-show="resolveActionsForDisplay(selectedRec?.actions, selectedRec?.status)?.show?.shell"
+                        <button x-show="resolveActionsForDisplay(selectedRec?.actions, selectedRec?.status, selectedRec)?.show?.shell"
                                 type="button"
-                                @click="copyShellCommand(resolveActionsForDisplay(selectedRec?.actions, selectedRec?.status)?.show?.shell)"
+                                @click="copyShellCommand(resolveActionsForDisplay(selectedRec?.actions, selectedRec?.status, selectedRec)?.show?.shell)"
                                 class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-300 dark:hover:bg-gray-600 text-xs font-mono">
-                          <span x-text="resolveActionsForDisplay(selectedRec?.actions, selectedRec?.status)?.show?.shell"></span>
+                          <span x-text="resolveActionsForDisplay(selectedRec?.actions, selectedRec?.status, selectedRec)?.show?.shell"></span>
                         </button>
                       </div>
                     </div>
@@ -4831,8 +4843,12 @@
             </div>
           </div>
           <h2 class="text-base font-semibold text-gray-900 dark:text-white leading-snug line-clamp-2" x-text="graphDetailNode?.title" :title="graphDetailNode?.title"></h2>
-          <div x-show="formatETAPill(graphDetailNode) || formatRiskPill(graphDetailNode) || (isActiveNodeStatus(graphDetailNode?.status) && getIssuePriorityHint(graphDetailNode?.id))"
+          <div x-show="graphDetailNode?.notReady || formatETAPill(graphDetailNode) || formatRiskPill(graphDetailNode) || (isActiveNodeStatus(graphDetailNode?.status) && getIssuePriorityHint(graphDetailNode?.id))"
                class="flex flex-wrap items-center gap-1.5 mt-2">
+            <span x-show="graphDetailNode?.notReady"
+                  id="graph-detail-not-ready"
+                  title="Excluded from claim recommendations by not-ready label"
+                  class="px-2 py-0.5 text-[11px] font-mono font-semibold rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 border border-amber-200/80 dark:border-amber-800/60">not-ready</span>
             <span x-show="formatETAPill(graphDetailNode)"
                   id="graph-detail-eta"
                   class="px-2 py-0.5 text-[11px] font-mono rounded bg-teal-50 dark:bg-teal-900/40 text-teal-700 dark:text-teal-300 border border-teal-200/70 dark:border-teal-800/60"
@@ -4873,6 +4889,22 @@
                     :class="dependencyConeActive && dependencyConeFocusId === graphDetailNode?.id ? 'bg-cyan-100 dark:bg-cyan-900/60 text-cyan-800 dark:text-cyan-200 border-cyan-400' : 'bg-cyan-50 dark:bg-cyan-900/25 text-cyan-700 dark:text-cyan-300 border-cyan-200 dark:border-cyan-700/50 hover:bg-cyan-100 dark:hover:bg-cyan-900/40'"
                     class="flex items-center gap-1 px-2.5 py-1 text-xs font-medium border rounded-md transition-colors">
               <span x-text="dependencyConeActive && dependencyConeFocusId === graphDetailNode?.id ? 'Reset Cone' : 'Focus Cone'"></span>
+            </button>
+            <button x-show="getIssueActionCommands(graphDetailNode?.id, graphDetailNode?.status, graphDetailNode)?.claim?.shell"
+                    type="button"
+                    data-graph-detail-claim-cmd
+                    @click="copyShellCommand(getIssueActionCommands(graphDetailNode?.id, graphDetailNode?.status, graphDetailNode)?.claim?.shell, 'Copied claim command for ' + graphDetailNode?.id)"
+                    :title="getIssueActionCommands(graphDetailNode?.id, graphDetailNode?.status, graphDetailNode)?.claim?.shell || ''"
+                    class="flex items-center gap-1 px-2.5 py-1 text-xs font-mono font-medium rounded-md bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-200 dark:hover:bg-emerald-800/60 border border-emerald-200 dark:border-emerald-700/60 transition-colors">
+              📋 Claim
+            </button>
+            <button x-show="getIssueActionCommands(graphDetailNode?.id, graphDetailNode?.status, graphDetailNode)?.show?.shell"
+                    type="button"
+                    data-graph-detail-show-cmd
+                    @click="copyShellCommand(getIssueActionCommands(graphDetailNode?.id, graphDetailNode?.status, graphDetailNode)?.show?.shell, 'Copied show command for ' + graphDetailNode?.id)"
+                    :title="getIssueActionCommands(graphDetailNode?.id, graphDetailNode?.status, graphDetailNode)?.show?.shell || ''"
+                    class="flex items-center gap-1 px-2.5 py-1 text-xs font-mono font-medium rounded-md bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-600 border border-slate-200 dark:border-slate-600 transition-colors">
+              📋 Show
             </button>
           </div>
         </div>
@@ -4970,12 +5002,13 @@
                 <template x-for="rb in (getGraphDetailRootBlockers()?.roots || []).slice(0, 6)" :key="'grb-' + rb.id">
                   <button type="button"
                           @click.stop="focusOrShowGraphNode(rb.id)"
-                          :title="rb.title + ' (P' + rb.priority + ' · ' + (rb.actionable ? 'actionable now' : rb.status) + ')'"
+                          :title="rb.title + ' (P' + rb.priority + ' · ' + (rb.notReady ? 'not-ready' : (rb.actionable ? 'actionable now' : rb.status)) + ')'"
                           class="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-mono rounded-md border transition-colors max-w-full min-w-0"
-                          :class="rb.actionable ? 'bg-emerald-50 dark:bg-emerald-900/30 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-900/50' : 'bg-amber-100/70 dark:bg-amber-900/30 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200 hover:bg-amber-200/70 dark:hover:bg-amber-900/50'">
-                    <span class="shrink-0" x-text="rb.actionable ? '▶' : '•'"></span>
+                          :class="(rb.actionable && !rb.notReady) ? 'bg-emerald-50 dark:bg-emerald-900/30 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-900/50' : 'bg-amber-100/70 dark:bg-amber-900/30 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200 hover:bg-amber-200/70 dark:hover:bg-amber-900/50'">
+                    <span class="shrink-0" x-text="(rb.actionable && !rb.notReady) ? '▶' : '•'"></span>
                     <span class="truncate" x-text="rb.id"></span>
                     <span class="text-[10px] opacity-80 shrink-0" x-text="'P' + rb.priority"></span>
+                    <span x-show="rb.notReady" class="text-[9px] px-1 rounded bg-amber-200/80 dark:bg-amber-800/70 shrink-0">not-ready</span>
                   </button>
                 </template>
                 <span x-show="getGraphDetailRootBlockers()?.hasCycle"
@@ -5687,6 +5720,12 @@
                             class="px-2 py-0.5 text-xs font-semibold rounded-full bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
                         ↻ In Cycle
                       </span>
+                      <span x-show="Boolean(Number(selectedIssue?.is_not_ready))"
+                            data-modal-not-ready
+                            title="Excluded from claim recommendations by not-ready label"
+                            class="px-2 py-0.5 text-xs font-semibold rounded-full bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800">
+                        not-ready
+                      </span>
                       <span x-show="formatETAPill(selectedIssue)"
                             data-eta-pill
                             class="px-2 py-0.5 text-xs font-mono font-medium rounded-full bg-teal-100 dark:bg-teal-900/40 text-teal-800 dark:text-teal-200 border border-teal-200 dark:border-teal-800"
@@ -5718,18 +5757,18 @@
                     <h2 class="text-lg font-semibold text-gray-900 dark:text-white leading-snug" x-text="selectedIssue?.title"></h2>
                     <div class="mt-2 flex flex-wrap items-center gap-2">
                       <button type="button" @click="copyIssueLink()" class="px-3 py-1.5 text-xs sm:text-sm rounded-lg bg-beads-100 dark:bg-beads-900 text-beads-700 dark:text-beads-200 hover:bg-beads-200 dark:hover:bg-beads-800">Copy link</button>
-                      <button x-show="getIssueActionCommands(selectedIssue?.id, selectedIssue?.status)?.claim?.shell"
+                      <button x-show="getIssueActionCommands(selectedIssue?.id, selectedIssue?.status, selectedIssue)?.claim?.shell"
                               type="button"
                               data-modal-claim-cmd
-                              @click="copyShellCommand(getIssueActionCommands(selectedIssue?.id, selectedIssue?.status)?.claim?.shell, 'Copied claim command for ' + selectedIssue?.id)"
-                              :title="getIssueActionCommands(selectedIssue?.id, selectedIssue?.status)?.claim?.shell || ''"
+                              @click="copyShellCommand(getIssueActionCommands(selectedIssue?.id, selectedIssue?.status, selectedIssue)?.claim?.shell, 'Copied claim command for ' + selectedIssue?.id)"
+                              :title="getIssueActionCommands(selectedIssue?.id, selectedIssue?.status, selectedIssue)?.claim?.shell || ''"
                               :aria-label="'Copy claim command for ' + (selectedIssue?.id || '')"
                               class="px-2.5 py-1.5 text-xs font-mono rounded-lg bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-200 dark:hover:bg-emerald-800/60">📋 Copy Claim</button>
-                      <button x-show="getIssueActionCommands(selectedIssue?.id, selectedIssue?.status)?.show?.shell"
+                      <button x-show="getIssueActionCommands(selectedIssue?.id, selectedIssue?.status, selectedIssue)?.show?.shell"
                               type="button"
                               data-modal-show-cmd
-                              @click="copyShellCommand(getIssueActionCommands(selectedIssue?.id, selectedIssue?.status)?.show?.shell, 'Copied show command for ' + selectedIssue?.id)"
-                              :title="getIssueActionCommands(selectedIssue?.id, selectedIssue?.status)?.show?.shell || ''"
+                              @click="copyShellCommand(getIssueActionCommands(selectedIssue?.id, selectedIssue?.status, selectedIssue)?.show?.shell, 'Copied show command for ' + selectedIssue?.id)"
+                              :title="getIssueActionCommands(selectedIssue?.id, selectedIssue?.status, selectedIssue)?.show?.shell || ''"
                               :aria-label="'Copy show command for ' + (selectedIssue?.id || '')"
                               class="px-2.5 py-1.5 text-xs font-mono rounded-lg bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-200 dark:hover:bg-gray-600">📋 Copy Show</button>
                     </div>
@@ -6188,20 +6227,21 @@
                     <div class="flex flex-wrap gap-1.5">
                       <template x-for="rb in (getSelectedIssueRootBlockers()?.roots || []).slice(0, 8)" :key="'rb-' + rb.id">
                         <span class="inline-flex items-center rounded-lg border overflow-hidden max-w-full min-w-0"
-                              :class="rb.actionable ? 'bg-emerald-50 dark:bg-emerald-900/30 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200' : 'bg-amber-100/70 dark:bg-amber-900/30 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200'">
+                              :class="(rb.actionable && !rb.notReady && !rb.not_ready) ? 'bg-emerald-50 dark:bg-emerald-900/30 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200' : 'bg-amber-100/70 dark:bg-amber-900/30 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200'">
                           <button type="button"
                                   @click="showIssue(rb.id)"
-                                  :title="rb.title + ' (P' + rb.priority + ' · ' + (rb.actionable ? 'actionable now' : rb.status) + ')'"
+                                  :title="rb.title + ' (P' + rb.priority + ' · ' + ((rb.notReady || rb.not_ready) ? 'not-ready' : (rb.actionable ? 'actionable now' : rb.status)) + ')'"
                                   class="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-mono hover:bg-black/5 dark:hover:bg-white/5 transition-colors max-w-full min-w-0">
-                            <span class="shrink-0" x-text="rb.actionable ? '▶' : '•'"></span>
+                            <span class="shrink-0" x-text="(rb.actionable && !rb.notReady && !rb.not_ready) ? '▶' : '•'"></span>
                             <span class="truncate" x-text="rb.id"></span>
                             <span class="text-[10px] opacity-80 shrink-0" x-text="'P' + rb.priority + (rb.depth > 1 ? (' · d' + rb.depth) : '')"></span>
+                            <span x-show="rb.notReady || rb.not_ready" class="text-[9px] px-1 rounded bg-amber-200/80 dark:bg-amber-800/70 shrink-0">not-ready</span>
                           </button>
                           <button type="button"
                                   data-modal-rb-claim-cmd
-                                  x-show="rb.actionable && Boolean(getIssueActionCommands(rb.id, rb.status)?.claim?.shell)"
-                                  @click.stop="copyShellCommand(getIssueActionCommands(rb.id, rb.status)?.claim?.shell, 'Root-blocker claim command copied')"
-                                  :title="'Copy claim command for ' + rb.id + ': ' + (getIssueActionCommands(rb.id, rb.status)?.claim?.shell || '')"
+                                  x-show="rb.actionable && !rb.not_ready && !rb.notReady && rb.claimable !== false && Boolean(getIssueActionCommands(rb.id, rb.status, rb)?.claim?.shell)"
+                                  @click.stop="copyShellCommand(getIssueActionCommands(rb.id, rb.status, rb)?.claim?.shell, 'Root-blocker claim command copied')"
+                                  :title="'Copy claim command for ' + rb.id + ': ' + (getIssueActionCommands(rb.id, rb.status, rb)?.claim?.shell || '')"
                                   :aria-label="'Copy claim command for root blocker ' + rb.id"
                                   class="px-1.5 py-1 text-[10px] border-l border-emerald-300/80 dark:border-emerald-700/80 hover:bg-emerald-200/60 dark:hover:bg-emerald-800/60 transition-colors shrink-0">
                             📋

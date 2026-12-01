@@ -2073,7 +2073,10 @@ function simulateWhatIfCloseIndices(model, targetIndices) {
 
 function getIssueSummaryRow(issueId) {
   if (!issueId || !DB_STATE.db) return null;
-  const rows = execQuery(`SELECT id, title, status, priority FROM issue_overview_mv WHERE id = ? LIMIT 1`, [issueId]);
+  const mvCols = typeof getOverviewColumnSet === 'function' ? getOverviewColumnSet() : new Set();
+  const extra = ['is_not_ready', 'is_claimable', 'actions_json'].filter(c => mvCols.has(c));
+  const extraSql = extra.length > 0 ? `, ${extra.join(', ')}` : '';
+  const rows = execQuery(`SELECT id, title, status, priority${extraSql} FROM issue_overview_mv WHERE id = ? LIMIT 1`, [issueId]);
   return rows[0] || null;
 }
 
@@ -2170,6 +2173,8 @@ function computeRootBlockerChain(issueId) {
           const iss = id ? getIssueSummaryRow(id) : null;
           // Omit missing/filtered external blockers rather than fabricating open P2 chips.
           if (id && iss) {
+            const nr = Boolean(Number(iss.is_not_ready));
+            const claimable = iss.is_claimable !== undefined ? Boolean(Number(iss.is_claimable)) : (Boolean(model.lifecycleReady[u]) && !nr);
             roots.push({
               id,
               title: iss.title || id,
@@ -2177,6 +2182,9 @@ function computeRootBlockerChain(issueId) {
               priority: typeof iss.priority === 'number' ? iss.priority : 2,
               depth: d,
               actionable: Boolean(model.lifecycleReady[u]),
+              notReady: nr,
+              not_ready: nr,
+              claimable,
               blocksCount: model.directDependents[u]?.length || 0,
             });
           }
@@ -2221,6 +2229,7 @@ function computeRootBlockerChain(issueId) {
     }
 
     roots.sort((a, b) =>
+      (Number(b.actionable && !b.notReady) - Number(a.actionable && !a.notReady)) ||
       (Number(b.actionable) - Number(a.actionable)) ||
       (a.priority - b.priority) ||
       (a.depth - b.depth) ||
@@ -2333,13 +2342,19 @@ function computeRootBlockerChain(issueId) {
         seenRoot.add(u);
         const iss = issueById.get(u);
         if (iss) {
+          const nr = Boolean(iss.is_not_ready || iss.not_ready);
+          const act = !isIssueLifecycleWithheld(iss, refNowMs);
+          const claimable = iss.is_claimable !== undefined ? Boolean(iss.is_claimable) : (act && !nr);
           roots.push({
             id: u,
             title: iss.title || u,
             status: iss.status || 'open',
             priority: typeof iss.priority === 'number' ? iss.priority : 2,
             depth: d,
-            actionable: !isIssueLifecycleWithheld(iss, refNowMs),
+            actionable: act,
+            notReady: nr,
+            not_ready: nr,
+            claimable,
             blocksCount: 0,
           });
         }
@@ -2386,6 +2401,7 @@ function computeRootBlockerChain(issueId) {
     }
   }
   roots.sort((a, b) =>
+    (Number(b.actionable && !b.notReady) - Number(a.actionable && !a.notReady)) ||
     (Number(b.actionable) - Number(a.actionable)) ||
     (a.priority - b.priority) ||
     (a.depth - b.depth) ||
@@ -3591,12 +3607,9 @@ function getGraphIssueMetricsCache() {
         let lifecycleById = new Map();
         try {
           const cols = typeof getOverviewColumnSet === 'function' ? getOverviewColumnSet() : new Set();
-          const hasActionableCol = cols.has('is_actionable');
-          const rows = execQuery(
-            hasActionableCol
-              ? `SELECT id, title, status, priority, is_actionable FROM issue_overview_mv`
-              : `SELECT id, title, status, priority FROM issue_overview_mv`
-          );
+          const waveCols = ['is_actionable', 'is_not_ready'].filter(c => cols.has(c));
+          const waveSelect = waveCols.length > 0 ? `, ${waveCols.join(', ')}` : '';
+          const rows = execQuery(`SELECT id, title, status, priority${waveSelect} FROM issue_overview_mv`);
           for (const r of rows) {
             if (r?.id) knownIssuesById.set(r.id, r);
           }
@@ -3630,7 +3643,8 @@ function getGraphIssueMetricsCache() {
           const isActionable = metaRow && metaRow.is_actionable !== undefined
             ? Boolean(Number(metaRow.is_actionable))
             : !isWithheld;
-          const isNotReady = waveNum === 1 ? !isActionable : isWithheld;
+          const isLabelNotReady = Boolean(metaRow && Number(metaRow.is_not_ready));
+          const isNotReady = isLabelNotReady || (waveNum === 1 ? !isActionable : isWithheld);
           waveBuckets.get(waveNum).push({
             id,
             title: metaRow?.title || id,
@@ -3647,7 +3661,7 @@ function getGraphIssueMetricsCache() {
             (a.priority - b.priority) ||
             a.id.localeCompare(b.id)
           );
-          const readyCount = items.filter(it => it.isActionable).length;
+          const readyCount = items.filter(it => it.isActionable && !it.isNotReady).length;
           return {
             wave: wNum,
             label: wNum === 1
@@ -3883,6 +3897,9 @@ function getGraphViewData() {
     'eta_confidence',
     'risk_score',
     'risk_explanation',
+    'is_not_ready',
+    'is_claimable',
+    'actions_json',
   ].filter(c => mvCols.has(c));
   const extraSelect = extraCols.length > 0 ? `, ${extraCols.join(', ')}` : '';
   const issues = execQuery(`
@@ -3926,6 +3943,10 @@ function getGraphViewData() {
     dependent_count: row.dependent_count ?? 0,
     dependency_state: row.dependency_state || 'satisfied',
     is_actionable: Boolean(row.is_actionable),
+    is_not_ready: Boolean(Number(row.is_not_ready)),
+    not_ready: Boolean(Number(row.is_not_ready)),
+    is_claimable: Boolean(Number(row.is_claimable)),
+    actions: row.actions_json ? parseJsonObjectSafe(row.actions_json) : null,
   }));
 
   const dependencies = execQuery(`
@@ -9521,7 +9542,7 @@ function beadsApp() {
       return out;
     },
 
-    getIssueActionCommands(issueId, issueStatus = null) {
+    getIssueActionCommands(issueId, issueStatus = null, readiness = null) {
       if (!issueId || this.isHistoricalSnapshot()) return null;
       const pools = [
         this.getTriageRecommendations(),
@@ -9539,14 +9560,48 @@ function beadsApp() {
         }
       }
       let actions = null;
+      let matchedRec = null;
       for (const pool of pools) {
         const rec = pool.find(r => r && r.id === issueId && r.actions);
         if (rec) {
           actions = rec.actions;
+          matchedRec = rec;
           break;
         }
       }
-      return this.resolveActionsForDisplay(actions, issueStatus);
+      let dbRow = null;
+      if (!actions) {
+        if (readiness && readiness.actions && typeof readiness.actions === 'object') {
+          actions = readiness.actions;
+        } else if (readiness && typeof readiness.actions_json === 'string' && readiness.actions_json.trim()) {
+          actions = parseJsonObjectSafe(readiness.actions_json);
+        } else {
+          dbRow = getIssueSummaryRow(issueId);
+          if (dbRow && typeof dbRow.actions_json === 'string' && dbRow.actions_json.trim()) {
+            actions = parseJsonObjectSafe(dbRow.actions_json);
+          }
+        }
+      }
+      if (!actions) return null;
+      const effNotReady = Boolean(
+        readiness?.not_ready || readiness?.notReady || Number(readiness?.is_not_ready) ||
+        matchedRec?.not_ready || matchedRec?.notReady ||
+        Number(dbRow?.is_not_ready)
+      );
+      const effBlocked = Boolean(readiness?.is_blocked || readiness?.isBlocked);
+      const effClaimable = !(
+        readiness?.claimable === false ||
+        readiness?.is_claimable === false ||
+        readiness?.is_claimable === 0 ||
+        readiness?.isClaimable === false ||
+        matchedRec?.claimable === false ||
+        (dbRow && dbRow.is_claimable !== undefined && !Number(dbRow.is_claimable))
+      );
+      return this.resolveActionsForDisplay(actions, issueStatus, {
+        not_ready: effNotReady,
+        is_blocked: effBlocked,
+        claimable: effClaimable,
+      });
     },
 
     async copyShellCommand(cmd, toastMsg = 'Command copied') {

@@ -8437,6 +8437,12 @@ func attachPriorityRecommendationAction(rec *analysis.PriorityRecommendation, is
 	if rec == nil || rec.SuggestedPriority == rec.CurrentPriority || !ok {
 		return
 	}
+	if iss.Status.IsClosed() || iss.Status.IsTombstone() || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned || iss.Ephemeral {
+		rec.Action = nil
+		rec.ActionCommand = ""
+		rec.ActionUnavailableReason = "issue is inactive or withheld"
+		return
+	}
 	if ctx.AsOf != "" || ctx.AsOfCommit != "" {
 		rec.Action = nil
 		rec.ActionCommand = ""
@@ -8512,7 +8518,6 @@ func handleRobotSprintShow(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) e
 	if nrLabels := resolveNotReadyLabels(cfg); len(nrLabels) > 0 {
 		readiness = readiness.WithNotReadyLabels(nrLabels)
 	}
-	historical := ctx.AsOf != "" || ctx.AsOfCommit != ""
 	projectDir, _ := ctx.ProjectDirOrDefault()
 	driftCfg, cfgErr := drift.LoadConfig(projectDir)
 	if cfgErr != nil || driftCfg == nil {
@@ -8534,22 +8539,11 @@ func handleRobotSprintShow(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) e
 			continue
 		}
 		isClosed := iss.Status.IsClosed() || iss.Status.IsTombstone()
-		if !isClosed && !iss.IsTemplate && !iss.Pinned && iss.Status != model.StatusPinned {
+		if !isClosed && !iss.IsTemplate && !iss.Pinned && iss.Status != model.StatusPinned && !iss.Ephemeral {
 			openSprintIssues = append(openSprintIssues, iss)
 		}
 		isBlocked := !isClosed && (iss.Status == model.StatusBlocked || len(readiness.Blockers(iss.ID)) > 0)
-		isNotReady := !isClosed && readiness.IsNotReady(iss.ID)
-		isClaimable := !historical && ctx.claimsProven() && !isClosed && readiness.Claimable(iss.ID, now)
-		var beadActions *model.IssueActions
-		if !historical && iss.Origin != nil {
-			acts := iss.Actions(isClaimable)
-			if !ctx.claimsProven() {
-				acts.Claim = nil
-			}
-			if acts.Claim != nil || acts.Show != nil {
-				beadActions = &acts
-			}
-		}
+		isClaimable, isNotReady, beadActions := annotateIssueReadinessAndActions(iss, readiness, ctx, now)
 		beads = append(beads, exportSprintBead{
 			ID:               iss.ID,
 			Title:            iss.Title,
@@ -8612,7 +8606,7 @@ func handleRobotSprintShow(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) e
 			riskMap := analysis.ComputeAllRiskSignalsWithReadiness(issueMap, capStats, readiness, now)
 			for i := range beads {
 				iss, ok := issueMap[beads[i].ID]
-				if !ok || iss.Status.IsClosed() || iss.Status.IsTombstone() || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned {
+				if !ok || iss.Status.IsClosed() || iss.Status.IsTombstone() || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned || iss.Ephemeral {
 					continue
 				}
 				if est := etaCtx.EstimateForIssue(iss, 1); !est.ETADate.IsZero() && est.EstimatedDays > 0 {
@@ -8730,7 +8724,7 @@ func handleRobotCapacity(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) err
 		if issue.Status.IsClosed() || issue.Status.IsTombstone() {
 			continue
 		}
-		if !includeInactive && (issue.IsTemplate || issue.Pinned || issue.Status == model.StatusPinned) {
+		if !includeInactive && (issue.IsTemplate || issue.Pinned || issue.Status == model.StatusPinned || issue.Ephemeral) {
 			continue
 		}
 		openIssues = append(openIssues, issue)
@@ -8814,18 +8808,7 @@ func handleRobotCapacity(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) err
 	bottlenecks := make([]bottleneck, 0)
 	for _, issue := range openIssues {
 		if len(blocks[issue.ID]) > 1 {
-			isNotReady := readiness.IsNotReady(issue.ID)
-			isClaimable := !historical && ctx.claimsProven() && readiness.Claimable(issue.ID, now)
-			var acts *model.IssueActions
-			if !historical && issue.Origin != nil {
-				a := issue.Actions(isClaimable)
-				if !ctx.claimsProven() {
-					a.Claim = nil
-				}
-				if a.Claim != nil || a.Show != nil {
-					acts = &a
-				}
-			}
+			isClaimable, isNotReady, acts := annotateIssueReadinessAndActions(issue, readiness, ctx, now)
 			bottlenecks = append(bottlenecks, bottleneck{
 				ID:          issue.ID,
 				Title:       issue.Title,

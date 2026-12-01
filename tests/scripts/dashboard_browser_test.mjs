@@ -3360,6 +3360,7 @@ async function capabilitiesJourney(page) {
     const origCopied = appData.copiedCommandText;
     const origTimeTravel = appData.timeTravelActive;
     const origView = appData.view;
+    const origHash = window.location.hash;
     const origGetSelectedRootBlockers = appData.getSelectedIssueRootBlockers;
     try {
       // B35-7: On the JSONL-only capabilities-fixture (no metadata.json/beads.db), meta.tracker_cli is
@@ -3430,14 +3431,29 @@ async function capabilitiesJourney(page) {
       appData.view = 'dashboard';
       await new Promise(r => setTimeout(r, 80));
       const dashAlertBtns = [...document.querySelectorAll('#dashboard-triage-alerts [data-dashboard-alert-copy-btn]')].filter(b => b.offsetParent !== null);
+      let dashBtnClickedOk = false;
+      if (dashAlertBtns.length >= 2) {
+        appData.copiedCommandText = '';
+        dashAlertBtns[0].click();
+        await new Promise(r => setTimeout(r, 40));
+        dashBtnClickedOk = appData.copiedCommandText === alertMutCmd || appData.copiedCommandText === alertShowCmd;
+      }
       appData.view = 'insights';
       await new Promise(r => setTimeout(r, 80));
       const insTriageAlertBtns = [...document.querySelectorAll('#insights-triage-alerts [data-insights-triage-alert-copy-btn]')].filter(b => b.offsetParent !== null);
+      let insBtnClickedOk = false;
+      if (insTriageAlertBtns.length >= 2) {
+        appData.copiedCommandText = '';
+        insTriageAlertBtns[0].click();
+        await new Promise(r => setTimeout(r, 40));
+        insBtnClickedOk = appData.copiedCommandText === alertMutCmd || appData.copiedCommandText === alertShowCmd;
+      }
       await appData.selectIssue('cap-auth-root');
       await new Promise(r => setTimeout(r, 80));
       const modalAlertBtnsNoDrift = [...document.querySelectorAll('[data-modal-alert-copy-btn]')].filter(b => b.offsetParent !== null);
       let triageNoDriftAlertsOk = false;
-      if (dashAlertBtns.length >= 2 && insTriageAlertBtns.length >= 2 && modalAlertBtnsNoDrift.length >= 2) {
+      if (dashBtnClickedOk && insBtnClickedOk && modalAlertBtnsNoDrift.length >= 2) {
+        appData.copiedCommandText = '';
         modalAlertBtnsNoDrift[0].click();
         await new Promise(r => setTimeout(r, 40));
         triageNoDriftAlertsOk = appData.copiedCommandText === alertMutCmd || appData.copiedCommandText === alertShowCmd;
@@ -3466,6 +3482,7 @@ async function capabilitiesJourney(page) {
       const driftAlertBtnsLive = [...document.querySelectorAll('#insights-drift-card [data-drift-alert-copy-btn]')].filter(b => b.offsetParent !== null);
       let driftCardAlertBtnOk = false;
       if (driftAlertBtnsLive.length >= 2) {
+        appData.copiedCommandText = '';
         driftAlertBtnsLive[0].click();
         await new Promise(r => setTimeout(r, 40));
         driftCardAlertBtnOk = appData.copiedCommandText === alertMutCmd || appData.copiedCommandText === alertShowCmd;
@@ -3487,6 +3504,7 @@ async function capabilitiesJourney(page) {
       const rbClaimBtn = [...document.querySelectorAll('[data-modal-rb-claim-cmd]')].find(b => b.offsetParent !== null);
       let modalRootBlockerClaimOk = false;
       if (rbClaimBtn) {
+        appData.copiedCommandText = '';
         rbClaimBtn.click();
         await new Promise(r => setTimeout(r, 40));
         modalRootBlockerClaimOk = appData.copiedCommandText === 'cd -- /repo && br update --json --claim -- cap-auth-root';
@@ -3497,6 +3515,7 @@ async function capabilitiesJourney(page) {
       const modalAlertBtnsLive = [...document.querySelectorAll('[data-modal-alert-copy-btn]')].filter(b => b.offsetParent !== null);
       let alertClickedOk = false;
       if (modalAlertBtnsLive.length >= 2) {
+        appData.copiedCommandText = '';
         modalAlertBtnsLive[0].click();
         await new Promise(r => setTimeout(r, 40));
         alertClickedOk = appData.copiedCommandText === alertMutCmd || appData.copiedCommandText === alertShowCmd;
@@ -3516,8 +3535,8 @@ async function capabilitiesJourney(page) {
       appData.closeIssue();
       await new Promise(r => setTimeout(r, 50));
 
-      // W40-4 + B36-P2-5: #/sprints Scope Table renders [data-sprint-bead-not-ready] and suppresses [data-sprint-bead-claim-cmd]
-      // client-side on not_ready beads (even if actions.claim is present) AND on provisional/historical snapshots!
+      // W40-4 + B36-P2-5 + B37-P2-3: #/sprints Scope Table renders [data-sprint-bead-not-ready], suppresses [data-sprint-bead-claim-cmd]
+      // client-side on not_ready beads & provisional snapshots, stops click propagation, and never injects NaN in DOM text!
       appData.meta = Object.assign({}, origMeta || {}, { source_authority: { state: 'authoritative_sqlite', claim_safe: true }, source_kind: 'sqlite', tracker_cli: 'br' });
       appData.triageData = Object.assign({}, origTriage || {}, { source_authority: { state: 'authoritative_sqlite', claim_safe: true }, source_kind: 'sqlite' });
       const spClaim = 'cd -- /repo && br update --json --claim -- cap-auth-root';
@@ -3541,16 +3560,19 @@ async function capabilitiesJourney(page) {
       const spNRBadges = [...document.querySelectorAll('[data-sprint-bead-not-ready]')].filter(el => el.offsetParent !== null);
       const spClaimBtnsLive = [...document.querySelectorAll('[data-sprint-bead-claim-cmd]')].filter(b => b.offsetParent !== null);
       const spClaimLiveTitle = spClaimBtnsLive[0]?.title || '';
+      const sprintsNoNaNOk = !(document.getElementById('sprints-view')?.textContent || '').includes('NaN');
       if (spClaimBtnsLive.length === 1) {
+        appData.copiedCommandText = '';
         spClaimBtnsLive[0].click();
         await new Promise(r => setTimeout(r, 40));
       }
-      const spClaimCopiedOk = appData.copiedCommandText === spClaim;
+      const spClaimCopiedOk = appData.copiedCommandText === spClaim && !appData.selectedIssue;
       appData.meta = Object.assign({}, appData.meta, { source_authority: { state: 'provisional_jsonl', claim_safe: false } });
       appData.triageData = Object.assign({}, appData.triageData, { source_authority: { state: 'provisional_jsonl', claim_safe: false } });
       await new Promise(r => setTimeout(r, 80));
       const spClaimBtnsProv = [...document.querySelectorAll('[data-sprint-bead-claim-cmd]')].filter(b => b.offsetParent !== null);
       const sprintTableEnrichedOk = Boolean(
+        sprintsNoNaNOk &&
         spNRBadges.length === 1 &&
         spClaimBtnsLive.length === 1 && spClaimLiveTitle === spClaim && spClaimCopiedOk &&
         spClaimBtnsProv.length === 0
@@ -3611,6 +3633,9 @@ async function capabilitiesJourney(page) {
       appData.selectedSprintId = origSelSprint;
       appData.copiedCommandText = origCopied;
       appData.view = origView;
+      if (origHash && window.location.hash !== origHash) {
+        history.replaceState(null, '', origHash);
+      }
       await new Promise(r => setTimeout(r, 60));
     }
   })()`);

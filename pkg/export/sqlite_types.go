@@ -51,8 +51,13 @@ type ExportIssue struct {
 	ETADays         *float64 `json:"eta_days,omitempty"`
 	ETADate         string   `json:"eta_date,omitempty"`
 	ETAConfidence   *float64 `json:"eta_confidence,omitempty"`
-	RiskScore       float64  `json:"risk_score,omitempty"`
-	RiskExplanation string   `json:"risk_explanation,omitempty"`
+	RiskScore       float64             `json:"risk_score,omitempty"`
+	RiskExplanation string              `json:"risk_explanation,omitempty"`
+	DependencyState string              `json:"dependency_state,omitempty"`
+	IsActionable    bool                `json:"is_actionable,omitempty"`
+	IsClaimable     bool                `json:"is_claimable,omitempty"`
+	NotReady        bool                `json:"not_ready,omitempty"`
+	Actions         *model.IssueActions `json:"actions,omitempty"`
 }
 
 // ExportDependency represents a dependency relationship for export.

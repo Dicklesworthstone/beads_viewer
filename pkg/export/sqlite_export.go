@@ -786,7 +786,90 @@ func (e *SQLiteExporter) insertTriageRecommendations(db *sql.DB) error {
 	return tx.Commit()
 }
 
-// populateOverviewReadiness records planning eligibility at the export clock.
+type compactIssueCommand struct {
+	Shell            string `json:"shell,omitempty"`
+	WorkingDirectory string `json:"working_directory,omitempty"`
+}
+
+type compactIssueActions struct {
+	Tracker          string               `json:"tracker,omitempty"`
+	LocalID          string               `json:"local_id,omitempty"`
+	WorkingDirectory string               `json:"working_directory,omitempty"`
+	Claim            *compactIssueCommand `json:"claim,omitempty"`
+	Show             *compactIssueCommand `json:"show,omitempty"`
+}
+
+// exportActionGates derives fail-closed historical & claim-authority gates from
+// Config.RobotEnvelope, matching GenerateInteractiveGraphHTML (W41-1).
+func (e *SQLiteExporter) exportActionGates() (historical, claimsProven bool) {
+	claimsProven = true
+	if e.Config.RobotEnvelope != nil {
+		claimsProven = false
+		var asOfStr, asOfCommitStr string
+		if raw, ok := e.Config.RobotEnvelope["as_of"]; ok {
+			_ = json.Unmarshal(raw, &asOfStr)
+		}
+		if raw, ok := e.Config.RobotEnvelope["as_of_commit"]; ok {
+			_ = json.Unmarshal(raw, &asOfCommitStr)
+		}
+		if strings.TrimSpace(asOfStr) != "" || strings.TrimSpace(asOfCommitStr) != "" {
+			historical = true
+		}
+		if raw, ok := e.Config.RobotEnvelope["source_authority"]; ok {
+			var sa struct {
+				ClaimSafe *bool `json:"claim_safe"`
+			}
+			if json.Unmarshal(raw, &sa) == nil && sa.ClaimSafe != nil && *sa.ClaimSafe {
+				claimsProven = true
+			}
+		}
+	}
+	if e.envelopeClaimsUnproven(e.Triage) {
+		claimsProven = false
+	}
+	return historical, claimsProven
+}
+
+func encodeCompactIssueActions(issue *model.Issue, claimable, claimsProven, historical bool) string {
+	if historical || issue == nil || issue.Origin == nil {
+		return ""
+	}
+	acts := issue.Actions(claimable && claimsProven)
+	if !claimsProven {
+		acts.Claim = nil
+	}
+	if acts.Claim == nil && acts.Show == nil {
+		return ""
+	}
+	compact := compactIssueActions{
+		Tracker:          acts.Tracker,
+		LocalID:          issue.Origin.LocalID,
+		WorkingDirectory: issue.Origin.WorkingDirectory,
+	}
+	if acts.Claim != nil && strings.TrimSpace(acts.Claim.Shell) != "" {
+		compact.Claim = &compactIssueCommand{
+			Shell:            acts.Claim.Shell,
+			WorkingDirectory: acts.Claim.WorkingDirectory,
+		}
+	}
+	if acts.Show != nil && strings.TrimSpace(acts.Show.Shell) != "" {
+		compact.Show = &compactIssueCommand{
+			Shell:            acts.Show.Shell,
+			WorkingDirectory: acts.Show.WorkingDirectory,
+		}
+	}
+	if compact.Claim == nil && compact.Show == nil {
+		return ""
+	}
+	raw, err := json.Marshal(compact)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+// populateOverviewReadiness records planning eligibility, not-ready flags, and
+// authority-gated verified tracker actions at the export clock (W41-1).
 // Visible graph edges alone cannot establish readiness: missing references,
 // omitted prerequisites, inherited parent gates and deferral also matter.
 func (e *SQLiteExporter) populateOverviewReadiness(db *sql.DB) error {
@@ -795,16 +878,29 @@ func (e *SQLiteExporter) populateOverviewReadiness(db *sql.DB) error {
 		return fmt.Errorf("begin readiness: %w", err)
 	}
 	defer tx.Rollback()
-	stmt, err := tx.Prepare(`UPDATE issue_overview_mv SET dependency_state = ?, is_actionable = ? WHERE id = ?`)
+	stmt, err := tx.Prepare(`UPDATE issue_overview_mv SET dependency_state = ?, is_actionable = ?, is_not_ready = ?, is_claimable = ?, actions_json = ? WHERE id = ?`)
 	if err != nil {
 		return fmt.Errorf("prepare readiness: %w", err)
 	}
 	defer stmt.Close()
+	historical, claimsProven := e.exportActionGates()
 	for _, issue := range e.Issues {
 		if issue == nil {
 			continue
 		}
-		if _, err := stmt.Exec(e.readiness.DependencyState(issue.ID), e.readiness.Ready(issue.ID, e.readinessAt), issue.ID); err != nil {
+		isClosed := issue.Status.IsClosed() || issue.Status.IsTombstone()
+		isWithheld := issue.IsTemplate || issue.Pinned || issue.Status == model.StatusPinned || issue.Ephemeral
+		isNotReady := !isClosed && !isWithheld && e.readiness.IsNotReady(issue.ID)
+		isClaimable := !historical && claimsProven && !isClosed && !isWithheld && e.readiness.Claimable(issue.ID, e.readinessAt)
+		actionsJSON := encodeCompactIssueActions(issue, isClaimable, claimsProven, historical)
+		if _, err := stmt.Exec(
+			e.readiness.DependencyState(issue.ID),
+			e.readiness.Ready(issue.ID, e.readinessAt),
+			isNotReady,
+			isClaimable,
+			actionsJSON,
+			issue.ID,
+		); err != nil {
 			return fmt.Errorf("update readiness for %s: %w", issue.ID, err)
 		}
 	}
@@ -1600,8 +1696,25 @@ func (e *SQLiteExporter) GetExportedIssues() []ExportIssue {
 		if exp.BlockedByIDs == nil {
 			exp.BlockedByIDs = blockedByIDs[issue.ID]
 		}
-		// Active non-template/non-pinned ETA & operational risk parity with issue_overview_mv (P16B-7).
-		if isActiveCounterpart(issue.ID) && !issue.IsTemplate && !issue.Pinned && issue.Status != model.StatusPinned {
+		// Active non-template/non-pinned/non-ephemeral ETA, operational risk, readiness & actions parity (P16B-7, W41-1).
+		isWithheld := issue.IsTemplate || issue.Pinned || issue.Status == model.StatusPinned || issue.Ephemeral
+		if e.readiness != nil {
+			historical, claimsProven := e.exportActionGates()
+			exp.DependencyState = string(e.readiness.DependencyState(issue.ID))
+			exp.IsActionable = e.readiness.Ready(issue.ID, e.readinessAt)
+			exp.NotReady = isActiveCounterpart(issue.ID) && !isWithheld && e.readiness.IsNotReady(issue.ID)
+			exp.IsClaimable = !historical && claimsProven && isActiveCounterpart(issue.ID) && !isWithheld && e.readiness.Claimable(issue.ID, e.readinessAt)
+			if !historical && issue.Origin != nil {
+				acts := issue.Actions(exp.IsClaimable)
+				if !claimsProven {
+					acts.Claim = nil
+				}
+				if acts.Claim != nil || acts.Show != nil {
+					exp.Actions = &acts
+				}
+			}
+		}
+		if isActiveCounterpart(issue.ID) && !isWithheld {
 			if etaCtx != nil {
 				est := etaCtx.EstimateForIssue(*issue, 1)
 				if !est.ETADate.IsZero() && est.EstimatedDays > 0 {
