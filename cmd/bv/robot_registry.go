@@ -1275,7 +1275,35 @@ func registerPhaseOneRobotHandlers(registry *RobotRegistry, cfg phaseOneRobotHan
 	})
 }
 
-func annotatePlanItemsWithActions(plan *analysis.ExecutionPlan, graphIssues []model.Issue, claimsProven bool) {
+func isActiveNotReady(iss model.Issue, readiness *model.ReadinessIndex) bool {
+	return !iss.Status.IsClosed() &&
+		!iss.Status.IsTombstone() &&
+		!iss.IsTemplate &&
+		!iss.Pinned &&
+		iss.Status != model.StatusPinned &&
+		!iss.Ephemeral &&
+		readiness != nil &&
+		readiness.IsNotReady(iss.ID)
+}
+
+func annotateIssueReadinessAndActions(iss model.Issue, readiness *model.ReadinessIndex, ctx RobotContext, now time.Time) (claimable, notReady bool, actions *model.IssueActions) {
+	historical := ctx.AsOf != "" || ctx.AsOfCommit != ""
+	isClosed := iss.Status.IsClosed() || iss.Status.IsTombstone()
+	notReady = isActiveNotReady(iss, readiness)
+	claimable = !historical && ctx.claimsProven() && !isClosed && readiness != nil && readiness.Claimable(iss.ID, now)
+	if !historical && iss.Origin != nil {
+		acts := iss.Actions(claimable)
+		if !ctx.claimsProven() {
+			acts.Claim = nil
+		}
+		if acts.Claim != nil || acts.Show != nil {
+			actions = &acts
+		}
+	}
+	return claimable, notReady, actions
+}
+
+func annotatePlanItemsWithActions(plan *analysis.ExecutionPlan, graphIssues []model.Issue, claimsProven bool, historical bool) {
 	if plan == nil {
 		return
 	}
@@ -1288,6 +1316,11 @@ func annotatePlanItemsWithActions(plan *analysis.ExecutionPlan, graphIssues []mo
 			item := &plan.Tracks[ti].Items[ii]
 			iss, ok := issueByID[item.ID]
 			if !ok {
+				continue
+			}
+			if historical {
+				item.Claimable = false
+				item.Actions = nil
 				continue
 			}
 			if !claimsProven {
@@ -1454,7 +1487,7 @@ func registerPhaseTwoRobotHandlers(registry *RobotRegistry, cfg phaseTwoRobotHan
 
 			notReadyLabels := resolveNotReadyLabels(phaseThreeRobotHandlerConfig{NotReadyLabels: cfg.NotReadyLabels})
 			plan := analyzer.GetExecutionPlanWithOptions(notReadyLabels)
-			annotatePlanItemsWithActions(&plan, graphIssues, ctx.claimsProven())
+			annotatePlanItemsWithActions(&plan, graphIssues, ctx.claimsProven(), ctx.AsOf != "" || ctx.AsOfCommit != "")
 			if cfg.RobotMaxResults != nil && *cfg.RobotMaxResults > 0 {
 				capExecutionPlanTracks(&plan, *cfg.RobotMaxResults)
 			}
@@ -4075,8 +4108,12 @@ func handleRobotTriage(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) error
 	// W37-1: Merge full proactive + saved-baseline drift alerts into --robot-triage
 	// (matching data/triage.json, agent-brief/triage.json, --robot-alerts, and TUI Alerts).
 	driftCtx := ctx
-	if nrLabels := resolveNotReadyLabels(cfg); len(nrLabels) > 0 && driftCtx.Readiness != nil {
-		driftCtx.Readiness = driftCtx.Readiness.WithNotReadyLabels(nrLabels)
+	if nrLabels := resolveNotReadyLabels(cfg); len(nrLabels) > 0 {
+		r := driftCtx.Readiness
+		if r == nil {
+			r = model.NewReadinessIndex(ctx.GraphIssues())
+		}
+		driftCtx.Readiness = r.WithNotReadyLabels(nrLabels)
 	}
 	attachDriftAlertsToTriage(&triage, driftCtx, nil, nil, ctx.GraphIssues(), forceFull)
 
@@ -7555,25 +7592,12 @@ func handleRobotWhatIf(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) error
 	for _, iss := range graphIssues {
 		issueByID[iss.ID] = iss
 	}
-	historical := ctx.AsOf != "" || ctx.AsOfCommit != ""
 	annotateWhatIfAction := func(id string) (claimable, notReady bool, actions *model.IssueActions) {
 		iss, ok := issueByID[id]
 		if !ok {
 			return false, false, nil
 		}
-		isClosed := iss.Status.IsClosed() || iss.Status.IsTombstone()
-		notReady = !isClosed && readiness.IsNotReady(id)
-		claimable = !historical && ctx.claimsProven() && !isClosed && readiness.Claimable(id, now)
-		if !historical && iss.Origin != nil {
-			acts := iss.Actions(claimable)
-			if !ctx.claimsProven() {
-				acts.Claim = nil
-			}
-			if acts.Claim != nil || acts.Show != nil {
-				actions = &acts
-			}
-		}
-		return claimable, notReady, actions
+		return annotateIssueReadinessAndActions(iss, readiness, ctx, now)
 	}
 
 	// Preserve the exact single-ID JSON contract; emit batch_result when simulating multiple IDs (W31-2).

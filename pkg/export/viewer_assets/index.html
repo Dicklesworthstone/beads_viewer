@@ -4671,12 +4671,12 @@
                       <span class="font-medium text-gray-900 dark:text-gray-100 truncate" x-text="bead.title"></span>
                     </div>
                     <div class="flex flex-wrap items-center gap-2 shrink-0 max-w-full text-[11px] text-gray-500 dark:text-gray-400 font-mono">
-                      <span x-show="bead.risk_score >= 0.5"
+                      <span x-show="Number.isFinite(Number(bead.risk_score)) && Number(bead.risk_score) >= 0.5"
                             class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-rose-100 dark:bg-rose-900/40 text-rose-700 dark:text-rose-300"
-                            x-text="'⚠' + Math.round(Number(bead.risk_score) * 100) + '%'"></span>
-                      <span x-show="bead.eta_days > 0"
+                            x-text="Number.isFinite(Number(bead.risk_score)) ? ('⚠' + Math.round(Number(bead.risk_score) * 100) + '%') : ''"></span>
+                      <span x-show="Number.isFinite(Number(bead.eta_days)) && Number(bead.eta_days) > 0"
                             class="text-indigo-700 dark:text-indigo-300"
-                            x-text="'~' + Number(bead.eta_days).toFixed(1) + 'd'"></span>
+                            x-text="Number.isFinite(Number(bead.eta_days)) ? ('~' + Number(bead.eta_days).toFixed(1) + 'd') : ''"></span>
                       <span x-text="'P' + bead.priority"></span>
                       <span x-show="bead.estimated_minutes > 0" class="text-teal-700 dark:text-teal-300" x-text="formatEstimatedMinutes(bead.estimated_minutes)"></span>
                       <span x-show="bead.assignee" class="font-sans text-gray-600 dark:text-gray-300" x-text="bead.assignee"></span>

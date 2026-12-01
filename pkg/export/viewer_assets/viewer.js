@@ -9051,13 +9051,14 @@ function beadsApp() {
     getTriageSourceAuthority() {
       return this.triageData?.source_authority ??
         this.triageData?.triage?.source_authority ??
+        this.driftData?.source_authority ??
         this.meta?.source_authority ??
         null;
     },
 
     hasProvisionalSourceAuthority() {
       const sa = this.getTriageSourceAuthority();
-      return Boolean(sa && sa.claim_safe === false);
+      return Boolean(sa && sa.claim_safe !== true);
     },
 
     getTriageQuickWins() {
@@ -9136,12 +9137,14 @@ function beadsApp() {
         const actionCommand = typeof raw.action_command === 'string' ? raw.action_command.trim() : '';
         const actionObj = raw.action && typeof raw.action === 'object' ? raw.action : null;
         const delta = raw.delta ?? null;
-        const key = `${severity}\0${type}\0${message}`;
+        const key = `${severity}\0${type.toLowerCase()}\0${message}`;
         if (seenByKey.has(key)) {
           const existing = seenByKey.get(key);
           if (!existing.suggested_action && suggestedAction) existing.suggested_action = suggestedAction;
           if (!existing.action_command && actionCommand) {
             existing.action_command = actionCommand;
+            if (actionObj) existing.action = actionObj;
+          } else if (!existing.action && actionObj) {
             existing.action = actionObj;
           }
           if (existing.delta === null && delta !== null) existing.delta = delta;
@@ -9484,7 +9487,7 @@ function beadsApp() {
       if (!raw) return '';
       const t = String(al.type || '').toLowerCase();
       if (t === 'stale_issue' || t === 'abandoned_claim') {
-        const isWorkspace = this.meta?.source_kind === 'workspace' || this.triageData?.source_kind === 'workspace';
+        const isWorkspace = this.meta?.source_kind === 'workspace' || this.triageData?.source_kind === 'workspace' || this.driftData?.source_kind === 'workspace';
         if (isWorkspace) {
           const hasWd = Boolean(al.action && typeof al.action.working_directory === 'string' && al.action.working_directory.trim());
           if (!hasWd && !/^cd\s+--\s+/.test(raw)) return '';
@@ -9730,6 +9733,8 @@ function beadsApp() {
         this.meta?.as_of_commit ||
         this.triageData?.as_of ||
         this.triageData?.as_of_commit ||
+        this.driftData?.as_of ||
+        this.driftData?.as_of_commit ||
         this.timeTravelActive
       );
     },
@@ -9742,7 +9747,7 @@ function beadsApp() {
       if (!this.canEmitRoutedMutationCommand()) return '';
       const trimmed = typeof cmd === 'string' ? cmd.trim() : '';
       if (!trimmed) return '';
-      const isWorkspace = this.meta?.source_kind === 'workspace' || this.triageData?.source_kind === 'workspace';
+      const isWorkspace = this.meta?.source_kind === 'workspace' || this.triageData?.source_kind === 'workspace' || this.driftData?.source_kind === 'workspace';
       if (isWorkspace) {
         const hasWorkDir = Boolean(actionObj && typeof actionObj.working_directory === 'string' && actionObj.working_directory.trim());
         if (!hasWorkDir && !/^cd\s+--\s+/.test(trimmed)) return '';

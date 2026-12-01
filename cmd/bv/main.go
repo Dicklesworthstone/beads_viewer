@@ -5424,7 +5424,7 @@ func main() {
 			if agentAn != nil {
 				planNotReady := resolveNotReadyLabels(phaseThreeRobotHandlerConfig{NotReadyLabels: robotNotReadyLabels})
 				plan := agentAn.GetExecutionPlanWithOptions(planNotReady)
-				annotatePlanItemsWithActions(&plan, agentExportCtx.GraphIssues(), agentExportCtx.claimsProven())
+				annotatePlanItemsWithActions(&plan, agentExportCtx.GraphIssues(), agentExportCtx.claimsProven(), agentExportCtx.AsOf != "" || agentExportCtx.AsOfCommit != "")
 				if *robotMaxResults > 0 {
 					capExecutionPlanTracks(&plan, *robotMaxResults)
 				}
@@ -15098,7 +15098,6 @@ func buildExportSprintsPayload(ctx RobotContext, workDir string, exportIssues []
 	capStatsResolved := stats != nil && (!(scopeFiltered || len(exportIssues) < len(velocityIssues)) ||
 		stats.NodeCount >= countUniqueIssueIDs(graphIssues))
 
-	historical := ctx.AsOf != "" || ctx.AsOfCommit != ""
 	entries := make([]exportSprintEntry, 0, len(sprints))
 	activeSprintID := ""
 	var sprintETACtx *analysis.ETAContext
@@ -15123,22 +15122,11 @@ func buildExportSprintsPayload(ctx RobotContext, workDir string, exportIssues []
 			scopedBeadIDs = append(scopedBeadIDs, id)
 			sprintIssues = append(sprintIssues, iss)
 			isClosed := iss.Status.IsClosed() || iss.Status.IsTombstone()
-			if !isClosed && !iss.IsTemplate && !iss.Pinned && iss.Status != model.StatusPinned {
+			if !isClosed && !iss.IsTemplate && !iss.Pinned && iss.Status != model.StatusPinned && !iss.Ephemeral {
 				openSprintIssues = append(openSprintIssues, iss)
 			}
 			isBlocked := !isClosed && (iss.Status == model.StatusBlocked || len(readiness.Blockers(iss.ID)) > 0)
-			isNotReady := !isClosed && readiness.IsNotReady(iss.ID)
-			isClaimable := !historical && ctx.claimsProven() && !isClosed && readiness.Claimable(iss.ID, now)
-			var beadActions *model.IssueActions
-			if !historical && iss.Origin != nil {
-				acts := iss.Actions(isClaimable)
-				if !ctx.claimsProven() {
-					acts.Claim = nil
-				}
-				if acts.Claim != nil || acts.Show != nil {
-					beadActions = &acts
-				}
-			}
+			isClaimable, isNotReady, beadActions := annotateIssueReadinessAndActions(iss, readiness, ctx, now)
 			beads = append(beads, exportSprintBead{
 				ID:               iss.ID,
 				Title:            iss.Title,
@@ -15219,7 +15207,7 @@ func buildExportSprintsPayload(ctx RobotContext, workDir string, exportIssues []
 				}
 				for j := range beads {
 					iss, ok := issueByID[beads[j].ID]
-					if !ok || iss.Status.IsClosed() || iss.Status.IsTombstone() || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned {
+					if !ok || iss.Status.IsClosed() || iss.Status.IsTombstone() || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned || iss.Ephemeral {
 						continue
 					}
 					if est := sprintETACtx.EstimateForIssue(iss, 1); !est.ETADate.IsZero() && est.EstimatedDays > 0 {

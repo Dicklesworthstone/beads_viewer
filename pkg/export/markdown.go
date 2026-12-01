@@ -306,7 +306,7 @@ func (m *reportMetricsAccessor) hasKey(key string) bool {
 }
 
 func isDecisionIneligibleIssue(iss model.Issue) bool {
-	return isClosedLikeStatus(iss.Status) || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned
+	return isClosedLikeStatus(iss.Status) || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned || iss.Ephemeral
 }
 
 func newReportMetricsAccessor(opts ReportOptions, issueSlices ...[]model.Issue) *reportMetricsAccessor {
@@ -1947,7 +1947,7 @@ func writeMarkdownDecisionIntel(sb *strings.Builder, di *reportDecisionIntel) {
 			if hasPrioCmd {
 				cmdCell := "-"
 				if strings.TrimSpace(ph.ActionCommand) != "" {
-					cmdCell = "`" + escapeTableCodeSpan(ph.ActionCommand) + "`"
+					cmdCell = formatTableCodeSpan(ph.ActionCommand)
 				}
 				sb.WriteString(fmt.Sprintf("| `%s` | %s P%d → P%d | %.0f%% | %s | %s |\n",
 					escapeTableCodeSpan(ph.IssueID), arrow, ph.CurrentPriority, ph.SuggestedPriority, ph.Confidence*100, escapeTableText(reason), cmdCell))
@@ -1976,7 +1976,7 @@ func writeMarkdownDecisionIntel(sb *strings.Builder, di *reportDecisionIntel) {
 			if hasCycleCmd {
 				cmdCell := "-"
 				if strings.TrimSpace(cb.ActionCommand) != "" {
-					cmdCell = "`" + escapeTableCodeSpan(cb.ActionCommand) + "`"
+					cmdCell = formatTableCodeSpan(cb.ActionCommand)
 				}
 				sb.WriteString(fmt.Sprintf("| `%s` → `%s` | %d | %d | %s | %s |\n",
 					escapeTableCodeSpan(cb.EdgeFrom), escapeTableCodeSpan(cb.EdgeTo), cb.Impact, cb.Collateral, escapeTableText(cb.Rationale), cmdCell))
@@ -2053,7 +2053,7 @@ func writeMarkdownDecisionIntel(sb *strings.Builder, di *reportDecisionIntel) {
 			if hasSugCmd {
 				cmdCell := "-"
 				if strings.TrimSpace(sug.ActionCommand) != "" {
-					cmdCell = "`" + escapeTableCodeSpan(sug.ActionCommand) + "`"
+					cmdCell = formatTableCodeSpan(sug.ActionCommand)
 				}
 				sb.WriteString(fmt.Sprintf("| %s | %s | %.0f%% | %s | %s |\n",
 					escapeTableText(string(sug.Type)), target, sug.Confidence*100, escapeTableText(sug.Summary), cmdCell))
@@ -4139,6 +4139,35 @@ func escapeTableCodeSpan(s string) string {
 	return strings.ReplaceAll(escapeTableText(s), "`", "'")
 }
 
+// formatTableCodeSpan formats s as a CommonMark §6.1 inline code span inside a
+// GFM Markdown table cell without mutating literal backticks into single quotes
+// (preserving POSIX single-quoted shell commands verbatim, A37-P1-1).
+func formatTableCodeSpan(s string) string {
+	escaped := escapeTableText(s)
+	maxRun := 0
+	curRun := 0
+	for i := 0; i < len(escaped); i++ {
+		if escaped[i] == '`' {
+			curRun++
+			if curRun > maxRun {
+				maxRun = curRun
+			}
+		} else {
+			curRun = 0
+		}
+	}
+	delim := strings.Repeat("`", maxRun+1)
+	if escaped == "" {
+		return delim + delim
+	}
+	needsPad := escaped[0] == '`' || escaped[len(escaped)-1] == '`' ||
+		(escaped[0] == ' ' && escaped[len(escaped)-1] == ' ' && strings.TrimSpace(escaped) != "")
+	if needsPad {
+		return delim + " " + escaped + " " + delim
+	}
+	return delim + escaped + delim
+}
+
 // DefaultPriorityBriefConfig returns sensible defaults for the priority brief
 func DefaultPriorityBriefConfig() PriorityBriefConfig {
 	return PriorityBriefConfig{
@@ -4532,7 +4561,7 @@ func GeneratePriorityBriefFromTriageJSON(triageJSON []byte, config PriorityBrief
 			if hasActionCmd {
 				cmdCell := "-"
 				if strings.TrimSpace(pr.ActionCommand) != "" {
-					cmdCell = "`" + escapeTableCodeSpan(pr.ActionCommand) + "`"
+					cmdCell = formatTableCodeSpan(pr.ActionCommand)
 				}
 				sb.WriteString(fmt.Sprintf("| **%s** %s | %s P%d→P%d | %.0f%% | %s | %s |\n",
 					escapeTableText(pr.IssueID),
@@ -4722,7 +4751,7 @@ func GeneratePriorityBriefFromTriageJSON(triageJSON []byte, config PriorityBrief
 			if hasSugCmd {
 				cmdCell := "-"
 				if strings.TrimSpace(sug.ActionCommand) != "" {
-					cmdCell = "`" + escapeTableCodeSpan(sug.ActionCommand) + "`"
+					cmdCell = formatTableCodeSpan(sug.ActionCommand)
 				}
 				sb.WriteString(fmt.Sprintf("| %s | %s | %.0f%% | %s | %s |\n",
 					escapeTableText(string(sug.Type)),

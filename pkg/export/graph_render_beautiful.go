@@ -2867,13 +2867,17 @@ function checkStandaloneDep(fromId, toId) {
     }
     res.canAdd = true;
     const isSafeDepArg = (s) => typeof s === 'string' && s.length > 0 && !s.startsWith('-') && !/[\x00-\x1f\x7f-\x9f]/.test(s);
-    const allowCmd = !(DATA.source_authority && DATA.source_authority.claim_safe === false) &&
-        DATA.source_kind !== 'workspace' &&
-        !DATA.as_of && !DATA.as_of_commit;
+    const allowCmd = !isStandaloneMutationBlocked() && DATA.source_kind !== 'workspace';
     if (allowCmd && !res.crossRepo && isSafeDepArg(fromId) && isSafeDepArg(toId)) {
         res.command = resolveStandaloneTrackerCLI() + ' dep add ' + quoteStandaloneWord(fromId) + ' ' + quoteStandaloneWord(toId);
     }
     return res;
+}
+function isStandaloneMutationBlocked() {
+    if (DATA.as_of || DATA.as_of_commit) return true;
+    if (DATA.claims_proven === false) return true;
+    if (DATA.source_authority && DATA.source_authority.claim_safe !== true) return true;
+    return false;
 }
 function extractStandaloneTrackerCLIFromArgv(argv) {
     if (!Array.isArray(argv)) return '';
@@ -2947,8 +2951,7 @@ function resolveStandaloneTrackerCLI() {
 }
 function getStandalonePriorityActionCommand(node) {
     if (!node || typeof node !== 'object') return '';
-    if (DATA.as_of || DATA.as_of_commit) return '';
-    if (DATA.source_authority && DATA.source_authority.claim_safe === false) return '';
+    if (isStandaloneMutationBlocked()) return '';
     if (!isActiveNodeStatus(node.status)) return '';
     const raw = typeof node.priority_action_command === 'string' ? node.priority_action_command.trim() : '';
     if (!raw) return '';
@@ -2964,6 +2967,7 @@ function getStandaloneIssueActions(nodeOrId, issueStatus) {
     const isHistorical = Boolean(DATA.as_of || DATA.as_of_commit);
     if (isHistorical) return null;
     let found = (nodeObj && nodeObj.actions && typeof nodeObj.actions === 'object') ? nodeObj.actions : null;
+    let matchedRec = null;
     if (!found && DATA.triage) {
         const t = DATA.triage;
         const pools = [
@@ -2981,6 +2985,7 @@ function getStandaloneIssueActions(nodeOrId, issueStatus) {
                 const rec = pools[p][i];
                 if (rec && rec.id === issueId && rec.actions) {
                     found = rec.actions;
+                    matchedRec = rec;
                     break;
                 }
             }
@@ -2990,8 +2995,10 @@ function getStandaloneIssueActions(nodeOrId, issueStatus) {
     const isWorkspace = DATA.source_kind === 'workspace';
     const hasRoute = (shell, actionObj) => !isWorkspace || Boolean(actionObj && typeof actionObj.working_directory === 'string' && actionObj.working_directory.trim()) || /^cd\s+--\s+/.test(shell);
     const effectiveStatus = issueStatus || (nodeObj && nodeObj.status) || '';
-    const statusOkForClaim = (!effectiveStatus || isActiveNodeStatus(effectiveStatus)) && !(nodeObj && nodeObj.not_ready);
-    const allowMut = statusOkForClaim && !(DATA.source_authority && DATA.source_authority.claim_safe === false);
+    const statusOkForClaim = (!effectiveStatus || isActiveNodeStatus(effectiveStatus)) &&
+        !(nodeObj && (nodeObj.not_ready || nodeObj.is_claimable === false)) &&
+        !(matchedRec && (matchedRec.not_ready || matchedRec.claimable === false));
+    const allowMut = statusOkForClaim && !isStandaloneMutationBlocked();
     const rawClaim = allowMut && found.claim && typeof found.claim.shell === 'string' ? found.claim.shell.trim() : '';
     const claimShell = rawClaim && hasRoute(rawClaim, found.claim) ? rawClaim : '';
     const rawShow = found.show && typeof found.show.shell === 'string' ? found.show.shell.trim() : '';
@@ -3322,9 +3329,7 @@ function checkStandaloneDepRemoval(fromIdRaw, toIdRaw) {
     res.newlyUnblocked = newly;
 
     const isSafeDepArg = (s) => typeof s === 'string' && s.length > 0 && !s.startsWith('-') && !/[\x00-\x1f\x7f-\x9f]/.test(s);
-    const allowCmd = !(DATA.source_authority && DATA.source_authority.claim_safe === false) &&
-        DATA.source_kind !== 'workspace' &&
-        !DATA.as_of && !DATA.as_of_commit;
+    const allowCmd = !isStandaloneMutationBlocked() && DATA.source_kind !== 'workspace';
     if (allowCmd && !res.crossRepo && isSafeDepArg(fromId) && isSafeDepArg(toId)) {
         res.command = resolveStandaloneTrackerCLI() + ' dep remove ' + quoteStandaloneWord(fromId) + ' ' + quoteStandaloneWord(toId);
     }

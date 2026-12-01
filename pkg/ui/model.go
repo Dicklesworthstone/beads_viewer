@@ -7289,9 +7289,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			_ = m.board.SelectIssueByID(boardSelectedID)
 		}
 		m.syncListWhatIfBatch()
-		if m.sortMode == SortRisk || hadRiskCache {
-			m.updateListDelegate()
-		}
+		m.updateListDelegate()
 
 		// If the tree view is active or already built, rebuild it from the new snapshot
 		// while preserving user state (selection + persisted expand/collapse) and repo scope (bv-6n4c).
@@ -11748,7 +11746,11 @@ func (m *Model) copyIssueTrackerCommandCmd(issueID string, preferPriority bool) 
 		m.statusIsError = false
 		return nil
 	}
-	if !m.sessionCommandsWritable() || m.hasReadOnlyIssueOrigin(issueID) {
+	isHistoricalOrStale := m.timeTravelMode ||
+		strings.TrimSpace(m.asOfRevision) != "" ||
+		strings.TrimSpace(m.sourceStaleReason) != "" ||
+		isHistoricalGitBeadsPath(m.beadsPath)
+	if isHistoricalOrStale {
 		m.statusMsg = "Read-only/historical snapshot: tracker commands disabled"
 		m.statusIsError = false
 		return nil
@@ -11759,7 +11761,16 @@ func (m *Model) copyIssueTrackerCommandCmd(issueID string, preferPriority bool) 
 		m.statusIsError = false
 		return nil
 	}
+	if iss.Origin != nil && strings.Contains(strings.ToLower(iss.Origin.ReadOnlyReason), "historical") {
+		m.statusMsg = "Read-only/historical snapshot: tracker commands disabled"
+		m.statusIsError = false
+		return nil
+	}
+	canMutate := m.sessionCommandsWritable() && !m.hasReadOnlyIssueOrigin(issueID)
 	tryPriority := func() tea.Cmd {
+		if !canMutate {
+			return nil
+		}
 		if hint := m.activeScopePriorityHints()[issueID]; hint != nil && hint.SuggestedPriority != hint.CurrentPriority {
 			if cmd, _ := iss.MutationAction(model.MutationSetPriority, nil, strconv.Itoa(hint.SuggestedPriority)); cmd != nil &&
 				(!m.workspaceMode || strings.TrimSpace(cmd.WorkingDirectory) != "") {
@@ -11769,9 +11780,12 @@ func (m *Model) copyIssueTrackerCommandCmd(issueID string, preferPriority bool) 
 		return nil
 	}
 	readiness := m.exportReadiness()
-	claimable := readiness != nil && readiness.Claimable(issueID, m.analysisReferenceTime())
+	claimable := canMutate && readiness != nil && readiness.Claimable(issueID, m.analysisReferenceTime())
 	actions := iss.Actions(claimable)
 	tryClaim := func() tea.Cmd {
+		if !canMutate {
+			return nil
+		}
 		if actions.Claim != nil && (!m.workspaceMode || strings.TrimSpace(actions.Claim.WorkingDirectory) != "") {
 			return m.copyTextToClipboardCmd(actions.Claim.Shell, "📋 Copied: "+actions.Claim.Shell)
 		}

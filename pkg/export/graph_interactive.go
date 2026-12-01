@@ -903,7 +903,8 @@ func GenerateInteractiveGraphHTML(opts InteractiveGraphOptions) (string, error) 
 			node.PageRankRank = 0
 			node.BetweennessRank = 0
 		} else {
-			if etaCtx != nil && !iss.IsTemplate && !iss.Pinned && iss.Status != model.StatusPinned {
+			eligibleForIntel := !iss.IsTemplate && !iss.Pinned && iss.Status != model.StatusPinned && !iss.Ephemeral
+			if etaCtx != nil && eligibleForIntel {
 				est := etaCtx.EstimateForIssue(iss, 1)
 				if !est.ETADate.IsZero() && est.EstimatedDays > 0 {
 					days := est.EstimatedDays
@@ -913,23 +914,25 @@ func GenerateInteractiveGraphHTML(opts InteractiveGraphOptions) (string, error) 
 					node.ETAConfidence = &conf
 				}
 			}
-			if !iss.IsTemplate && !iss.Pinned && iss.Status != model.StatusPinned {
+			if eligibleForIntel {
 				if sig, ok := riskSignals[iss.ID]; ok {
 					node.RiskScore = sig.CompositeRisk
 					node.RiskExplanation = sig.Explanation
 				}
 			}
-			if hint, ok := priorityHints[iss.ID]; ok && hint.SuggestedPriority != iss.Priority {
-				sug := hint.SuggestedPriority
-				node.SuggestedPriority = &sug
-				node.PriorityDirection = hint.Direction
-				if len(hint.Reasoning) > 0 {
-					node.PriorityReason = hint.Reasoning[0]
-				}
-				if !isHistoricalExport && claimsProven {
-					if cmd, _ := iss.MutationAction(model.MutationSetPriority, nil, strconv.Itoa(hint.SuggestedPriority)); cmd != nil {
-						node.PriorityAction = cmd
-						node.PriorityActionCommand = cmd.Shell
+			if eligibleForIntel {
+				if hint, ok := priorityHints[iss.ID]; ok && hint.SuggestedPriority != iss.Priority {
+					sug := hint.SuggestedPriority
+					node.SuggestedPriority = &sug
+					node.PriorityDirection = hint.Direction
+					if len(hint.Reasoning) > 0 {
+						node.PriorityReason = hint.Reasoning[0]
+					}
+					if !isHistoricalExport && claimsProven {
+						if cmd, _ := iss.MutationAction(model.MutationSetPriority, nil, strconv.Itoa(hint.SuggestedPriority)); cmd != nil {
+							node.PriorityAction = cmd
+							node.PriorityActionCommand = cmd.Shell
+						}
 					}
 				}
 			}
@@ -1102,10 +1105,55 @@ func GenerateInteractiveGraphHTML(opts InteractiveGraphOptions) (string, error) 
 	for key, value := range opts.RobotEnvelope {
 		graphData[key] = value
 	}
+	if opts.RobotEnvelope != nil && !claimsProven {
+		graphData["claims_proven"] = false
+	}
 
-	// Add triage data if available
+	// Add triage data if available (scrubbing claims/actions on unproven or historical exports, B37-P1-2)
 	if opts.Triage != nil {
-		graphData["triage"] = opts.Triage
+		if isHistoricalExport || !claimsProven {
+			triageCopy := *opts.Triage
+			suppressExportGroupedClaims(&triageCopy)
+			if isHistoricalExport {
+				triageCopy.Commands.ShowTop = ""
+				clearShow := func(recs []analysis.Recommendation) []analysis.Recommendation {
+					if recs == nil {
+						return nil
+					}
+					out := append([]analysis.Recommendation(nil), recs...)
+					for i := range out {
+						out[i].Actions.Show = nil
+						out[i].Actions.UnavailableReason = "historical snapshot is read-only"
+					}
+					return out
+				}
+				triageCopy.Recommendations = clearShow(triageCopy.Recommendations)
+				for i := range triageCopy.RecommendationsByTrack {
+					triageCopy.RecommendationsByTrack[i].Recommendations = clearShow(triageCopy.RecommendationsByTrack[i].Recommendations)
+				}
+				for i := range triageCopy.RecommendationsByLabel {
+					triageCopy.RecommendationsByLabel[i].Recommendations = clearShow(triageCopy.RecommendationsByLabel[i].Recommendations)
+				}
+			}
+			if len(triageCopy.Alerts) > 0 {
+				clonedAlerts := append([]analysis.Alert(nil), triageCopy.Alerts...)
+				for i := range clonedAlerts {
+					if isHistoricalExport {
+						clonedAlerts[i].Action = nil
+						clonedAlerts[i].ActionCommand = ""
+						clonedAlerts[i].ActionUnavailableReason = "historical snapshot is read-only"
+					} else if clonedAlerts[i].Type != "stale_issue" && clonedAlerts[i].Type != "abandoned_claim" {
+						clonedAlerts[i].Action = nil
+						clonedAlerts[i].ActionCommand = ""
+						clonedAlerts[i].ActionUnavailableReason = "source authority is incomplete or stale"
+					}
+				}
+				triageCopy.Alerts = clonedAlerts
+			}
+			graphData["triage"] = &triageCopy
+		} else {
+			graphData["triage"] = opts.Triage
+		}
 	}
 
 	// Add history stats if available
