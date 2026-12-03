@@ -162,6 +162,7 @@ type Recommendation struct {
 	// top_picks (e.g. recommendations[3:10]) can filter on it instead of
 	// parsing the reasons text.
 	Claimable bool               `json:"claimable"`
+	NotReady  bool               `json:"not_ready,omitempty"`
 	Actions   model.IssueActions `json:"actions"`
 
 	// withheld tracks non-claimable metadata parking (Pinned/Ephemeral/IsTemplate
@@ -750,13 +751,18 @@ func ComputeTriageFromAnalyzer(analyzer *Analyzer, stats *GraphStats, issues []m
 		allRecommendations = selectedRecommendations
 
 		claimableIDs = make(map[string]bool, len(allRecommendations))
+		groupedReadiness := analyzer.Readiness()
 		for i := range allRecommendations {
 			issue := analyzer.getIssue(allRecommendations[i].ID)
 			if isWithheldIssue(issue) {
 				allRecommendations[i].withheld = true
 			}
-			claimable := analyzer.Readiness().Claimable(allRecommendations[i].ID, now) && isClaimableRecommendation(allRecommendations[i], now, opts.NotReadyLabels, parentsWithOpenChildren)
+			claimable := groupedReadiness.Claimable(allRecommendations[i].ID, now) && isClaimableRecommendation(allRecommendations[i], now, opts.NotReadyLabels, parentsWithOpenChildren)
 			allRecommendations[i].Claimable = claimable
+			allRecommendations[i].NotReady = issue != nil &&
+				!isClosedLikeStatus(issue.Status) &&
+				!isWithheldIssue(issue) &&
+				((groupedReadiness != nil && groupedReadiness.IsNotReady(issue.ID)) || hasAnyLabel(issue.Labels, opts.NotReadyLabels))
 			if !claimable {
 				allRecommendations[i].withheld = true
 			}
@@ -840,8 +846,11 @@ func ComputeTriageFromAnalyzer(analyzer *Analyzer, stats *GraphStats, issues []m
 					Reasons:     reasons.All,
 					UnblocksIDs: unblocks,
 					Claimable:   claimable,
-					Actions:     issue.Actions(claimable),
-					withheld:    !claimable || isWithheldIssue(issue),
+					NotReady: !isClosedLikeStatus(issue.Status) &&
+						!isWithheldIssue(issue) &&
+						((readiness != nil && readiness.IsNotReady(issue.ID)) || hasAnyLabel(issue.Labels, opts.NotReadyLabels)),
+					Actions:  issue.Actions(claimable),
+					withheld: !claimable || isWithheldIssue(issue),
 				}
 				if len(blockedBy) > 0 {
 					rec.BlockedBy = blockedBy
@@ -906,6 +915,30 @@ func ComputeTriageFromAnalyzer(analyzer *Analyzer, stats *GraphStats, issues []m
 		}
 	}
 
+	crossRepoFlow := ComputeCrossRepoFlow(candidateIssues, opts.CandidateIDs)
+	if crossRepoFlow != nil && len(crossRepoFlow.TopHandoffBlockers) > 0 {
+		triageReadiness := analyzer.Readiness()
+		if len(opts.NotReadyLabels) > 0 && triageReadiness != nil {
+			triageReadiness = triageReadiness.WithNotReadyLabels(opts.NotReadyLabels)
+		}
+		for i := range crossRepoFlow.TopHandoffBlockers {
+			hb := &crossRepoFlow.TopHandoffBlockers[i]
+			iss, ok := analyzer.issueMap[hb.IssueID]
+			if !ok {
+				continue
+			}
+			isClosed := iss.Status.IsClosed() || iss.Status.IsTombstone()
+			hb.NotReady = !isClosed && !iss.IsTemplate && !iss.Pinned && iss.Status != model.StatusPinned && !iss.Ephemeral && triageReadiness != nil && triageReadiness.IsNotReady(iss.ID)
+			hb.Claimable = !isClosed && triageReadiness != nil && triageReadiness.Claimable(iss.ID, now)
+			if iss.Origin != nil {
+				acts := iss.Actions(hb.Claimable)
+				if acts.Claim != nil || acts.Show != nil {
+					hb.Actions = &acts
+				}
+			}
+		}
+	}
+
 	return TriageResult{
 		Meta: TriageMeta{
 			Version:       "1.0.0",
@@ -938,7 +971,7 @@ func ComputeTriageFromAnalyzer(analyzer *Analyzer, stats *GraphStats, issues []m
 			Graph:         buildScopedGraphHealth(stats, analyzer),
 			Velocity:      projectVelocity,
 			Staleness:     staleness,
-			CrossRepoFlow: ComputeCrossRepoFlow(candidateIssues, opts.CandidateIDs),
+			CrossRepoFlow: crossRepoFlow,
 		},
 		Alerts:   alerts,
 		Commands: buildCommands(analyzer.issueMap[topID].Actions(topID != "")),

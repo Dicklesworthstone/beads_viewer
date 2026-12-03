@@ -1353,3 +1353,188 @@ func TestWave40_StandaloneGraphNodeActionsPriorityAndNotReady(t *testing.T) {
 		t.Fatalf("A36-P2-11 RobotEnvelope omitting source_authority must fail closed, got %+v", missingAuthNodes["OK-1"])
 	}
 }
+
+func TestPass37AndWave41_StandaloneCycleBreaksAndGuards(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	mkOrigin := func(localID, wd string) *model.IssueOrigin {
+		return &model.IssueOrigin{
+			Tracker:          "br",
+			Database:         filepath.Join(wd, ".beads", "beads.db"),
+			Executable:       "/usr/local/bin/br",
+			WorkingDirectory: wd,
+			TrackerDirectory: filepath.Join(wd, ".beads"),
+			LocalID:          localID,
+			SupportsClaim:    true,
+		}
+	}
+
+	// Graph with a same-repo cycle (api-1 <-> api-2), a cross-repo cycle (api-x <-> web-x), and an ephemeral issue.
+	issues := []model.Issue{
+		{
+			ID: "api-1", Title: "API cycle A", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeTask,
+			SourceRepo: "api", CreatedAt: now.Add(-24 * time.Hour), UpdatedAt: now, Origin: mkOrigin("1", "/ws/api"),
+			Dependencies: []*model.Dependency{{IssueID: "api-1", DependsOnID: "api-2", Type: model.DepBlocks}},
+		},
+		{
+			ID: "api-2", Title: "API cycle B", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeTask,
+			SourceRepo: "api", CreatedAt: now.Add(-24 * time.Hour), UpdatedAt: now, Origin: mkOrigin("2", "/ws/api"),
+			Dependencies: []*model.Dependency{{IssueID: "api-2", DependsOnID: "api-1", Type: model.DepBlocks}},
+		},
+		{
+			ID: "api-x", Title: "Cross API", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeTask,
+			SourceRepo: "api", CreatedAt: now.Add(-24 * time.Hour), UpdatedAt: now, Origin: mkOrigin("x", "/ws/api"),
+			Dependencies: []*model.Dependency{{IssueID: "api-x", DependsOnID: "web-x", Type: model.DepBlocks}},
+		},
+		{
+			ID: "web-x", Title: "Cross Web", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeTask,
+			SourceRepo: "web", CreatedAt: now.Add(-24 * time.Hour), UpdatedAt: now, Origin: mkOrigin("x", "/ws/web"),
+			Dependencies: []*model.Dependency{{IssueID: "web-x", DependsOnID: "api-x", Type: model.DepBlocks}},
+		},
+		{
+			ID: "EPH-1", Title: "Ephemeral", Status: model.StatusOpen, Priority: 4, IssueType: model.TypeTask,
+			Ephemeral: true, SourceRepo: "api", CreatedAt: now.Add(-24 * time.Hour), UpdatedAt: now, Origin: mkOrigin("e1", "/ws/api"),
+		},
+	}
+	an := analysis.NewAnalyzer(issues)
+	an.SetNow(now)
+	fullCfg := analysis.FullAnalysisConfig()
+	an.SetConfig(&fullCfg)
+	stats := an.Analyze()
+	triage := analysis.ComputeTriageFromAnalyzer(an, &stats, issues, analysis.TriageOptions{WaitForPhase2: true}, now)
+	triage.Alerts = append(triage.Alerts,
+		analysis.Alert{Type: "blocking_cascade", Severity: "warning", Message: "Cascade", ActionCommand: "br update --json --claim -- api-1"},
+		analysis.Alert{Type: "stale_issue", Severity: "info", Message: "Stale", ActionCommand: "br show --json -- api-1"},
+	)
+
+	extractGraphJSON := func(t *testing.T, opts InteractiveGraphOptions) map[string]any {
+		t.Helper()
+		outPath, err := GenerateInteractiveGraphHTML(opts)
+		if err != nil {
+			t.Fatalf("GenerateInteractiveGraphHTML: %v", err)
+		}
+		raw, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		const marker = "const DATA = "
+		idx := strings.Index(string(raw), marker)
+		if idx < 0 {
+			t.Fatalf("missing DATA marker")
+		}
+		rest := string(raw)[idx+len(marker):]
+		end := strings.Index(rest, ";\n")
+		if end < 0 {
+			t.Fatalf("missing DATA terminator")
+		}
+		var out map[string]any
+		if err := json.Unmarshal([]byte(rest[:end]), &out); err != nil {
+			t.Fatalf("unmarshal DATA: %v", err)
+		}
+		return out
+	}
+
+	// 1. Live export: same-repo workspace cycle edge gets verified routed action_command, cross-repo edge is withheld, ephemeral has no ETA/Risk/Priority.
+	liveData := extractGraphJSON(t, InteractiveGraphOptions{
+		Issues:        issues,
+		Stats:         &stats,
+		Triage:        &triage,
+		ExportedAt:    now,
+		Title:         "W41 Live Cycles",
+		Path:          filepath.Join(t.TempDir(), "live.html"),
+		RobotEnvelope: map[string]json.RawMessage{"source_kind": json.RawMessage(`"workspace"`), "source_authority": json.RawMessage(`{"state":"authoritative_sqlite","claim_safe":true}`)},
+	})
+	rawBreaks, _ := liveData["cycle_breaks"].([]any)
+	foundSameRepoCmd := false
+	for _, item := range rawBreaks {
+		m, _ := item.(map[string]any)
+		from, _ := m["from"].(string)
+		to, _ := m["to"].(string)
+		cmd, _ := m["action_command"].(string)
+		if (from == "api-1" && to == "api-2") || (from == "api-2" && to == "api-1") {
+			if strings.Contains(cmd, "cd --") && strings.Contains(cmd, "/ws/api") && strings.Contains(cmd, "dep") && strings.Contains(cmd, "remove") {
+				foundSameRepoCmd = true
+			}
+		}
+		if (from == "api-x" && to == "web-x") || (from == "web-x" && to == "api-x") {
+			if cmd != "" {
+				t.Fatalf("W41-3 cross-repo cycle edge %s->%s must withhold action_command, got %q", from, to, cmd)
+			}
+		}
+	}
+	if !foundSameRepoCmd {
+		t.Fatalf("W41-3 expected verified routed action_command on same-repo workspace cycle api-1<->api-2, got %+v", rawBreaks)
+	}
+	for _, rawNode := range liveData["nodes"].([]any) {
+		nm, _ := rawNode.(map[string]any)
+		if nm["id"] == "EPH-1" {
+			if nm["eta_days"] != nil || nm["risk_score"] != nil || nm["suggested_priority"] != nil {
+				t.Fatalf("A37-P1-3 Ephemeral node EPH-1 leaked intel fields: %+v", nm)
+			}
+		}
+	}
+
+	// 2. B37-P1-2: RobotEnvelope omitting source_authority sets claims_proven=false, scrubs triage mutating alerts & cycle_breaks action_command, keeps read-only stale_issue alert command.
+	missingAuthData := extractGraphJSON(t, InteractiveGraphOptions{
+		Issues:        issues,
+		Stats:         &stats,
+		Triage:        &triage,
+		ExportedAt:    now,
+		Title:         "B37 Missing Auth",
+		Path:          filepath.Join(t.TempDir(), "missing_auth.html"),
+		RobotEnvelope: map[string]json.RawMessage{"data_hash": json.RawMessage(`"abc"`)},
+	})
+	if missingAuthData["claims_proven"] != false {
+		t.Fatalf("B37-P1-2 expected claims_proven=false when RobotEnvelope omits source_authority, got %v", missingAuthData["claims_proven"])
+	}
+	for _, item := range missingAuthData["cycle_breaks"].([]any) {
+		m, _ := item.(map[string]any)
+		if cmd, _ := m["action_command"].(string); cmd != "" {
+			t.Fatalf("W41-3 unproven export leaked cycle_break action_command: %q", cmd)
+		}
+	}
+	triageMap, _ := missingAuthData["triage"].(map[string]any)
+	seenCascade, seenStale := false, false
+	for _, alRaw := range triageMap["alerts"].([]any) {
+		al, _ := alRaw.(map[string]any)
+		cmd, _ := al["action_command"].(string)
+		switch al["type"] {
+		case "blocking_cascade":
+			seenCascade = true
+			if cmd != "" {
+				t.Fatalf("B37-P1-2 unproven export leaked mutating blocking_cascade alert command: %+v", al)
+			}
+		case "stale_issue":
+			seenStale = true
+			if cmd == "" {
+				t.Fatalf("B37-P1-2 unproven live export should keep read-only stale_issue show command: %+v", al)
+			}
+		}
+	}
+	if !seenCascade || !seenStale {
+		t.Fatalf("B37-P1-2 expected both blocking_cascade and stale_issue alerts in triageMap, got cascade=%v stale=%v", seenCascade, seenStale)
+	}
+
+	// 3. Historical (--as-of): scrubs cycle_breaks action_command AND all triage Show/alert commands.
+	histData := extractGraphJSON(t, InteractiveGraphOptions{
+		Issues:        issues,
+		Stats:         &stats,
+		Triage:        &triage,
+		ExportedAt:    now,
+		Title:         "B37 Hist",
+		Path:          filepath.Join(t.TempDir(), "hist.html"),
+		RobotEnvelope: map[string]json.RawMessage{"as_of": json.RawMessage(`"HEAD~1"`)},
+	})
+	for _, item := range histData["cycle_breaks"].([]any) {
+		m, _ := item.(map[string]any)
+		if cmd, _ := m["action_command"].(string); cmd != "" {
+			t.Fatalf("W41-3 historical export leaked cycle_break action_command: %q", cmd)
+		}
+	}
+	histTriage, _ := histData["triage"].(map[string]any)
+	for _, alRaw := range histTriage["alerts"].([]any) {
+		al, _ := alRaw.(map[string]any)
+		if cmd, _ := al["action_command"].(string); cmd != "" {
+			t.Fatalf("B37-P1-2 historical export leaked alert action_command: %+v", al)
+		}
+	}
+}

@@ -260,9 +260,12 @@ func extractReasoningStrings(reasons []PriorityReason) []string {
 
 // WhatIfEntry represents a single issue with its what-if delta
 type WhatIfEntry struct {
-	IssueID string      `json:"issue_id"`
-	Title   string      `json:"title"`
-	Delta   WhatIfDelta `json:"delta"`
+	IssueID   string              `json:"issue_id"`
+	Title     string              `json:"title"`
+	Claimable bool                `json:"claimable"`
+	NotReady  bool                `json:"not_ready,omitempty"`
+	Actions   *model.IssueActions `json:"actions,omitempty"`
+	Delta     WhatIfDelta         `json:"delta"`
 }
 
 // WhatIfResult represents the single-issue completion simulation result for --robot-whatif.

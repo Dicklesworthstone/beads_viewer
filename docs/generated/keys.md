@@ -25,8 +25,8 @@
 |  | `P` | Sprint dashboard |
 |  | `[` | Label dashboard |
 |  | `]` | Attention view |
-| **list** | `!` | Alerts & hygiene suggestions panel (Tab switches) |
-|  | `w` | Repo picker (workspace mode) |
+| **list,detail,board,graph,insights,tree,actionable,sprint,flow** | `!` | Alerts & hygiene suggestions panel (Tab switches) |
+| **list** | `w` | Repo picker (workspace mode) |
 | **all** | `?` | Help overlay |
 |  | `` ` `` | Interactive tutorial |
 |  | `~` | Context-sensitive help |
@@ -124,6 +124,7 @@
 |  | `<` | Widen detail panel |
 |  | `>` | Narrow detail panel |
 |  | `X` | Preflight cycle-cut removal |
+|  | `W` | Toggle issue in batch What-If |
 |  | `c` | Copy cycle-cut / priority / claim command |
 | **history** | `g` | Jump to graph view |
 |  | `v` | Toggle git/bead mode |
@@ -146,6 +147,7 @@
 |  | `h` | Close history view |
 | **flow** | `g` | Go to top |
 |  | `tab` | Switch matrix/list panel |
+|  | `u` | Select top cascade unblocker |
 |  | `enter` | Label drilldown / issue detail |
 |  | `f` | Back / close flow matrix |
 | **attention** | `g` | Go to top |

@@ -58,11 +58,13 @@ type OrphanCandidate struct {
 
 // ProbableBead is a bead that an orphan commit might belong to.
 type ProbableBead struct {
-	BeadID     string   `json:"bead_id"`
-	BeadTitle  string   `json:"bead_title"`
-	BeadStatus string   `json:"bead_status"`
-	Confidence int      `json:"confidence"` // 0-100
-	Reasons    []string `json:"reasons"`    // Why we think it matches
+	BeadID         string   `json:"bead_id"`
+	BeadTitle      string   `json:"bead_title"`
+	BeadStatus     string   `json:"bead_status"`
+	Confidence     int      `json:"confidence"` // 0-100
+	Reasons        []string `json:"reasons"`    // Why we think it matches
+	ConfirmCommand string   `json:"confirm_command,omitempty"`
+	RejectCommand  string   `json:"reject_command,omitempty"`
 }
 
 // OrphanSignalHit records a detected signal with details.

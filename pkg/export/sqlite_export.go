@@ -571,7 +571,7 @@ func (e *SQLiteExporter) insertMetrics(db *sql.DB) error {
 	etaCtx := e.resolveETAContext()
 	etaColsFor := func(issue *model.Issue) (any, any, any) {
 		if etaCtx == nil || issue == nil || issue.Status.IsClosed() || issue.Status.IsTombstone() ||
-			issue.IsTemplate || issue.Pinned || issue.Status == model.StatusPinned {
+			issue.IsTemplate || issue.Pinned || issue.Status == model.StatusPinned || issue.Ephemeral {
 			return nil, nil, nil
 		}
 		est := etaCtx.EstimateForIssue(*issue, 1)
@@ -656,7 +656,7 @@ func (e *SQLiteExporter) insertMetrics(db *sql.DB) error {
 			etaDays, etaDate, etaConf := etaColsFor(issue)
 			riskScore := 0.0
 			var riskExplanation any
-			if isActiveCounterpart(id) && !issue.IsTemplate && !issue.Pinned && issue.Status != model.StatusPinned {
+			if isActiveCounterpart(id) && !issue.IsTemplate && !issue.Pinned && issue.Status != model.StatusPinned && !issue.Ephemeral {
 				if sig, ok := riskMap[id]; ok {
 					riskScore = sig.CompositeRisk
 					if sig.Explanation != "" {
@@ -831,7 +831,7 @@ func (e *SQLiteExporter) exportActionGates() (historical, claimsProven bool) {
 }
 
 func encodeCompactIssueActions(issue *model.Issue, claimable, claimsProven, historical bool) string {
-	if historical || issue == nil || issue.Origin == nil {
+	if historical || issue == nil || issue.Origin == nil || issue.Status.IsClosed() || issue.Status.IsTombstone() {
 		return ""
 	}
 	acts := issue.Actions(claimable && claimsProven)
@@ -1093,8 +1093,9 @@ func (e *SQLiteExporter) writeRobotOutputs(bundle *Bundle, dataDir string) error
 			triageOut.RecommendationsByTrack = grouped.RecommendationsByTrack
 			triageOut.RecommendationsByLabel = grouped.RecommendationsByLabel
 		}
-		if e.envelopeClaimsUnproven(&triageOut) {
-			suppressExportGroupedClaims(&triageOut)
+		historical, claimsProven := e.exportActionGates()
+		if historical || !claimsProven {
+			scrubExportTriage(&triageOut, historical)
 		}
 		if _, reproducible := sourceDateEpochTime(); reproducible {
 			// Strip non-deterministic wall-clock compute timings so data/triage.json,
@@ -1117,8 +1118,8 @@ func (e *SQLiteExporter) writeRobotOutputs(bundle *Bundle, dataDir string) error
 			return fmt.Errorf("write triage.json: %w", err)
 		}
 
-		// Also emit a compact project_health.json for fast robot consumption
-		if err := e.writeRobotJSON(bundle, filepath.Join(dataDir, "project_health.json"), e.Triage.ProjectHealth); err != nil {
+		// Also emit a compact project_health.json for fast robot consumption (using scrubbed triageOut!)
+		if err := e.writeRobotJSON(bundle, filepath.Join(dataDir, "project_health.json"), triageOut.ProjectHealth); err != nil {
 			return fmt.Errorf("write project_health.json: %w", err)
 		}
 	}
@@ -1259,6 +1260,21 @@ func suppressExportGroupedClaims(triage *analysis.TriageResult) {
 		}
 		triage.BlockersToClear = clonedBlockers
 	}
+	if triage.ProjectHealth.CrossRepoFlow != nil && len(triage.ProjectHealth.CrossRepoFlow.TopHandoffBlockers) > 0 {
+		flowCopy := *triage.ProjectHealth.CrossRepoFlow
+		clonedHandoffs := append([]analysis.RepoHandoffBlocker(nil), flowCopy.TopHandoffBlockers...)
+		for i := range clonedHandoffs {
+			clonedHandoffs[i].Claimable = false
+			if clonedHandoffs[i].Actions != nil {
+				actCopy := *clonedHandoffs[i].Actions
+				actCopy.Claim = nil
+				actCopy.UnavailableReason = "source authority is incomplete or stale"
+				clonedHandoffs[i].Actions = &actCopy
+			}
+		}
+		flowCopy.TopHandoffBlockers = clonedHandoffs
+		triage.ProjectHealth.CrossRepoFlow = &flowCopy
+	}
 	if triage.RecommendationsByTrack != nil {
 		clonedTracks := append([]analysis.TrackRecommendationGroup(nil), triage.RecommendationsByTrack...)
 		for i := range clonedTracks {
@@ -1276,6 +1292,61 @@ func suppressExportGroupedClaims(triage *analysis.TriageResult) {
 			group.Recommendations = suppress(group.Recommendations)
 		}
 		triage.RecommendationsByLabel = clonedLabels
+	}
+}
+
+// scrubExportTriage applies authority and historical scrubbing uniformly across
+// data/triage.json, data/project_health.json, and standalone graph triage embeds (A38-P1-1).
+func scrubExportTriage(triage *analysis.TriageResult, historical bool) {
+	if triage == nil {
+		return
+	}
+	suppressExportGroupedClaims(triage)
+	if historical {
+		triage.Commands.ShowTop = ""
+		clearShow := func(recs []analysis.Recommendation) []analysis.Recommendation {
+			if recs == nil {
+				return nil
+			}
+			out := append([]analysis.Recommendation(nil), recs...)
+			for i := range out {
+				out[i].Actions.Show = nil
+				out[i].Actions.UnavailableReason = "historical snapshot is read-only"
+			}
+			return out
+		}
+		triage.Recommendations = clearShow(triage.Recommendations)
+		for i := range triage.RecommendationsByTrack {
+			triage.RecommendationsByTrack[i].Recommendations = clearShow(triage.RecommendationsByTrack[i].Recommendations)
+		}
+		for i := range triage.RecommendationsByLabel {
+			triage.RecommendationsByLabel[i].Recommendations = clearShow(triage.RecommendationsByLabel[i].Recommendations)
+		}
+		if triage.ProjectHealth.CrossRepoFlow != nil && len(triage.ProjectHealth.CrossRepoFlow.TopHandoffBlockers) > 0 {
+			flowCopy := *triage.ProjectHealth.CrossRepoFlow
+			clonedHandoffs := append([]analysis.RepoHandoffBlocker(nil), flowCopy.TopHandoffBlockers...)
+			for i := range clonedHandoffs {
+				clonedHandoffs[i].Claimable = false
+				clonedHandoffs[i].Actions = nil
+			}
+			flowCopy.TopHandoffBlockers = clonedHandoffs
+			triage.ProjectHealth.CrossRepoFlow = &flowCopy
+		}
+	}
+	if len(triage.Alerts) > 0 {
+		clonedAlerts := append([]analysis.Alert(nil), triage.Alerts...)
+		for i := range clonedAlerts {
+			if historical {
+				clonedAlerts[i].Action = nil
+				clonedAlerts[i].ActionCommand = ""
+				clonedAlerts[i].ActionUnavailableReason = "historical snapshot is read-only"
+			} else if clonedAlerts[i].Type != "stale_issue" && clonedAlerts[i].Type != "abandoned_claim" {
+				clonedAlerts[i].Action = nil
+				clonedAlerts[i].ActionCommand = ""
+				clonedAlerts[i].ActionUnavailableReason = "source authority is incomplete or stale"
+			}
+		}
+		triage.Alerts = clonedAlerts
 	}
 }
 
@@ -1616,6 +1687,36 @@ func (e *SQLiteExporter) GetExportedIssues() []ExportIssue {
 		riskMap = e.buildRiskSignalsMap()
 	}
 	etaCtx := e.resolveETAContext()
+	readiness := e.readiness
+	if readiness == nil {
+		readiness = e.Config.Readiness
+	}
+	if readiness == nil && len(e.Issues) > 0 {
+		source := make([]model.Issue, 0, len(e.Issues))
+		positions := make(map[string]int, len(e.Issues))
+		for _, iss := range e.Issues {
+			if iss == nil {
+				continue
+			}
+			copyIssue := *iss
+			copyIssue.Dependencies = append([]*model.Dependency(nil), iss.Dependencies...)
+			positions[iss.ID] = len(source)
+			source = append(source, copyIssue)
+		}
+		for _, dep := range e.Deps {
+			if dep != nil {
+				if pos, exists := positions[dep.IssueID]; exists {
+					source[pos].Dependencies = append(source[pos].Dependencies, dep)
+				}
+			}
+		}
+		readiness = model.NewReadinessIndex(source)
+	}
+	readinessAt := e.readinessAt
+	if readinessAt.IsZero() {
+		readinessAt = e.exportTimestamp()
+	}
+	historical, claimsProven := e.exportActionGates()
 
 	result := make([]ExportIssue, 0, len(e.Issues))
 	for _, issue := range e.Issues {
@@ -1696,14 +1797,13 @@ func (e *SQLiteExporter) GetExportedIssues() []ExportIssue {
 		if exp.BlockedByIDs == nil {
 			exp.BlockedByIDs = blockedByIDs[issue.ID]
 		}
-		// Active non-template/non-pinned/non-ephemeral ETA, operational risk, readiness & actions parity (P16B-7, W41-1).
+		// Active non-template/non-pinned/non-ephemeral ETA, operational risk, readiness & actions parity (P16B-7, W41-1, A38-P2-10).
 		isWithheld := issue.IsTemplate || issue.Pinned || issue.Status == model.StatusPinned || issue.Ephemeral
-		if e.readiness != nil {
-			historical, claimsProven := e.exportActionGates()
-			exp.DependencyState = string(e.readiness.DependencyState(issue.ID))
-			exp.IsActionable = e.readiness.Ready(issue.ID, e.readinessAt)
-			exp.NotReady = isActiveCounterpart(issue.ID) && !isWithheld && e.readiness.IsNotReady(issue.ID)
-			exp.IsClaimable = !historical && claimsProven && isActiveCounterpart(issue.ID) && !isWithheld && e.readiness.Claimable(issue.ID, e.readinessAt)
+		if readiness != nil {
+			exp.DependencyState = string(readiness.DependencyState(issue.ID))
+			exp.IsActionable = readiness.Ready(issue.ID, readinessAt)
+			exp.NotReady = isActiveCounterpart(issue.ID) && !isWithheld && readiness.IsNotReady(issue.ID)
+			exp.IsClaimable = !historical && claimsProven && isActiveCounterpart(issue.ID) && !isWithheld && readiness.Claimable(issue.ID, readinessAt)
 			if !historical && issue.Origin != nil {
 				acts := issue.Actions(exp.IsClaimable)
 				if !claimsProven {

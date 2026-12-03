@@ -13,16 +13,21 @@ import (
 // ETAEstimate is a lightweight, deterministic ETA prediction for a single issue.
 // It is designed to be surfaced by robot outputs (bv-158) and used by capacity simulation (bv-160).
 type ETAEstimate struct {
-	IssueID               string    `json:"issue_id"`
-	EstimatedMinutes      int       `json:"estimated_minutes"`
-	EstimatedDays         float64   `json:"estimated_days"`
-	ETADate               time.Time `json:"eta_date"`
-	ETADateLow            time.Time `json:"eta_date_low,omitempty"`
-	ETADateHigh           time.Time `json:"eta_date_high,omitempty"`
-	Confidence            float64   `json:"confidence"` // 0..1
-	VelocityMinutesPerDay float64   `json:"velocity_minutes_per_day"`
-	Agents                int       `json:"agents"`
-	Factors               []string  `json:"factors,omitempty"`
+	IssueID               string              `json:"issue_id"`
+	Status                string              `json:"status,omitempty"`
+	Priority              *int                `json:"priority,omitempty"`
+	Claimable             bool                `json:"claimable"`
+	NotReady              bool                `json:"not_ready,omitempty"`
+	Actions               *model.IssueActions `json:"actions,omitempty"`
+	EstimatedMinutes      int                 `json:"estimated_minutes"`
+	EstimatedDays         float64             `json:"estimated_days"`
+	ETADate               time.Time           `json:"eta_date"`
+	ETADateLow            time.Time           `json:"eta_date_low,omitempty"`
+	ETADateHigh           time.Time           `json:"eta_date_high,omitempty"`
+	Confidence            float64             `json:"confidence"` // 0..1
+	VelocityMinutesPerDay float64             `json:"velocity_minutes_per_day"`
+	Agents                int                 `json:"agents"`
+	Factors               []string            `json:"factors,omitempty"`
 }
 
 const (

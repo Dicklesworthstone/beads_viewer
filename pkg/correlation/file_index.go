@@ -7,16 +7,21 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Dicklesworthstone/beads_viewer/pkg/model"
 )
 
 // BeadReference links a bead to a file via commits.
 type BeadReference struct {
-	BeadID       string    `json:"bead_id"`
-	Title        string    `json:"title"`
-	Status       string    `json:"status"`        // open/in_progress/closed
-	CommitSHAs   []string  `json:"commit_shas"`   // full SHAs linking this bead to this file
-	LastTouch    time.Time `json:"last_touch"`    // most recent commit timestamp
-	TotalChanges int       `json:"total_changes"` // sum of insertions + deletions across commits
+	BeadID       string              `json:"bead_id"`
+	Title        string              `json:"title"`
+	Status       string              `json:"status"` // open/in_progress/closed
+	Claimable    bool                `json:"claimable"`
+	NotReady     bool                `json:"not_ready,omitempty"`
+	Actions      *model.IssueActions `json:"actions,omitempty"`
+	CommitSHAs   []string            `json:"commit_shas"`   // full SHAs linking this bead to this file
+	LastTouch    time.Time           `json:"last_touch"`    // most recent commit timestamp
+	TotalChanges int                 `json:"total_changes"` // sum of insertions + deletions across commits
 }
 
 // FileBeadIndex provides O(1) lookup from file path to beads that touched it.
@@ -587,14 +592,17 @@ type ImpactResult struct {
 
 // AffectedBead represents a bead that touches one or more of the analyzed files.
 type AffectedBead struct {
-	BeadID       string    `json:"bead_id"`
-	Title        string    `json:"title"`
-	Status       string    `json:"status"`
-	OverlapFiles []string  `json:"overlap_files"`
-	OverlapCount int       `json:"overlap_count"`
-	LastActivity time.Time `json:"last_activity"`
-	Relevance    float64   `json:"relevance"`
-	TotalChanges int       `json:"total_changes"`
+	BeadID       string              `json:"bead_id"`
+	Title        string              `json:"title"`
+	Status       string              `json:"status"`
+	Claimable    bool                `json:"claimable"`
+	NotReady     bool                `json:"not_ready,omitempty"`
+	Actions      *model.IssueActions `json:"actions,omitempty"`
+	OverlapFiles []string            `json:"overlap_files"`
+	OverlapCount int                 `json:"overlap_count"`
+	LastActivity time.Time           `json:"last_activity"`
+	Relevance    float64             `json:"relevance"`
+	TotalChanges int                 `json:"total_changes"`
 }
 
 // ImpactAnalysis analyzes what beads might be affected if the given files are modified.

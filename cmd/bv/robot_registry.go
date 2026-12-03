@@ -483,6 +483,16 @@ func suppressUnprovenTriageClaims(triage *analysis.TriageResult) {
 	for i := range triage.BlockersToClear {
 		triage.BlockersToClear[i].Actionable = false
 	}
+	if triage.ProjectHealth.CrossRepoFlow != nil {
+		for i := range triage.ProjectHealth.CrossRepoFlow.TopHandoffBlockers {
+			hb := &triage.ProjectHealth.CrossRepoFlow.TopHandoffBlockers[i]
+			hb.Claimable = false
+			if hb.Actions != nil {
+				hb.Actions.Claim = nil
+				hb.Actions.UnavailableReason = "source authority is incomplete or stale"
+			}
+		}
+	}
 	for i := range triage.RecommendationsByTrack {
 		group := &triage.RecommendationsByTrack[i]
 		group.TopPick, group.ClaimCommand = nil, ""
@@ -1275,6 +1285,65 @@ func registerPhaseOneRobotHandlers(registry *RobotRegistry, cfg phaseOneRobotHan
 	})
 }
 
+func resolveHandlerReadiness(ctx RobotContext, issues []model.Issue, notReadyLabels *string) *model.ReadinessIndex {
+	readiness := ctx.Readiness
+	if readiness == nil {
+		readiness = model.NewReadinessIndex(issues)
+	}
+	if nrLabels := resolveNotReadyLabels(phaseThreeRobotHandlerConfig{NotReadyLabels: notReadyLabels}); len(nrLabels) > 0 {
+		readiness = readiness.WithNotReadyLabels(nrLabels)
+	}
+	return readiness
+}
+
+func buildGraphIssueMap(issues []model.Issue) map[string]model.Issue {
+	m := make(map[string]model.Issue, len(issues))
+	for _, iss := range issues {
+		m[iss.ID] = iss
+	}
+	return m
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return true
+		}
+	}
+	return false
+}
+
+func formatCorrelationWorkspacePrefix(ctx RobotContext) (string, bool) {
+	if ctx.SourceKind != "workspace" {
+		return "", true
+	}
+	wsPath := strings.TrimSpace(ctx.SourcePath)
+	if wsPath == "" || hasControlChars(wsPath) {
+		return "", false
+	}
+	return fmt.Sprintf("--workspace=%s ", shellQuoteWord(wsPath)), true
+}
+
+func annotateOrphanProbableBeads(sha string, probs []correlation.ProbableBead, ctx RobotContext) {
+	historical := ctx.AsOf != "" || ctx.AsOfCommit != ""
+	if historical || !ctx.claimsProven() || sha == "" || !isSafeDepCLIArg(sha) {
+		return
+	}
+	wsPrefix, ok := formatCorrelationWorkspacePrefix(ctx)
+	if !ok {
+		return
+	}
+	for i := range probs {
+		bid := strings.TrimSpace(probs[i].BeadID)
+		if bid == "" || !isSafeDepCLIArg(bid) {
+			continue
+		}
+		pair := shellQuoteWord(sha + ":" + bid)
+		probs[i].ConfirmCommand = fmt.Sprintf("bv %s--robot-confirm-correlation %s", wsPrefix, pair)
+		probs[i].RejectCommand = fmt.Sprintf("bv %s--robot-reject-correlation %s", wsPrefix, pair)
+	}
+}
+
 func isActiveNotReady(iss model.Issue, readiness *model.ReadinessIndex) bool {
 	return !iss.Status.IsClosed() &&
 		!iss.Status.IsTombstone() &&
@@ -1364,7 +1433,7 @@ func capExecutionPlanTracks(plan *analysis.ExecutionPlan, maxResults int) {
 func buildPlanCapacity(openIssues, velocityIssues []model.Issue, stats *analysis.GraphStats, visibleIDs map[string]bool, now time.Time) *analysis.PlanCapacity {
 	activeOpen := make([]model.Issue, 0, len(openIssues))
 	for _, iss := range openIssues {
-		if iss.Status.IsClosed() || iss.Status.IsTombstone() || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned {
+		if iss.Status.IsClosed() || iss.Status.IsTombstone() || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned || iss.Ephemeral {
 			continue
 		}
 		activeOpen = append(activeOpen, iss)
@@ -1408,7 +1477,7 @@ func enrichExecutionPlan(plan *analysis.ExecutionPlan, ctx RobotContext, analyze
 	openScoped := make([]model.Issue, 0, len(graphIssues))
 	for _, iss := range graphIssues {
 		issueByID[iss.ID] = iss
-		if analyzer.IsCandidate(iss.ID) && !iss.Status.IsClosed() && !iss.Status.IsTombstone() && !iss.IsTemplate && !iss.Pinned && iss.Status != model.StatusPinned {
+		if analyzer.IsCandidate(iss.ID) && !iss.Status.IsClosed() && !iss.Status.IsTombstone() && !iss.IsTemplate && !iss.Pinned && iss.Status != model.StatusPinned && !iss.Ephemeral {
 			openScoped = append(openScoped, iss)
 		}
 	}
@@ -2470,11 +2539,14 @@ func registerPhaseTwoRobotHandlers(registry *RobotRegistry, cfg phaseTwoRobotHan
 			if len(ctx.FullIssues) > 0 {
 				burndownIssues = labelAnalysisIssuesForContext(ctx)
 			}
-			burndown := calculateBurndownAtWithThresholds(&scopedSprint, burndownIssues, ctx.Readiness, now, driftCfg.AtRiskThresholds())
+			readiness := resolveHandlerReadiness(ctx, burndownIssues, cfg.NotReadyLabels)
+			burndown := calculateBurndownAtWithThresholds(&scopedSprint, burndownIssues, readiness, now, driftCfg.AtRiskThresholds())
 			burndown.RobotEnvelope = ctx.Envelope()
-			issueMap := make(map[string]model.Issue, len(burndownIssues))
-			for _, issue := range burndownIssues {
-				issueMap[issue.ID] = issue
+			issueMap := buildGraphIssueMap(burndownIssues)
+			for i := range burndown.AtRisk {
+				if iss, ok := issueMap[burndown.AtRisk[i].ID]; ok {
+					burndown.AtRisk[i].Claimable, burndown.AtRisk[i].NotReady, burndown.AtRisk[i].Actions = annotateIssueReadinessAndActions(iss, readiness, ctx, now)
+				}
 			}
 			if scopeChanges, err := computeSprintScopeChangesForContext(ctx, workDir, targetSprint, issueMap, now); err == nil && len(scopeChanges) > 0 {
 				if ctx.CandidateIDs != nil {
@@ -2502,7 +2574,7 @@ func registerPhaseTwoRobotHandlers(registry *RobotRegistry, cfg phaseTwoRobotHan
 				}
 				seenSprintBead[bid] = true
 				iss, ok := issueMap[bid]
-				if !ok || iss.Status.IsClosed() || iss.Status.IsTombstone() || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned {
+				if !ok || iss.Status.IsClosed() || iss.Status.IsTombstone() || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned || iss.Ephemeral {
 					continue
 				}
 				openSprintIssues = append(openSprintIssues, iss)
@@ -2643,7 +2715,7 @@ func registerPhaseTwoRobotHandlers(registry *RobotRegistry, cfg phaseTwoRobotHan
 					if issue.Status.IsClosed() || issue.Status.IsTombstone() {
 						continue
 					}
-					if !includeInactive && (issue.IsTemplate || issue.Pinned || issue.Status == model.StatusPinned) {
+					if !includeInactive && (issue.IsTemplate || issue.Pinned || issue.Status == model.StatusPinned || issue.Ephemeral) {
 						continue
 					}
 					issueByID[issue.ID] = issue
@@ -2663,6 +2735,7 @@ func registerPhaseTwoRobotHandlers(registry *RobotRegistry, cfg phaseTwoRobotHan
 				for _, issue := range targetIssues {
 					if issue.ID == forecastTarget {
 						selected = true
+						issueByID[issue.ID] = issue
 						break
 					}
 				}
@@ -2676,6 +2749,19 @@ func registerPhaseTwoRobotHandlers(registry *RobotRegistry, cfg phaseTwoRobotHan
 					return newReportedRobotHandlerExit(1)
 				}
 				forecasts = append(forecasts, eta)
+			}
+
+			// W41-2: Annotate forecast estimates with status, priority, readiness, and authority-gated verified actions.
+			forecastReadiness := resolveHandlerReadiness(ctx, graphIssues, cfg.NotReadyLabels)
+			for i := range forecasts {
+				iss, ok := issueByID[forecasts[i].IssueID]
+				if !ok {
+					continue
+				}
+				forecasts[i].Status = string(iss.Status)
+				p := iss.Priority
+				forecasts[i].Priority = &p
+				forecasts[i].Claimable, forecasts[i].NotReady, forecasts[i].Actions = annotateIssueReadinessAndActions(iss, forecastReadiness, ctx, now)
 			}
 
 			var summary *ForecastSummary
@@ -3346,8 +3432,9 @@ func handleRobotLabelFlow(ctx RobotContext, hcfg phaseThreeRobotHandlerConfig) e
 	now := ctx.ReferenceNow()
 	cfg := analysis.DefaultLabelHealthConfig()
 	baseIssues := labelAnalysisIssuesForContext(ctx)
+	readiness := resolveHandlerReadiness(ctx, baseIssues, hcfg.NotReadyLabels)
 	flow := analysis.ComputeCrossLabelFlowWithScope(baseIssues, cfg, ctx.CandidateIDs)
-	cascade := analysis.ComputeBlockageCascadeAtWithScope(baseIssues, flow, cfg, now, ctx.Readiness, ctx.CandidateIDs)
+	cascade := analysis.ComputeBlockageCascadeAtWithScope(baseIssues, flow, cfg, now, readiness, ctx.CandidateIDs)
 	if hcfg.RobotMaxResults != nil && *hcfg.RobotMaxResults > 0 {
 		maxN := *hcfg.RobotMaxResults
 		if len(flow.Dependencies) > maxN {
@@ -3362,6 +3449,18 @@ func handleRobotLabelFlow(ctx RobotContext, hcfg phaseThreeRobotHandlerConfig) e
 		if len(cascade.TopUnblocks) > maxN {
 			cascade.TopUnblocks = cascade.TopUnblocks[:maxN]
 		}
+	}
+	issueByID := buildGraphIssueMap(baseIssues)
+	annotateUnblocks := func(recs []analysis.UnblockRecommendation) {
+		for i := range recs {
+			if iss, ok := issueByID[recs[i].IssueID]; ok {
+				recs[i].Claimable, recs[i].NotReady, recs[i].Actions = annotateIssueReadinessAndActions(iss, readiness, ctx, now)
+			}
+		}
+	}
+	annotateUnblocks(cascade.TopUnblocks)
+	for i := range cascade.Cascades {
+		annotateUnblocks(cascade.Cascades[i].Recommendations)
 	}
 	output := struct {
 		RobotEnvelope
@@ -3639,16 +3738,20 @@ func buildRobotInsightsPayload(ctx RobotContext, includeInactive, forceFull bool
 		slackMap = stats.Slack()
 	}
 
-	// W31-3: Compute scoped operational risk signals for active eligible candidates.
-	riskIssueMap := make(map[string]model.Issue, len(graphIssues))
-	for _, iss := range graphIssues {
-		riskIssueMap[iss.ID] = iss
+	// W31-3 + W41-2: Compute scoped operational risk signals & verified readiness/actions for active eligible candidates.
+	riskIssueMap := buildGraphIssueMap(graphIssues)
+	insightsReadiness := analyzer.Readiness()
+	if insightsReadiness == nil {
+		insightsReadiness = resolveHandlerReadiness(ctx, graphIssues, nil)
 	}
-	rawRisk := analysis.ComputeAllRiskSignalsWithReadiness(riskIssueMap, &stats, analyzer.Readiness(), ctx.ReferenceNow())
+	rawRisk := analysis.ComputeAllRiskSignalsWithReadiness(riskIssueMap, &stats, insightsReadiness, now)
 	type robotInsightsRiskItem struct {
-		IssueID string `json:"issue_id"`
-		Title   string `json:"title"`
-		Status  string `json:"status"`
+		IssueID   string              `json:"issue_id"`
+		Title     string              `json:"title"`
+		Status    string              `json:"status"`
+		Claimable bool                `json:"claimable"`
+		NotReady  bool                `json:"not_ready,omitempty"`
+		Actions   *model.IssueActions `json:"actions,omitempty"`
 		analysis.RiskSignals
 	}
 	riskScoreMap := make(map[string]float64, len(rawRisk))
@@ -3666,10 +3769,14 @@ func buildRobotInsightsPayload(ctx RobotContext, includeInactive, forceFull bool
 		}
 		riskScoreMap[iss.ID] = sig.CompositeRisk
 		if sig.CompositeRisk > 0 {
+			claimable, notReady, acts := annotateIssueReadinessAndActions(iss, insightsReadiness, ctx, now)
 			highRisk = append(highRisk, robotInsightsRiskItem{
 				IssueID:     iss.ID,
 				Title:       iss.Title,
 				Status:      string(iss.Status),
+				Claimable:   claimable,
+				NotReady:    notReady,
+				Actions:     acts,
 				RiskSignals: sig,
 			})
 		}
@@ -3716,6 +3823,21 @@ func buildRobotInsightsPayload(ctx RobotContext, includeInactive, forceFull bool
 	if maxResults > 0 && maxResults < whatIfLimit {
 		whatIfLimit = maxResults
 	}
+	topWhatIfs := analyzer.TopWhatIfDeltasFromStats(&stats, whatIfLimit)
+	for i := range topWhatIfs {
+		if iss, ok := riskIssueMap[topWhatIfs[i].IssueID]; ok {
+			topWhatIfs[i].Claimable, topWhatIfs[i].NotReady, topWhatIfs[i].Actions = annotateIssueReadinessAndActions(iss, insightsReadiness, ctx, now)
+		}
+	}
+	crossRepoFlow := analysis.ComputeCrossRepoFlow(graphIssues, ctx.CandidateIDs)
+	if crossRepoFlow != nil {
+		for i := range crossRepoFlow.TopHandoffBlockers {
+			hb := &crossRepoFlow.TopHandoffBlockers[i]
+			if iss, ok := riskIssueMap[hb.IssueID]; ok {
+				hb.Claimable, hb.NotReady, hb.Actions = annotateIssueReadinessAndActions(iss, insightsReadiness, ctx, now)
+			}
+		}
+	}
 
 	output := struct {
 		RobotEnvelope
@@ -3738,9 +3860,9 @@ func buildRobotInsightsPayload(ctx RobotContext, includeInactive, forceFull bool
 		LabelContext:     ctx.LabelContext,
 		Insights:         insights,
 		FullStats:        fullStats,
-		TopWhatIfs:       analyzer.TopWhatIfDeltasFromStats(&stats, whatIfLimit),
+		TopWhatIfs:       topWhatIfs,
 		HighRisk:         highRisk,
-		CrossRepoFlow:    analysis.ComputeCrossRepoFlow(graphIssues, ctx.CandidateIDs),
+		CrossRepoFlow:    crossRepoFlow,
 		AdvancedInsights: analyzer.GenerateAdvancedInsightsFromStats(&stats, analysis.DefaultAdvancedInsightsConfig()),
 		UsageHints: []string{
 			"jq '.Bottlenecks[:5] | map(.ID)' - Top 5 bottleneck IDs",
@@ -3770,6 +3892,9 @@ func buildRobotInsightsPayload(ctx RobotContext, includeInactive, forceFull bool
 }
 
 func handleRobotInsights(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) error {
+	if nrLabels := resolveNotReadyLabels(cfg); len(nrLabels) > 0 {
+		ctx.Readiness = resolveHandlerReadiness(ctx, ctx.GraphIssues(), cfg.NotReadyLabels)
+	}
 	includeInactive := cfg.IncludeInactive != nil && *cfg.IncludeInactive
 	forceFull := cfg.ForceFullAnalysis != nil && *cfg.ForceFullAnalysis
 	maxResults := 0
@@ -7010,8 +7135,22 @@ func handleRobotCommit(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) error
 				if cfg.RobotMaxResults != nil && *cfg.RobotMaxResults > 0 && len(cand.ProbableBeads) > *cfg.RobotMaxResults {
 					cand.ProbableBeads = cand.ProbableBeads[:*cfg.RobotMaxResults]
 				}
+				annotateOrphanProbableBeads(cand.SHA, cand.ProbableBeads, ctx)
 				result.OrphanCandidate = cand
 				result.OrphanCandidates = cand.ProbableBeads
+			}
+		}
+	}
+
+	// W41-2: Annotate commit-correlated beads with readiness and authority-gated verified actions.
+	if len(result.RelatedBeads) > 0 {
+		commitGraphIssues := ctx.GraphIssues()
+		commitReadiness := resolveHandlerReadiness(ctx, commitGraphIssues, cfg.NotReadyLabels)
+		commitIssueMap := buildGraphIssueMap(commitGraphIssues)
+		commitNow := ctx.ReferenceNow()
+		for i := range result.RelatedBeads {
+			if iss, ok := commitIssueMap[result.RelatedBeads[i].BeadID]; ok {
+				result.RelatedBeads[i].Claimable, result.RelatedBeads[i].NotReady, result.RelatedBeads[i].Actions = annotateIssueReadinessAndActions(iss, commitReadiness, ctx, commitNow)
 			}
 		}
 	}
@@ -7100,6 +7239,9 @@ func handleRobotOrphans(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) erro
 		maxResults = *cfg.RobotMaxResults
 	}
 	filterOrphanReportWithScope(orphanReport, minScore, maxResults, ctx.CandidateIDs)
+	for i := range orphanReport.Candidates {
+		annotateOrphanProbableBeads(orphanReport.Candidates[i].SHA, orphanReport.Candidates[i].ProbableBeads, ctx)
+	}
 
 	// Copy fields rather than embedding: OrphanReport defines generated_at and
 	// data_hash too, and encoding/json drops colliding embedded keys silently.
@@ -7289,6 +7431,23 @@ func handleRobotFileBeads(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) er
 		result.OpenBeads = result.OpenBeads[:*cfg.RobotMaxResults]
 	}
 
+	// W41-2: Annotate file-correlated beads with readiness and authority-gated verified actions.
+	if len(result.OpenBeads) > 0 || len(result.ClosedBeads) > 0 {
+		fbGraphIssues := ctx.GraphIssues()
+		fbReadiness := resolveHandlerReadiness(ctx, fbGraphIssues, cfg.NotReadyLabels)
+		fbIssueMap := buildGraphIssueMap(fbGraphIssues)
+		fbNow := ctx.ReferenceNow()
+		annotateRefs := func(refs []correlation.BeadReference) {
+			for i := range refs {
+				if iss, ok := fbIssueMap[refs[i].BeadID]; ok {
+					refs[i].Claimable, refs[i].NotReady, refs[i].Actions = annotateIssueReadinessAndActions(iss, fbReadiness, ctx, fbNow)
+				}
+			}
+		}
+		annotateRefs(result.OpenBeads)
+		annotateRefs(result.ClosedBeads)
+	}
+
 	output := struct {
 		RobotEnvelope
 		FilePath    string                      `json:"file_path"`
@@ -7356,6 +7515,17 @@ func handleRobotImpact(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) error
 	impactResult := fileLookup.ImpactAnalysisAt(files, ctx.ReferenceNow())
 	if cfg.RobotMaxResults != nil && *cfg.RobotMaxResults > 0 && len(impactResult.AffectedBeads) > *cfg.RobotMaxResults {
 		impactResult.AffectedBeads = impactResult.AffectedBeads[:*cfg.RobotMaxResults]
+	}
+	if len(impactResult.AffectedBeads) > 0 {
+		impGraphIssues := ctx.GraphIssues()
+		impReadiness := resolveHandlerReadiness(ctx, impGraphIssues, cfg.NotReadyLabels)
+		impIssueMap := buildGraphIssueMap(impGraphIssues)
+		impNow := ctx.ReferenceNow()
+		for i := range impactResult.AffectedBeads {
+			if iss, ok := impIssueMap[impactResult.AffectedBeads[i].BeadID]; ok {
+				impactResult.AffectedBeads[i].Claimable, impactResult.AffectedBeads[i].NotReady, impactResult.AffectedBeads[i].Actions = annotateIssueReadinessAndActions(iss, impReadiness, ctx, impNow)
+			}
+		}
 	}
 
 	output := struct {
@@ -7437,6 +7607,23 @@ func handleRobotRelated(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) erro
 	if result == nil {
 		fmt.Fprintf(ctx.StderrOrDefault(), "Bead not found in history: %s\n", *cfg.RobotRelatedFlag)
 		return newReportedRobotHandlerExit(1)
+	}
+	if result.TotalRelated > 0 {
+		relGraphIssues := ctx.GraphIssues()
+		relReadiness := resolveHandlerReadiness(ctx, relGraphIssues, cfg.NotReadyLabels)
+		relIssueMap := buildGraphIssueMap(relGraphIssues)
+		relNow := ctx.ReferenceNow()
+		annotateRelated := func(items []correlation.RelatedWorkBead) {
+			for i := range items {
+				if iss, ok := relIssueMap[items[i].BeadID]; ok {
+					items[i].Claimable, items[i].NotReady, items[i].Actions = annotateIssueReadinessAndActions(iss, relReadiness, ctx, relNow)
+				}
+			}
+		}
+		annotateRelated(result.FileOverlap)
+		annotateRelated(result.CommitOverlap)
+		annotateRelated(result.DependencyCluster)
+		annotateRelated(result.Concurrent)
 	}
 
 	output, err := withEnvelope(ctx.EnvelopeWithHash(report.DataHash), result)
@@ -8560,6 +8747,11 @@ func handleRobotSprintShow(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) e
 	}
 	scopedSprint.BeadIDs = dedupedBeadIDs
 	burndown := calculateBurndownAtWithThresholds(&scopedSprint, sprintGraphIssues, readiness, now, driftCfg.AtRiskThresholds())
+	for i := range burndown.AtRisk {
+		if iss, ok := issueMap[burndown.AtRisk[i].ID]; ok {
+			burndown.AtRisk[i].Claimable, burndown.AtRisk[i].NotReady, burndown.AtRisk[i].Actions = annotateIssueReadinessAndActions(iss, readiness, ctx, now)
+		}
+	}
 	var scopeChanges []ScopeChangeEvent
 	if changes, sErr := computeSprintScopeChangesForContext(ctx, workDir, found, issueMap, now); sErr == nil && len(changes) > 0 {
 		if ctx.CandidateIDs != nil {

@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Dicklesworthstone/beads_viewer/pkg/model"
 )
 
 // RelationType categorizes how beads are related
@@ -23,14 +25,17 @@ const (
 
 // RelatedWorkBead represents a bead that's related to a target bead
 type RelatedWorkBead struct {
-	BeadID        string       `json:"bead_id"`
-	Title         string       `json:"title"`
-	Status        string       `json:"status"`
-	RelationType  RelationType `json:"relation_type"`
-	Relevance     int          `json:"relevance"` // 0-100 score
-	Reason        string       `json:"reason"`    // Human-readable explanation
-	SharedFiles   []string     `json:"shared_files,omitempty"`
-	SharedCommits []string     `json:"shared_commits,omitempty"`
+	BeadID        string              `json:"bead_id"`
+	Title         string              `json:"title"`
+	Status        string              `json:"status"`
+	Claimable     bool                `json:"claimable"`
+	NotReady      bool                `json:"not_ready,omitempty"`
+	Actions       *model.IssueActions `json:"actions,omitempty"`
+	RelationType  RelationType        `json:"relation_type"`
+	Relevance     int                 `json:"relevance"` // 0-100 score
+	Reason        string              `json:"reason"`    // Human-readable explanation
+	SharedFiles   []string            `json:"shared_files,omitempty"`
+	SharedCommits []string            `json:"shared_commits,omitempty"`
 }
 
 // RelatedWorkResult contains all related beads grouped by relationship type

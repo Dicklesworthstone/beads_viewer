@@ -5585,6 +5585,8 @@ func (m *Model) rebuildInsightsPanel() {
 	panel.SetGlobalCapacity(m.computeGlobalCapacitySummary(scoped, scopedStats))
 	panel.SetFeedbackSummary(m.feedbackSummary)
 	panel.SetPriorityHints(m.activeScopePriorityHints())
+	panel.SetReadiness(m.exportReadiness())
+	panel.SetWhatIfBatch(m.listWhatIfBatchSet, m.listWhatIfBatchResult)
 	var crossRepoCandidates map[string]bool
 	if m.candidateIDs != nil {
 		crossRepoCandidates = make(map[string]bool, len(scoped))
@@ -6487,6 +6489,8 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.insightsPanel.SetGlobalCapacity(nil)
 			m.insightsPanel.SetFeedbackSummary(m.feedbackSummary)
 			m.insightsPanel.SetPriorityHints(m.activeScopePriorityHints())
+			m.insightsPanel.SetReadiness(m.exportReadiness())
+			m.insightsPanel.SetWhatIfBatch(m.listWhatIfBatchSet, m.listWhatIfBatchResult)
 			m.insightsPanel.ClampSelections()
 		}
 		if m.workspaceMode && m.activeRepos != nil {
@@ -7020,7 +7024,6 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.labelHealthCached = false
 		m.attentionCached = false
 		m.priorityHints = retainPriorityHintsForReload(m.priorityHints, m.issueMap)
-		hadRiskCache := m.scopedRiskCache != nil
 		m.scopedRiskCache = nil
 		if m.labelDrilldownCache == nil {
 			m.labelDrilldownCache = make(map[string][]model.Issue)
@@ -8944,6 +8947,9 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, m.copyIssueIDByIDCmd(m.flowDetailID)
 			case "Y":
 				return m, m.copyFocusedIssueTrackerCommandCmd()
+			case "!":
+				m.toggleAlertsPanel()
+				return m, nil
 			case "g", "home":
 				m.viewport.GotoTop()
 			case "G", "end":
@@ -8974,8 +8980,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 						m.insightsPanel.HeatmapBack()
 						return m, nil
 					}
-					m.insightsPanel.SetCycleCutPreflight(nil)
-					m.focused = focusList
+					m.exitInsightsView()
 					return m, nil
 				}
 				if m.focused == focusFlowMatrix {
@@ -9056,8 +9061,15 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 						m.statusIsError = false
 						return m, nil
 					}
+					if m.hasListWhatIfBatch() {
+						m.clearListWhatIfBatch()
+						m.statusMsg = "Batch What-If cleared"
+						m.statusIsError = false
+						return m, nil
+					}
 					m.insightsPanel.SetCycleCutPreflight(nil)
 					m.focused = focusList
+					m.syncListWhatIfBatch()
 					return m, nil
 				}
 				if m.focused == focusFlowMatrix {
@@ -9300,6 +9312,15 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 					viewToggleHandled = true
 				case "X":
 					m.handleInsightsCheckDepRemovalKey()
+					viewToggleHandled = true
+				case "W":
+					if m.insightsPanel.IsHeatmapActive() && !m.insightsPanel.IsHeatmapDrillDown() {
+						m.statusMsg = "Enter a heatmap cell first to select an issue for Batch What-If"
+						m.statusIsError = false
+					} else {
+						selID := m.insightsPanel.SelectedIssueID()
+						m.handleListWhatIfBatchToggle(m.resolveLiveIssue(selID, nil))
+					}
 					viewToggleHandled = true
 				case "c":
 					if m.insightsPanel.focusedPanel == PanelCycles {
@@ -9736,7 +9757,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// Flow matrix uses f/g for close/go-to-start — intercept those.
 				// Let other view-toggle keys fall through.
 				switch keyStr {
-				case "f", "g",
+				case "f", "g", "u",
 					"j", "k", "up", "down",
 					"ctrl+d", "ctrl+u", "pgdown", "pgup",
 					"G", "end", "home",
@@ -10059,27 +10080,8 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 
 			case "!":
-				// Toggle alerts & hygiene suggestions panel (bv-168)
-				if m.showAlertsPanel {
-					m.showAlertsPanel = false
-					return m, nil
-				}
-				if len(m.activeScopedAlerts()) > 0 {
-					m.showAlertsPanel = true
-					m.alertsTab = 0
-					m.alertsCursor = 0
-				} else if len(m.activeScopedSuggestions()) > 0 {
-					m.showAlertsPanel = true
-					m.alertsTab = 1
-					m.suggestionsCursor = 0
-				} else if len(m.alertsSkippedChecks) > 0 {
-					m.showAlertsPanel = true
-					m.alertsTab = 0
-					m.alertsCursor = 0
-				} else {
-					m.statusMsg = "No active alerts"
-					m.statusIsError = false
-				}
+				// Toggle alerts & hygiene suggestions panel globally (bv-168, W41-5)
+				m.toggleAlertsPanel()
 				return m, nil
 
 			case "'":
@@ -11818,6 +11820,34 @@ func (m *Model) copyIssueTrackerCommandCmd(issueID string, preferPriority bool) 
 	return nil
 }
 
+func (m *Model) toggleAlertsPanel() {
+	if m.showAlertsPanel {
+		m.showAlertsPanel = false
+		m.focused = m.restoreTopModalOrListFocus()
+		m.ensureActiveModalInputFocus()
+		return
+	}
+	if len(m.activeScopedAlerts()) > 0 {
+		m.recordSavedViewFocus()
+		m.showAlertsPanel = true
+		m.alertsTab = 0
+		m.alertsCursor = 0
+	} else if len(m.activeScopedSuggestions()) > 0 {
+		m.recordSavedViewFocus()
+		m.showAlertsPanel = true
+		m.alertsTab = 1
+		m.suggestionsCursor = 0
+	} else if len(m.alertsSkippedChecks) > 0 {
+		m.recordSavedViewFocus()
+		m.showAlertsPanel = true
+		m.alertsTab = 0
+		m.alertsCursor = 0
+	} else {
+		m.statusMsg = "No active alerts"
+		m.statusIsError = false
+	}
+}
+
 func (m *Model) hasListWhatIfBatch() bool {
 	return len(m.listWhatIfBatchIDs) > 0
 }
@@ -11826,6 +11856,7 @@ func (m *Model) clearListWhatIfBatch() {
 	m.listWhatIfBatchIDs = nil
 	m.listWhatIfBatchSet = nil
 	m.listWhatIfBatchResult = nil
+	m.insightsPanel.SetWhatIfBatch(nil, nil)
 	m.updateListDelegate()
 }
 
@@ -11838,7 +11869,7 @@ func (m *Model) syncListWhatIfBatch() {
 	for _, iss := range scoped {
 		present[iss.ID] = true
 	}
-	if !m.isSprintView && m.currentFilter != "" && m.currentFilter != "all" {
+	if !m.isSprintView && m.focused != focusInsights && m.currentFilter != "" && m.currentFilter != "all" {
 		sourceItems := m.list.Items()
 		if m.recipeGroupingActive() && len(m.recipeListItems) > 0 {
 			sourceItems = m.recipeListItems
@@ -11876,6 +11907,7 @@ func (m *Model) syncListWhatIfBatch() {
 	if scopedAn != nil {
 		m.listWhatIfBatchResult = scopedAn.ComputeWhatIfBatch(kept, scopedStats)
 	}
+	m.insightsPanel.SetWhatIfBatch(m.listWhatIfBatchSet, m.listWhatIfBatchResult)
 	m.updateListDelegate()
 }
 
@@ -11943,6 +11975,7 @@ func (m *Model) handleListWhatIfBatchToggle(sel *model.Issue) {
 		return
 	}
 	if scopedAn == nil {
+		m.insightsPanel.SetWhatIfBatch(m.listWhatIfBatchSet, nil)
 		m.updateListDelegate()
 		m.statusMsg = "Analysis unavailable for Batch What-If"
 		m.statusIsError = false
@@ -11950,6 +11983,7 @@ func (m *Model) handleListWhatIfBatchToggle(sel *model.Issue) {
 	}
 	res := scopedAn.ComputeWhatIfBatch(m.listWhatIfBatchIDs, scopedStats)
 	m.listWhatIfBatchResult = res
+	m.insightsPanel.SetWhatIfBatch(m.listWhatIfBatchSet, m.listWhatIfBatchResult)
 	m.updateListDelegate()
 	verb := "Added"
 	if !added {
@@ -13036,8 +13070,15 @@ func (m *Model) refreshFlowMatrix() {
 	m.flowMatrix.SetScope(m.analysisReferenceTime(), m.exportReadiness(), m.candidateIDs)
 	m.flowMatrix.SetData(&flow, scoped)
 	if m.flowDetailID != "" {
+		iss := m.issueMap[m.flowDetailID]
 		selected := m.flowMatrix.SelectedDrilldownIssue()
-		if selected == nil || selected.ID != m.flowDetailID || m.issueMap[m.flowDetailID] == nil {
+		keepDetail := iss != nil && m.isIssueIDInActiveScope(m.flowDetailID) && (selected != nil && selected.ID == m.flowDetailID)
+		if !keepDetail && iss != nil && !iss.Status.IsClosed() && !iss.Status.IsTombstone() && m.isIssueIDInActiveScope(m.flowDetailID) {
+			if top := m.flowMatrix.TopCascadeUnblockerIssue(); top != nil && top.ID == m.flowDetailID {
+				keepDetail = true
+			}
+		}
+		if !keepDetail {
 			m.flowDetailID = ""
 			m.applyContentSizing()
 		} else {
@@ -13076,6 +13117,21 @@ func (m *Model) handleFlowMatrixKeys(msg tea.KeyMsg) *Model {
 		} else {
 			// Open drilldown for selected label
 			m.flowMatrix.OpenDrilldown()
+		}
+	case "u":
+		if top := m.flowMatrix.SelectTopCascadeUnblocker(); top != nil {
+			if sel := m.flowMatrix.SelectedDrilldownIssue(); sel != nil && sel.ID == top.ID {
+				m.statusMsg = fmt.Sprintf("🔓 Top cascade unblocker: %s (Enter: inspect • Y: copy cmd)", top.ID)
+				m.statusIsError = false
+			} else {
+				m.flowDetailID = top.ID
+				m.applyContentSizing()
+				m.statusMsg = fmt.Sprintf("🔓 Top cascade unblocker: %s (Y: copy cmd • Esc: back)", top.ID)
+				m.statusIsError = false
+			}
+		} else {
+			m.statusMsg = "No cascade unblock target for this label"
+			m.statusIsError = false
 		}
 	case "G", "end":
 		m.flowMatrix.GoToEnd()
@@ -13374,8 +13430,15 @@ func (m *Model) handleInsightsKeys(msg tea.KeyMsg) *Model {
 				m.statusIsError = false
 				return m
 			}
+			if m.hasListWhatIfBatch() {
+				m.clearListWhatIfBatch()
+				m.statusMsg = "Batch What-If cleared"
+				m.statusIsError = false
+				return m
+			}
 			m.insightsPanel.SetCycleCutPreflight(nil)
 			m.focused = focusList
+			m.syncListWhatIfBatch()
 		}
 	case "j", "down":
 		if m.insightsPanel.IsHeatmapActive() {
@@ -13643,6 +13706,10 @@ func (m *Model) exitBoardView() {
 
 func (m *Model) exitInsightsView() {
 	m.insightsPanel.SetCycleCutPreflight(nil)
+	if m.focused == focusInsights {
+		m.focused = focusList
+		m.syncListWhatIfBatch()
+	}
 }
 
 func (m *Model) exitActionableView() {
@@ -18273,6 +18340,9 @@ func (m *Model) updateViewportContent() {
 				if act := strings.TrimSpace(a.SuggestedAction); act != "" {
 					fmt.Fprintf(&sb, "  - *Suggested:* %s\n", act)
 				}
+				if cmdStr, _, ok := m.alertCopyCommand(a); ok && strings.TrimSpace(a.ActionCommand) != "" && cmdStr == strings.TrimSpace(a.ActionCommand) {
+					fmt.Fprintf(&sb, "  - %s\n", formatMarkdownInlineCodeSpan(cmdStr))
+				}
 			}
 			if len(itemAlerts) > limit {
 				fmt.Fprintf(&sb, "- *…and %d more alert(s) (press `!` for Alerts panel)*\n", len(itemAlerts)-limit)
@@ -18307,7 +18377,7 @@ func (m *Model) updateViewportContent() {
 				}
 				fmt.Fprintf(&sb, "- `%s`%s %s\n", sug.Type, confTag, summary)
 				if sug.ActionCommand != "" && m.canEmitSuggestionCommand(sug) {
-					fmt.Fprintf(&sb, "  - `%s`\n", sug.ActionCommand)
+					fmt.Fprintf(&sb, "  - %s\n", formatMarkdownInlineCodeSpan(sug.ActionCommand))
 				}
 			}
 			if len(itemSuggestions) > limit {
@@ -18414,12 +18484,44 @@ func (m *Model) canEmitSuggestionCommand(sug analysis.Suggestion) bool {
 	return true
 }
 
+func (m *Model) hasHistoricalIssueOrigin(issueIDs ...string) bool {
+	if m == nil || len(issueIDs) == 0 {
+		return false
+	}
+	for _, rawID := range issueIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		var origin *model.IssueOrigin
+		if m.issueMap != nil {
+			if iss, ok := m.issueMap[id]; ok && iss != nil {
+				origin = iss.Origin
+			}
+		} else {
+			for i := len(m.issues) - 1; i >= 0; i-- {
+				if m.issues[i].ID == id {
+					origin = m.issues[i].Origin
+					break
+				}
+			}
+		}
+		if origin != nil && strings.Contains(strings.ToLower(origin.ReadOnlyReason), "historical") {
+			return true
+		}
+	}
+	return false
+}
+
 // alertCopyCommand resolves the verified copyable command (or fallback prose
 // remediation) for a drift alert in the Alerts panel, respecting historical,
-// authority, read-only, and workspace routing guards (W40-1).
+// stale, authority, read-only, and workspace routing guards (W40-1, A38-P1-7).
 func (m *Model) alertCopyCommand(al drift.Alert) (string, string, bool) {
 	if cmd := strings.TrimSpace(al.ActionCommand); cmd != "" {
-		if m.timeTravelMode || strings.TrimSpace(m.asOfRevision) != "" || isHistoricalGitBeadsPath(m.beadsPath) {
+		if m.timeTravelMode || strings.TrimSpace(m.asOfRevision) != "" ||
+			strings.TrimSpace(m.sourceStaleReason) != "" ||
+			isHistoricalGitBeadsPath(m.beadsPath) ||
+			m.hasHistoricalIssueOrigin(al.IssueID, al.RelatedIssueID) {
 			return "", "", false
 		}
 		if m.workspaceMode && (al.Action == nil || strings.TrimSpace(al.Action.WorkingDirectory) == "") {
@@ -20432,6 +20534,33 @@ func (m *Model) copyIssueIDByIDCmd(issueID string) tea.Cmd {
 		issueID,
 		fmt.Sprintf("📋 Copied %s to clipboard", issueID),
 	)
+}
+
+// formatMarkdownInlineCodeSpan formats s as a CommonMark §6.1 inline code span
+// preserving any backticks inside POSIX single-quoted shell commands (W41-4).
+func formatMarkdownInlineCodeSpan(s string) string {
+	clean := strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(s)
+	maxRun := 0
+	curRun := 0
+	for i := 0; i < len(clean); i++ {
+		if clean[i] == '`' {
+			curRun++
+			if curRun > maxRun {
+				maxRun = curRun
+			}
+		} else {
+			curRun = 0
+		}
+	}
+	delim := strings.Repeat("`", maxRun+1)
+	if clean == "" {
+		return delim + delim
+	}
+	if clean[0] == '`' || clean[len(clean)-1] == '`' ||
+		(clean[0] == ' ' && clean[len(clean)-1] == ' ' && strings.TrimSpace(clean) != "") {
+		return delim + " " + clean + " " + delim
+	}
+	return delim + clean + delim
 }
 
 // copyIssueToClipboard formats the selected issue as Markdown and returns a

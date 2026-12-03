@@ -149,16 +149,19 @@ type GlobalCapacitySummary struct {
 
 // InsightsModel is an interactive insights dashboard
 type InsightsModel struct {
-	insights         analysis.Insights
-	advancedInsights *analysis.AdvancedInsights
-	globalCapacity   *GlobalCapacitySummary
-	feedbackSummary  *analysis.FeedbackJSON
-	crossRepoFlow    *analysis.CrossRepoFlow
-	riskByID         map[string]analysis.RiskSignals
-	priorityHints    map[string]*analysis.PriorityRecommendation
-	issueMap         map[string]*model.Issue
-	theme            Theme
-	labelFlow        *analysis.CrossLabelFlow
+	insights          analysis.Insights
+	advancedInsights  *analysis.AdvancedInsights
+	globalCapacity    *GlobalCapacitySummary
+	feedbackSummary   *analysis.FeedbackJSON
+	crossRepoFlow     *analysis.CrossRepoFlow
+	riskByID          map[string]analysis.RiskSignals
+	priorityHints     map[string]*analysis.PriorityRecommendation
+	readiness         *model.ReadinessIndex
+	whatIfBatchSet    map[string]bool
+	whatIfBatchResult *analysis.WhatIfBatchResult
+	issueMap          map[string]*model.Issue
+	theme             Theme
+	labelFlow         *analysis.CrossLabelFlow
 
 	// Priority triage data (bv-91)
 	topPicks []analysis.TopPick
@@ -402,6 +405,33 @@ func (m *InsightsModel) SetRiskByID(riskMap map[string]analysis.RiskSignals) {
 func (m *InsightsModel) SetPriorityHints(hints map[string]*analysis.PriorityRecommendation) {
 	m.priorityHints = hints
 	m.detailContent = ""
+}
+
+// SetReadiness attaches the active readiness index so Insights renders [not-ready] badges (W41-5).
+func (m *InsightsModel) SetReadiness(r *model.ReadinessIndex) {
+	m.readiness = r
+	m.detailContent = ""
+}
+
+// SetWhatIfBatch attaches the shared Batch What-If selection & simulation result (W41-5).
+func (m *InsightsModel) SetWhatIfBatch(batchSet map[string]bool, res *analysis.WhatIfBatchResult) {
+	m.whatIfBatchSet = batchSet
+	m.whatIfBatchResult = res
+	m.detailContent = ""
+	if m.showDetailPanel {
+		m.updateDetailContent()
+	}
+}
+
+func (m *InsightsModel) isIssueNotReady(id string) bool {
+	if m.readiness == nil || id == "" {
+		return false
+	}
+	iss := m.issueMap[id]
+	if iss != nil && (iss.Status.IsClosed() || iss.Status.IsTombstone() || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned || iss.Ephemeral) {
+		return false
+	}
+	return m.readiness.IsNotReady(id)
 }
 
 // SetIssueMap updates the issue lookup map used when rendering panel items and details.
@@ -1354,10 +1384,18 @@ func (m *InsightsModel) renderInsightRow(id string, value float64, width int, is
 		rowBuilder.WriteString(statusDot)
 		rowBuilder.WriteString(" ")
 
+		badgePrefix := ""
+		if m.whatIfBatchSet[id] {
+			badgePrefix += "[W] "
+		}
+		if m.isIssueNotReady(id) {
+			badgePrefix += "[not-ready] "
+		}
+
 		// Title (truncated) - leave room for description preview
 		// Calculate actual used width by measuring rendered content
 		// Selection(2) + valueBadge(rendered) + space(1) + icon(measured) + space(1) + dot(1) + space(1)
-		usedWidth := 2 + lipgloss.Width(valueStyle.Render(valueStr)) + 1 + lipgloss.Width(icon) + 1 + 1 + 1
+		usedWidth := 2 + lipgloss.Width(valueStyle.Render(valueStr)) + 1 + lipgloss.Width(icon) + 1 + 1 + 1 + lipgloss.Width(badgePrefix)
 		remainingWidth := width - usedWidth
 		titleWidth := remainingWidth * 2 / 3         // Title gets 2/3 of remaining
 		descWidth := remainingWidth - titleWidth - 3 // -3 for " - "
@@ -1369,6 +1407,10 @@ func (m *InsightsModel) renderInsightRow(id string, value float64, width int, is
 			descWidth = 0 // Don't show description if not enough space
 		}
 
+		if badgePrefix != "" {
+			badgeStyle := t.Renderer.NewStyle().Foreground(t.Secondary).Bold(true)
+			rowBuilder.WriteString(badgeStyle.Render(badgePrefix))
+		}
 		title := truncateRunesHelper(issue.Title, titleWidth, "…")
 
 		titleStyle := t.Renderer.NewStyle()
@@ -1745,6 +1787,12 @@ func (m *InsightsModel) renderPriorityItem(pick analysis.TopPick, width, height 
 		sb.WriteString(" ")
 		sb.WriteString(GetPriorityIcon(issue.Priority))
 		sb.WriteString(fmt.Sprintf("P%d", issue.Priority))
+		if m.whatIfBatchSet[pick.ID] {
+			sb.WriteString(" " + t.Renderer.NewStyle().Foreground(t.Primary).Bold(true).Render("[W]"))
+		}
+		if m.isIssueNotReady(pick.ID) {
+			sb.WriteString(" " + t.Renderer.NewStyle().Foreground(t.Subtext).Render("[not-ready]"))
+		}
 		sb.WriteString("\n")
 
 		// Title (truncated)
@@ -2136,6 +2184,12 @@ func (m *InsightsModel) renderDrillDownIssue(issueID string, isSelected bool, wi
 		priStyle := t.Renderer.NewStyle().Foreground(t.Subtext)
 		sb.WriteString(priStyle.Render(fmt.Sprintf("P%d ", issue.Priority)))
 	}
+	if m.whatIfBatchSet[issueID] {
+		sb.WriteString(t.Renderer.NewStyle().Foreground(t.Primary).Bold(true).Render("[W] "))
+	}
+	if m.isIssueNotReady(issueID) {
+		sb.WriteString(t.Renderer.NewStyle().Foreground(t.Subtext).Render("[not-ready] "))
+	}
 
 	// Title (truncated)
 	titleWidth := width - 20
@@ -2202,7 +2256,23 @@ func (m *InsightsModel) buildDetailMarkdown(selectedID string) string {
 		sb.WriteString(fmt.Sprintf("- **%s:** %s\n", field, value))
 	}
 	meta("ID", fmt.Sprintf("`%s`", issue.ID))
-	meta("Status", fmt.Sprintf("**%s**", strings.ToUpper(string(issue.Status))))
+	statusLine := fmt.Sprintf("**%s**", strings.ToUpper(string(issue.Status)))
+	if m.isIssueNotReady(issue.ID) {
+		statusLine += " `[not-ready]`"
+	}
+	meta("Status", statusLine)
+	if m.whatIfBatchResult != nil && len(m.whatIfBatchResult.IssueIDs) > 0 {
+		extra := ""
+		if m.whatIfBatchResult.SynergyUnblocks > 0 {
+			extra = fmt.Sprintf(", ★ %d synergy", m.whatIfBatchResult.SynergyUnblocks)
+		}
+		meta("Batch What-If", fmt.Sprintf("%d selected (`%s`) → +%d direct (+%d total%s)",
+			len(m.whatIfBatchResult.IssueIDs),
+			strings.Join(m.whatIfBatchResult.IssueIDs, "`, `"),
+			m.whatIfBatchResult.Delta.DirectUnblocks,
+			m.whatIfBatchResult.Delta.TransitiveUnblocks,
+			extra))
+	}
 	meta("Priority", fmt.Sprintf("%s P%d", GetPriorityIcon(issue.Priority), issue.Priority))
 	if issue.Assignee != "" {
 		meta("Assignee", "@"+issue.Assignee)

@@ -159,12 +159,15 @@ type LabelCascadeEntry struct {
 
 // UnblockRecommendation suggests which issue to unblock for maximum impact
 type UnblockRecommendation struct {
-	IssueID       string `json:"issue_id"`
-	IssueTitle    string `json:"issue_title,omitempty"`
-	Label         string `json:"label"`
-	UnblocksCount int    `json:"unblocks_count"` // How many issues this unblocks
-	CascadeDepth  int    `json:"cascade_depth"`  // How deep the cascade goes
-	Reason        string `json:"reason"`
+	IssueID       string              `json:"issue_id"`
+	IssueTitle    string              `json:"issue_title,omitempty"`
+	Label         string              `json:"label"`
+	UnblocksCount int                 `json:"unblocks_count"` // How many issues this unblocks
+	CascadeDepth  int                 `json:"cascade_depth"`  // How deep the cascade goes
+	Reason        string              `json:"reason"`
+	Claimable     bool                `json:"claimable"`
+	NotReady      bool                `json:"not_ready,omitempty"`
+	Actions       *model.IssueActions `json:"actions,omitempty"`
 }
 
 // BlockageCascadeAnalysis holds all cascade results for a project
@@ -3518,12 +3521,15 @@ type RepoDependency struct {
 
 // RepoHandoffBlocker highlights an active issue in one repository that directly blocks open work in other repositories.
 type RepoHandoffBlocker struct {
-	IssueID      string   `json:"issue_id"`
-	Title        string   `json:"title"`
-	SourceRepo   string   `json:"source_repo"`
-	BlockedRepos []string `json:"blocked_repos"`
-	BlockedCount int      `json:"blocked_count"`
-	BlockedIDs   []string `json:"blocked_ids"`
+	IssueID      string              `json:"issue_id"`
+	Title        string              `json:"title"`
+	SourceRepo   string              `json:"source_repo"`
+	BlockedRepos []string            `json:"blocked_repos"`
+	BlockedCount int                 `json:"blocked_count"`
+	BlockedIDs   []string            `json:"blocked_ids"`
+	Claimable    bool                `json:"claimable"`
+	NotReady     bool                `json:"not_ready,omitempty"`
+	Actions      *model.IssueActions `json:"actions,omitempty"`
 }
 
 // CrossRepoFlow summarizes cross-repository blocking dependencies and handoff bottlenecks (W32-6).

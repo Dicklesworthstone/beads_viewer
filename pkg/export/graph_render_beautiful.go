@@ -853,6 +853,7 @@ func generateUltimateHTMLWithTime(title, dataHash, graphDataJSON string, nodeCou
             <div class="pathfinder-banner" id="cycle-banner" style="top:3.5rem;border-color:#ef4444;display:none;gap:0.5rem;align-items:center">
                 <span id="cycle-banner-text">🔄 Cycle</span>
                 <button type="button" id="btn-cycle-preview-cut" style="display:none;padding:0.15rem 0.45rem;font-size:0.75rem;background:#d97706;color:#fff;border:none;border-radius:4px;cursor:pointer">Preview Cut</button>
+                <button type="button" id="btn-cycle-copy-cut" data-standalone-cycle-copy-btn style="display:none;padding:0.15rem 0.45rem;font-size:0.75rem;background:#059669;color:#fff;border:none;border-radius:4px;cursor:pointer" title="Copy verified cycle-break command">📋 Copy Cut</button>
                 <button type="button" id="btn-cycle-prev" style="padding:0.15rem 0.45rem;font-size:0.75rem">◀</button>
                 <button type="button" id="btn-cycle-next" style="padding:0.15rem 0.45rem;font-size:0.75rem">▶</button>
                 <button type="button" id="btn-cycle-close" style="padding:0.15rem 0.45rem;font-size:0.75rem">×</button>
@@ -3328,12 +3329,50 @@ function checkStandaloneDepRemoval(fromIdRaw, toIdRaw) {
     newly.sort();
     res.newlyUnblocked = newly;
 
-    const isSafeDepArg = (s) => typeof s === 'string' && s.length > 0 && !s.startsWith('-') && !/[\x00-\x1f\x7f-\x9f]/.test(s);
-    const allowCmd = !isStandaloneMutationBlocked() && DATA.source_kind !== 'workspace';
-    if (allowCmd && !res.crossRepo && isSafeDepArg(fromId) && isSafeDepArg(toId)) {
-        res.command = resolveStandaloneTrackerCLI() + ' dep remove ' + quoteStandaloneWord(fromId) + ' ' + quoteStandaloneWord(toId);
-    }
+    res.command = resolveStandaloneDepRemovalCommand(fromId, toId, fromNode, toNode, res.crossRepo);
     return res;
+}
+function resolveStandaloneDepRemovalCommand(fromId, toId, fromNode, toNode, isCrossRepo) {
+    if (isStandaloneMutationBlocked() || isCrossRepo || !fromId || !toId || fromId === toId) return '';
+    const isSafeDepArg = (s) => typeof s === 'string' && s.length > 0 && !s.startsWith('-') && !/[\x00-\x1f\x7f-\x9f]/.test(s);
+    const hasControlChars = (s) => /[\x00-\x1f\x7f-\x9f]/.test(s);
+    const isWorkspace = DATA.source_kind === 'workspace';
+    const hasRoute = (shell, actionObj) => !isWorkspace || Boolean(actionObj && typeof actionObj.working_directory === 'string' && actionObj.working_directory.trim()) || /^cd\s+--\s+/.test(shell);
+    if (Array.isArray(DATA.cycle_breaks)) {
+        for (let i = 0; i < DATA.cycle_breaks.length; i++) {
+            const cb = DATA.cycle_breaks[i];
+            if (cb && cb.from === fromId && cb.to === toId && typeof cb.action_command === 'string' && cb.action_command.trim()) {
+                const raw = cb.action_command.trim();
+                if (hasRoute(raw, cb.action)) return raw;
+            }
+        }
+    }
+    if (isWorkspace) {
+        const findRawActions = (id, nodeObj) => {
+            if (nodeObj && nodeObj.actions && typeof nodeObj.actions === 'object') return nodeObj.actions;
+            const recs = DATA.triage && Array.isArray(DATA.triage.recommendations) ? DATA.triage.recommendations : [];
+            for (let i = 0; i < recs.length; i++) {
+                if (recs[i] && recs[i].id === id && recs[i].actions && typeof recs[i].actions === 'object') return recs[i].actions;
+            }
+            return null;
+        };
+        const fromAct = findRawActions(fromId, fromNode);
+        const toAct = findRawActions(toId, toNode);
+        const fromWD = fromAct && typeof fromAct.working_directory === 'string' ? fromAct.working_directory.trim() : '';
+        const toWD = toAct && typeof toAct.working_directory === 'string' ? toAct.working_directory.trim() : '';
+        const fromTracker = fromAct && typeof fromAct.tracker === 'string' ? fromAct.tracker.trim().toLowerCase() : '';
+        const toTracker = toAct && typeof toAct.tracker === 'string' ? toAct.tracker.trim().toLowerCase() : '';
+        const fromLocal = fromAct && typeof fromAct.local_id === 'string' ? fromAct.local_id.trim() : '';
+        const toLocal = toAct && typeof toAct.local_id === 'string' ? toAct.local_id.trim() : '';
+        if (fromWD && !hasControlChars(fromWD) && fromWD === toWD && (fromTracker === 'br' || fromTracker === 'bd') && fromTracker === toTracker && isSafeDepArg(fromLocal) && isSafeDepArg(toLocal) && fromLocal !== toLocal) {
+            return 'cd -- ' + quoteStandaloneWord(fromWD) + ' && ' + fromTracker + ' dep remove ' + quoteStandaloneWord(fromLocal) + ' ' + quoteStandaloneWord(toLocal);
+        }
+        return '';
+    }
+    if (isSafeDepArg(fromId) && isSafeDepArg(toId)) {
+        return resolveStandaloneTrackerCLI() + ' dep remove ' + quoteStandaloneWord(fromId) + ' ' + quoteStandaloneWord(toId);
+    }
+    return '';
 }
 function runStandaloneCheckDepRemoval(fromId, toId) {
     cancelPathFinder();
@@ -3403,13 +3442,17 @@ document.getElementById('btn-checkdep-close').onclick = () => {
 // Cycle Inspector (uses exported DATA.cycles + DATA.cycle_breaks)
 let activeCycleIndex = -1;
 let activeCycleBreakEdge = null;
+let activeCycleBreakCommand = '';
 function closeCycleInspector() {
     activeCycleIndex = -1;
     activeCycleBreakEdge = null;
+    activeCycleBreakCommand = '';
     const banner = document.getElementById('cycle-banner');
     if (banner) { banner.style.display = 'none'; banner.classList.remove('visible'); }
     const previewBtn = document.getElementById('btn-cycle-preview-cut');
     if (previewBtn) previewBtn.style.display = 'none';
+    const copyBtn = document.getElementById('btn-cycle-copy-cut');
+    if (copyBtn) copyBtn.style.display = 'none';
     const btn = document.getElementById('btn-cycles');
     if (btn) btn.classList.remove('active');
 }
@@ -3465,11 +3508,28 @@ function showCycleInspector(idx, step = 1) {
     });
     const breakSug = matchingBreaks[0] || null;
     activeCycleBreakEdge = breakSug;
+    const breakFromNode = breakSug && breakSug.from ? graphNodeById.get(breakSug.from) : null;
+    const breakToNode = breakSug && breakSug.to ? graphNodeById.get(breakSug.to) : null;
+    const breakFromRepo = String(breakFromNode && breakFromNode.source_repo || '').trim();
+    const breakToRepo = String(breakToNode && breakToNode.source_repo || '').trim();
+    const breakCrossRepo = Boolean(breakFromRepo && breakToRepo && breakFromRepo.toLowerCase() !== breakToRepo.toLowerCase());
+    activeCycleBreakCommand = (breakSug && breakSug.from && breakSug.to)
+        ? resolveStandaloneDepRemovalCommand(breakSug.from, breakSug.to, breakFromNode, breakToNode, breakCrossRepo)
+        : '';
     const banner = document.getElementById('cycle-banner');
     const textEl = document.getElementById('cycle-banner-text');
     const previewCutBtn = document.getElementById('btn-cycle-preview-cut');
     if (previewCutBtn) {
         previewCutBtn.style.display = (breakSug && breakSug.from && breakSug.to) ? 'inline-block' : 'none';
+    }
+    const copyCutBtn = document.getElementById('btn-cycle-copy-cut');
+    if (copyCutBtn) {
+        copyCutBtn.style.display = activeCycleBreakCommand ? 'inline-block' : 'none';
+        if (activeCycleBreakCommand) {
+            copyCutBtn.dataset.cmd = activeCycleBreakCommand;
+        } else {
+            delete copyCutBtn.dataset.cmd;
+        }
     }
     if (banner && textEl) {
         const pathStr = openCycle.concat([openCycle[0]]).join(' → ');
@@ -3512,6 +3572,11 @@ if (cyclesBtn && Array.isArray(DATA.cycles) && DATA.cycles.length > 0) {
 document.getElementById('btn-cycle-preview-cut').onclick = () => {
     if (activeCycleBreakEdge && activeCycleBreakEdge.from && activeCycleBreakEdge.to) {
         runStandaloneCheckDepRemoval(activeCycleBreakEdge.from, activeCycleBreakEdge.to);
+    }
+};
+document.getElementById('btn-cycle-copy-cut').onclick = () => {
+    if (activeCycleBreakCommand) {
+        copyContextField(activeCycleBreakCommand, 'Cycle cut command');
     }
 };
 document.getElementById('btn-cycle-prev').onclick = () => { if (activeCycleIndex >= 0) showCycleInspector(activeCycleIndex - 1, -1); };

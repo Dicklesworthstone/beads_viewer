@@ -2347,7 +2347,7 @@ function prepareGraphData(layout = null) {
             dependencyState: issue.dependency_state || 'satisfied',
             isActionable: issue.is_actionable !== undefined ? Boolean(issue.is_actionable) : blockerCount === 0,
             notReady: Boolean(issue.is_not_ready || issue.not_ready),
-            isClaimable: Boolean(issue.is_claimable),
+            isClaimable: issue.is_claimable !== undefined ? Boolean(issue.is_claimable) : undefined,
             actions: issue.actions || null,
 
             // Seed the simulation without pinning nodes or preventing dragging.

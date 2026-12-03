@@ -71,11 +71,14 @@ func (t AtRiskThresholds) normalized() AtRiskThresholds {
 
 // AtRiskItem is one sprint bead flagged by DetectAtRisk.
 type AtRiskItem struct {
-	ID       string         `json:"id"`
-	Title    string         `json:"title,omitempty"`
-	Status   string         `json:"status"`
-	Priority int            `json:"priority"`
-	Signals  []AtRiskSignal `json:"signals"`
+	ID        string              `json:"id"`
+	Title     string              `json:"title,omitempty"`
+	Status    string              `json:"status"`
+	Priority  int                 `json:"priority"`
+	Claimable bool                `json:"claimable"`
+	NotReady  bool                `json:"not_ready,omitempty"`
+	Actions   *model.IssueActions `json:"actions,omitempty"`
+	Signals   []AtRiskSignal      `json:"signals"`
 	// Since is the earliest instant that triggered any of the signals: the
 	// start of the blocked period, the last activity, or the last activity of
 	// a stalled blocker.

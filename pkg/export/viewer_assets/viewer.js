@@ -1885,10 +1885,72 @@ function checkProposedDepRemoval(fromIdRaw, toIdRaw, opts = {}) {
   const trackerCLI = (opts.trackerCLI === 'bd' || opts.trackerCLI === 'br')
     ? opts.trackerCLI
     : resolveTrackerCLI(metaCtx, LATEST_TRIAGE_DATA);
-  if (opts.allowCommand !== false && !base.crossRepo && isSafeDepArg(fromId) && isSafeDepArg(toId)) {
+  if (opts.allowCommand !== false && !base.crossRepo && isSafeDepArg(fromId) && isSafeDepArg(toId) && fromId !== toId) {
     base.command = `${trackerCLI} dep remove ${shellQuoteArg(fromId)} ${shellQuoteArg(toId)}`;
+  } else if (opts.allowCommand === false && opts.allowWorkspaceRouted === true && !base.crossRepo && fromId !== toId) {
+    base.command = resolveSameRepoWorkspaceDepRemoveCommand(fromId, toId, null, null, opts.triageData || null);
   }
   return base;
+}
+
+/**
+ * W41-3: Synthesize a verified workspace-routed `cd -- <wd> && <tracker> dep remove <localFrom> <localTo>`
+ * command when both endpoints share the exact same non-empty working_directory and tracker CLI in
+ * persisted `actions_json` (issue_overview_mv) or triage recommendations. Fail-closed on cross-repo
+ * or missing route metadata.
+ */
+function resolveSameRepoWorkspaceDepRemoveCommand(fromId, toId, fromRowOpt = null, toRowOpt = null, triageDataOpt = null) {
+  const isSafeDepArg = (s) => typeof s === 'string' && s.length > 0 && !s.startsWith('-') && !/[\x00-\x1f\x7f-\x9f]/.test(s);
+  const hasControlChars = (s) => /[\x00-\x1f\x7f-\x9f]/.test(s);
+  const triageSrc = triageDataOpt || LATEST_TRIAGE_DATA;
+  const collectTriagePools = (td) => {
+    const pools = [];
+    if (!td || typeof td !== 'object') return pools;
+    const roots = [td, td.triage].filter(Boolean);
+    for (const root of roots) {
+      if (Array.isArray(root.recommendations)) pools.push(root.recommendations);
+      if (Array.isArray(root.quick_ref?.top_picks)) pools.push(root.quick_ref.top_picks);
+      if (Array.isArray(root.recommendations_by_track)) {
+        for (const g of root.recommendations_by_track) {
+          if (Array.isArray(g?.recommendations)) pools.push(g.recommendations);
+        }
+      }
+      if (Array.isArray(root.recommendations_by_label)) {
+        for (const g of root.recommendations_by_label) {
+          if (Array.isArray(g?.recommendations)) pools.push(g.recommendations);
+        }
+      }
+    }
+    return pools;
+  };
+  const triagePools = collectTriagePools(triageSrc);
+  const parseActionsObj = (id, rowOpt) => {
+    const row = rowOpt || getIssueSummaryRow(id);
+    if (row && typeof row.actions_json === 'string' && row.actions_json.trim()) {
+      try {
+        const parsed = JSON.parse(row.actions_json);
+        if (parsed && typeof parsed === 'object') return parsed;
+      } catch {}
+    }
+    for (const pool of triagePools) {
+      for (const r of pool) {
+        if (r && r.id === id && r.actions && typeof r.actions === 'object') return r.actions;
+      }
+    }
+    return null;
+  };
+  const fromAct = parseActionsObj(fromId, fromRowOpt);
+  const toAct = parseActionsObj(toId, toRowOpt);
+  const fromWD = typeof fromAct?.working_directory === 'string' ? fromAct.working_directory.trim() : '';
+  const toWD = typeof toAct?.working_directory === 'string' ? toAct.working_directory.trim() : '';
+  const fromTracker = typeof fromAct?.tracker === 'string' ? fromAct.tracker.trim().toLowerCase() : '';
+  const toTracker = typeof toAct?.tracker === 'string' ? toAct.tracker.trim().toLowerCase() : '';
+  const fromLocal = typeof fromAct?.local_id === 'string' ? fromAct.local_id.trim() : '';
+  const toLocal = typeof toAct?.local_id === 'string' ? toAct.local_id.trim() : '';
+  if (fromWD && !hasControlChars(fromWD) && fromWD === toWD && (fromTracker === 'br' || fromTracker === 'bd') && fromTracker === toTracker && isSafeDepArg(fromLocal) && isSafeDepArg(toLocal) && fromLocal !== toLocal) {
+    return `cd -- ${shellQuoteArg(fromWD)} && ${fromTracker} dep remove ${shellQuoteArg(fromLocal)} ${shellQuoteArg(toLocal)}`;
+  }
+  return '';
 }
 
 if (typeof window !== 'undefined') {
@@ -2074,7 +2136,7 @@ function simulateWhatIfCloseIndices(model, targetIndices) {
 function getIssueSummaryRow(issueId) {
   if (!issueId || !DB_STATE.db) return null;
   const mvCols = typeof getOverviewColumnSet === 'function' ? getOverviewColumnSet() : new Set();
-  const extra = ['is_not_ready', 'is_claimable', 'actions_json'].filter(c => mvCols.has(c));
+  const extra = ['is_not_ready', 'is_claimable', 'actions_json', 'source_repo'].filter(c => mvCols.has(c));
   const extraSql = extra.length > 0 ? `, ${extra.join(', ')}` : '';
   const rows = execQuery(`SELECT id, title, status, priority${extraSql} FROM issue_overview_mv WHERE id = ? LIMIT 1`, [issueId]);
   return rows[0] || null;
@@ -3945,7 +4007,7 @@ function getGraphViewData() {
     is_actionable: Boolean(row.is_actionable),
     is_not_ready: Boolean(Number(row.is_not_ready)),
     not_ready: Boolean(Number(row.is_not_ready)),
-    is_claimable: Boolean(Number(row.is_claimable)),
+    is_claimable: row.is_claimable !== undefined ? Boolean(Number(row.is_claimable)) : undefined,
     actions: row.actions_json ? parseJsonObjectSafe(row.actions_json) : null,
   }));
 
@@ -6370,6 +6432,7 @@ function beadsApp() {
 
     // Loaded git correlation history (populated when data/history.json loads)
     historyData: null,
+    hotspotFilter: '',
     _historyLoadPromise: null,
     _historyLoadAttempted: false,
     _historyLoadGen: 0,
@@ -9078,6 +9141,7 @@ function beadsApp() {
     },
 
     hasProvisionalSourceAuthority() {
+      if (this.meta?.claims_proven === false || this.triageData?.claims_proven === false) return true;
       const sa = this.getTriageSourceAuthority();
       return Boolean(sa && sa.claim_safe !== true);
     },
@@ -9302,7 +9366,9 @@ function beadsApp() {
       const ct = rawCt && (
         validHour(rawCt.create_to_claim_hours) ||
         validHour(rawCt.claim_to_close_hours) ||
-        validHour(rawCt.total_hours)
+        validHour(rawCt.total_hours) ||
+        validHour(rawCt.blocked_hours) ||
+        (Number.isFinite(Number(rawCt.blocked_transitions)) && Number(rawCt.blocked_transitions) > 0)
       ) ? rawCt : null;
       let milestones = [];
       if (Array.isArray(h.milestones)) {
@@ -9332,6 +9398,29 @@ function beadsApp() {
     getFileHotspots() {
       const list = Array.isArray(this.historyData?.file_hotspots) ? this.historyData.file_hotspots : [];
       return list.filter(h => Number(h?.total_beads || 0) >= 2).slice(0, 12);
+    },
+
+    getFilteredFileHotspots() {
+      const all = this.getFileHotspots();
+      const q = String(this.hotspotFilter || '').trim().toLowerCase();
+      if (!q) return all;
+      return all.filter(h => {
+        if (String(h?.path || '').toLowerCase().includes(q)) return true;
+        if (Array.isArray(h?.co_changed) && h.co_changed.some(cf => String(cf || '').toLowerCase().includes(q))) return true;
+        if (Array.isArray(h?.open_bead_ids) && h.open_bead_ids.some(bid => String(bid || '').toLowerCase().includes(q))) return true;
+        return false;
+      });
+    },
+
+    formatBlockedWaitBadge(ct) {
+      if (!ct || typeof ct !== 'object') return '';
+      const hasHours = ct.blocked_hours !== null && ct.blocked_hours !== undefined && ct.blocked_hours !== '' && Number.isFinite(Number(ct.blocked_hours)) && Number(ct.blocked_hours) >= 0;
+      const trans = Number.isFinite(Number(ct.blocked_transitions)) ? Math.max(0, Math.round(Number(ct.blocked_transitions))) : 0;
+      if (!hasHours && trans <= 0) return '';
+      const hrsText = hasHours ? this.formatLifecycleHours(ct.blocked_hours) : '';
+      if (hrsText && trans > 0) return `Blocked: ${hrsText} (${trans}x)`;
+      if (hrsText) return `Blocked: ${hrsText}`;
+      return `Blocked: ${trans}x`;
     },
 
     getImpactClusters() {
@@ -9532,7 +9621,7 @@ function beadsApp() {
         ? this.getRoutedActionCommand(actions.claim?.shell, actions.claim)
         : '';
       const rawShow = typeof actions.show?.shell === 'string' ? actions.show.shell.trim() : '';
-      const isWorkspace = this.meta?.source_kind === 'workspace' || this.triageData?.source_kind === 'workspace';
+      const isWorkspace = this.meta?.source_kind === 'workspace' || this.triageData?.source_kind === 'workspace' || this.driftData?.source_kind === 'workspace';
       const showHasRoute = !isWorkspace || Boolean(actions.show?.working_directory && String(actions.show.working_directory).trim()) || /^cd\s+--\s+/.test(rawShow);
       const showShell = rawShow && showHasRoute ? rawShow : '';
       if (!claimShell && !showShell) return null;
@@ -9562,11 +9651,14 @@ function beadsApp() {
       let actions = null;
       let matchedRec = null;
       for (const pool of pools) {
-        const rec = pool.find(r => r && r.id === issueId && r.actions);
+        const rec = pool.find(r => r && r.id === issueId);
         if (rec) {
-          actions = rec.actions;
-          matchedRec = rec;
-          break;
+          if (!matchedRec) matchedRec = rec;
+          if (rec.actions && (rec.actions.claim?.shell || rec.actions.show?.shell)) {
+            actions = rec.actions;
+            matchedRec = rec;
+            break;
+          }
         }
       }
       let dbRow = null;
@@ -9597,7 +9689,7 @@ function beadsApp() {
         matchedRec?.claimable === false ||
         (dbRow && dbRow.is_claimable !== undefined && !Number(dbRow.is_claimable))
       );
-      return this.resolveActionsForDisplay(actions, issueStatus, {
+      return this.resolveActionsForDisplay(actions, issueStatus || matchedRec?.status || dbRow?.status || null, {
         not_ready: effNotReady,
         is_blocked: effBlocked,
         claimable: effClaimable,
@@ -9814,12 +9906,14 @@ function beadsApp() {
     canEmitMutationCommand() {
       return this.canEmitRoutedMutationCommand() &&
         this.meta?.source_kind !== 'workspace' &&
-        this.triageData?.source_kind !== 'workspace';
+        this.triageData?.source_kind !== 'workspace' &&
+        this.driftData?.source_kind !== 'workspace';
     },
 
     evaluateModalDepRemoval(fromId, toId) {
       const allowCommand = this.canEmitMutationCommand();
-      const result = checkProposedDepRemoval(fromId, toId, { allowCommand, trackerCLI: this.getTrackerCLI() });
+      const allowWorkspaceRouted = this.canEmitRoutedMutationCommand();
+      const result = checkProposedDepRemoval(fromId, toId, { allowCommand, allowWorkspaceRouted, trackerCLI: this.getTrackerCLI(), triageData: this.triageData });
       this.modalDepRemovalResult = result;
       return result;
     },
@@ -9991,9 +10085,39 @@ function beadsApp() {
       return out;
     },
 
+    getCycleBreakCommand(fromIdRaw, toIdRaw) {
+      const fromId = String(fromIdRaw || '').trim();
+      const toId = String(toIdRaw || '').trim();
+      if (!fromId || !toId || fromId === toId || !this.canEmitRoutedMutationCommand()) return '';
+      const fromRow = getIssueSummaryRow(fromId);
+      const toRow = getIssueSummaryRow(toId);
+      if (!fromRow || !toRow) return '';
+      const fromRepo = String(fromRow.source_repo || '').trim();
+      const toRepo = String(toRow.source_repo || '').trim();
+      if (fromRepo && toRepo && fromRepo.toLowerCase() !== toRepo.toLowerCase()) return '';
+      const isWorkspace = this.meta?.source_kind === 'workspace' ||
+        this.triageData?.source_kind === 'workspace' ||
+        this.driftData?.source_kind === 'workspace';
+      if (isWorkspace) {
+        return resolveSameRepoWorkspaceDepRemoveCommand(fromId, toId, fromRow, toRow, this.triageData);
+      }
+      const isSafeDepArg = (s) => typeof s === 'string' && s.length > 0 && !s.startsWith('-') && !/[\x00-\x1f\x7f-\x9f]/.test(s);
+      if (!isSafeDepArg(fromId) || !isSafeDepArg(toId)) return '';
+      return `${this.getTrackerCLI()} dep remove ${shellQuoteArg(fromId)} ${shellQuoteArg(toId)}`;
+    },
+
+    async preflightCycleBreakInGraph(fromIdRaw, toIdRaw) {
+      const fromId = String(fromIdRaw || '').trim();
+      const toId = String(toIdRaw || '').trim();
+      if (!fromId || !toId) return;
+      await this.initForceGraph();
+      this.evaluateGraphCheckDepRemoval(fromId, toId);
+    },
+
     evaluateGraphCheckDepRemoval(fromId, toId) {
       const allowCommand = this.canEmitMutationCommand();
-      const result = checkProposedDepRemoval(fromId, toId, { allowCommand, trackerCLI: this.getTrackerCLI() });
+      const allowWorkspaceRouted = this.canEmitRoutedMutationCommand();
+      const result = checkProposedDepRemoval(fromId, toId, { allowCommand, allowWorkspaceRouted, trackerCLI: this.getTrackerCLI(), triageData: this.triageData });
       this.graphCheckDepMode = false;
       this.graphCheckDepFromId = result.fromId;
       this.graphCheckDepResult = result;

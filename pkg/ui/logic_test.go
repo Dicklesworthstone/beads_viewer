@@ -13853,3 +13853,252 @@ func TestPass35_And_Wave40_TUI(t *testing.T) {
 		}
 	})
 }
+
+func TestPass37AndWave41_TUIClosures(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	mkOrigin := func(id string) *model.IssueOrigin {
+		return &model.IssueOrigin{
+			Tracker:          "br",
+			Database:         "/repo/.beads/beads.db",
+			Executable:       "/usr/local/bin/br",
+			WorkingDirectory: "/repo",
+			TrackerDirectory: "/repo/.beads",
+			LocalID:          id,
+			SupportsClaim:    true,
+		}
+	}
+	issues := []model.Issue{
+		{ID: "ROOT-1", Title: "Core ready blocker", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeTask, Labels: []string{"backend"}, CreatedAt: now.Add(-48 * time.Hour), UpdatedAt: now, Origin: mkOrigin("ROOT-1")},
+		{ID: "NR-1", Title: "Draft not-ready blocker", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeTask, Labels: []string{"backend", "wip"}, CreatedAt: now.Add(-48 * time.Hour), UpdatedAt: now, Origin: mkOrigin("NR-1")},
+		{ID: "DEP-1", Title: "Frontend dependent", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeTask, Labels: []string{"frontend"}, CreatedAt: now.Add(-24 * time.Hour), UpdatedAt: now, Origin: mkOrigin("DEP-1"),
+			Dependencies: []*model.Dependency{
+				{IssueID: "DEP-1", DependsOnID: "ROOT-1", Type: model.DepBlocks},
+				{IssueID: "DEP-1", DependsOnID: "NR-1", Type: model.DepBlocks},
+			}},
+		{ID: "DEP-2", Title: "Second frontend dependent", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeTask, Labels: []string{"frontend"}, CreatedAt: now.Add(-24 * time.Hour), UpdatedAt: now, Origin: mkOrigin("DEP-2"),
+			Dependencies: []*model.Dependency{{IssueID: "DEP-2", DependsOnID: "ROOT-1", Type: model.DepBlocks}}},
+	}
+
+	t.Setenv("BV_ROBOT_NOT_READY_LABELS", "wip")
+	clipOut := filepath.Join(t.TempDir(), "clip.txt")
+	fakeBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fakeBin, "xclip"), []byte("#!/usr/bin/env bash\ncat > \""+clipOut+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DISPLAY", ":99")
+	t.Setenv("WAYLAND_DISPLAY", "")
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	readClip := func() string {
+		b, _ := os.ReadFile(clipOut)
+		return string(b)
+	}
+
+	m := NewModel(copyIssues(issues), nil, "/repo/.beads/beads.db", ReadinessScope{Authority: model.NewReadinessIndex(issues), ReferenceNow: now})
+	m.width = 140
+	m.height = 42
+	m.isSplitView = true
+	m.updateListDelegate()
+
+	// 1. A37-P1-2: Live provisional/degraded source (isExplicitDB=true) pressing Y falls through to read-only `show` (no --claim),
+	// while sourceStaleReason and timeTravelMode remain disabled.
+	m.isExplicitDB = true
+	_ = os.WriteFile(clipOut, nil, 0o644)
+	cmdProv := m.copyIssueTrackerCommandCmd("ROOT-1", false)
+	if cmdProv == nil {
+		t.Fatalf("A37-P1-2 expected live provisional Y to fall through to read-only show, got nil cmd (status=%q)", m.statusMsg)
+	}
+	cmdProv()
+	if got := readClip(); !strings.Contains(got, "'show'") || strings.Contains(got, "--claim") {
+		t.Fatalf("A37-P1-2 expected read-only show command on provisional live source, got %q", got)
+	}
+	m.isExplicitDB = false
+	m.sourceStaleReason = "stale sqlite"
+	if cmdStale := m.copyIssueTrackerCommandCmd("ROOT-1", false); cmdStale != nil {
+		t.Fatalf("A37-P1-2 sourceStaleReason must keep commands disabled, got non-nil cmd")
+	}
+	m.sourceStaleReason = ""
+	m.timeTravelMode = true
+	if cmdHist := m.copyIssueTrackerCommandCmd("ROOT-1", false); cmdHist != nil {
+		t.Fatalf("A37-P1-2 timeTravelMode must keep commands disabled, got non-nil cmd")
+	}
+	m.timeTravelMode = false
+
+	// 2. A37-P2-3: SnapshotReadyMsg live reload in SortDefault unconditionally refreshes IssueDelegate.Readiness.
+	m.sortMode = SortDefault
+	m.list.SetSize(120, 20)
+	reloaded := copyIssues(issues)
+	reloaded[0].Labels = append(append([]string(nil), reloaded[0].Labels...), "wip")
+	snap := NewSnapshotBuilder(reloaded, model.NewReadinessIndex(reloaded)).Build()
+	m.Update(SnapshotReadyMsg{Snapshot: snap})
+	m.selectListIssueByID("ROOT-1")
+	listViewAfterReload := ansi.Strip(m.list.View())
+	if !strings.Contains(listViewAfterReload, "ROOT-1") || !strings.Contains(listViewAfterReload, "[not-ready]") {
+		t.Fatalf("A37-P2-3 SnapshotReadyMsg in SortDefault failed to refresh list delegate readiness for ROOT-1:\n%s", listViewAfterReload)
+	}
+	// Restore clean readiness for remaining checks.
+	m.Update(SnapshotReadyMsg{Snapshot: NewSnapshotBuilder(copyIssues(issues), model.NewReadinessIndex(issues)).Build()})
+
+	// 3. W41-4: Detail View Per-Issue Alerts renders guarded command live, and withholds mutating command in time-travel mode.
+	m.alerts = []drift.Alert{
+		{
+			Type:            drift.AlertBlockingCascade,
+			Severity:        drift.SeverityWarning,
+			IssueID:         "ROOT-1",
+			Message:         "ROOT-1 blocks 2 issues",
+			SuggestedAction: "Claim ROOT-1",
+			ActionCommand:   "br update --json --claim -- 'ROOT-1'",
+		},
+	}
+	m.selectListIssueByID("ROOT-1")
+	m.viewport.Width = 120
+	m.viewport.Height = 60
+	m.updateViewportContent()
+	liveMD := ansi.Strip(m.viewport.View())
+	if !strings.Contains(liveMD, "br update --json --claim -- 'ROOT-1'") {
+		t.Fatalf("W41-4 live Detail View Per-Issue Alerts missing verified alert command:\n%s", liveMD)
+	}
+	m.timeTravelMode = true
+	m.updateViewportContent()
+	histMD := ansi.Strip(m.viewport.View())
+	if strings.Contains(histMD, "br update --json --claim -- 'ROOT-1'") {
+		t.Fatalf("W41-4 historical Detail View Per-Issue Alerts leaked mutating alert command:\n%s", histMD)
+	}
+	m.timeTravelMode = false
+
+	// 4. W41-5 (Insights): 'W' toggles Batch What-If in Insights, renders [W] & [not-ready], and Esc clears batch first.
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("i")})
+	if m.focused != focusInsights {
+		t.Fatalf("W41-5 expected focusInsights after 'i', got %v", m.focused)
+	}
+	m.insightsPanel.focusedPanel = PanelPriority
+	m.insightsPanel.SetReadiness(m.exportReadiness())
+	if !m.insightsPanel.isIssueNotReady("NR-1") || m.insightsPanel.isIssueNotReady("ROOT-1") {
+		t.Fatalf("W41-5 InsightsModel.isIssueNotReady mismatch: NR-1=%v ROOT-1=%v",
+			m.insightsPanel.isIssueNotReady("NR-1"), m.insightsPanel.isIssueNotReady("ROOT-1"))
+	}
+	selBeforeW := m.insightsPanel.SelectedIssueID()
+	if selBeforeW == "" {
+		t.Fatalf("W41-5 expected non-empty selected Insights issue")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("W")})
+	if len(m.listWhatIfBatchIDs) != 1 || m.listWhatIfBatchIDs[0] != selBeforeW || !m.insightsPanel.whatIfBatchSet[selBeforeW] {
+		t.Fatalf("W41-5 Insights 'W' did not toggle %s into batch: ids=%v", selBeforeW, m.listWhatIfBatchIDs)
+	}
+	rowStr := ansi.Strip(m.insightsPanel.renderInsightRow(selBeforeW, 1.0, 90, true, m.theme))
+	if !strings.Contains(rowStr, "[W]") {
+		t.Fatalf("W41-5 Insights row missing [W] badge: %q", rowStr)
+	}
+	nrRowStr := ansi.Strip(m.insightsPanel.renderInsightRow("NR-1", 0.5, 90, false, m.theme))
+	if !strings.Contains(nrRowStr, "[not-ready]") {
+		t.Fatalf("W41-5 Insights row missing [not-ready] badge for NR-1: %q", nrRowStr)
+	}
+	// Esc clears batch first while staying in Insights, second Esc exits Insights.
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.focused != focusInsights || len(m.listWhatIfBatchIDs) != 0 {
+		t.Fatalf("W41-5 first Esc in Insights should clear batch and stay in Insights: focus=%v batch=%v", m.focused, m.listWhatIfBatchIDs)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.focused != focusList {
+		t.Fatalf("W41-5 second Esc should exit Insights to focusList, got %v", m.focused)
+	}
+
+	// 5. W41-5 (Flow Matrix): [not-ready] badge on drilldown + 'u' selects top cascade unblocker so Y copies command.
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("f")})
+	if m.focused != focusFlowMatrix {
+		t.Fatalf("W41-5 expected focusFlowMatrix after 'f', got %v", m.focused)
+	}
+	m.flowMatrix.OpenDrilldown()
+	ddView := ansi.Strip(m.flowMatrix.View())
+	if !strings.Contains(ddView, "[not-ready]") {
+		t.Fatalf("W41-5 Flow Matrix drilldown missing [not-ready] badge for NR-1:\n%s", ddView)
+	}
+	m.flowMatrix.showDrilldown = false
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("u")})
+	topSel := m.flowMatrix.SelectedDrilldownIssue()
+	if topSel == nil && m.flowDetailID == "" {
+		t.Fatalf("W41-5 Flow Matrix 'u' failed to select top cascade unblocker (status=%q)", m.statusMsg)
+	}
+	_ = os.WriteFile(clipOut, nil, 0o644)
+	_, cmdFlowY := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("Y")})
+	if cmdFlowY == nil {
+		t.Fatalf("W41-5 Flow Matrix 'Y' after 'u' returned nil cmd (status=%q)", m.statusMsg)
+	}
+	cmdFlowY()
+	if got := readClip(); !strings.Contains(got, "br") {
+		t.Fatalf("W41-5 Flow Matrix 'Y' after 'u' expected verified br command, got %q", got)
+	}
+	m.flowDetailID = ""
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// 6. W41-5 (Global '!' Alerts modal): opens from every major view and restores exact underlying focus on Esc / '!'.
+	m.sprints = []model.Sprint{{ID: "sp-1", Name: "Sprint 1", StartDate: now.AddDate(0, 0, -1), EndDate: now.AddDate(0, 0, 5), BeadIDs: []string{"ROOT-1", "DEP-1"}}}
+	viewChecks := []struct {
+		name  string
+		enter func()
+		want  focus
+	}{
+		{name: "board", enter: func() { m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("b")}) }, want: focusBoard},
+		{name: "graph", enter: func() { m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("g")}) }, want: focusGraph},
+		{name: "insights", enter: func() { m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("i")}) }, want: focusInsights},
+		{name: "tree", enter: func() { m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")}) }, want: focusTree},
+		{name: "actionable", enter: func() { m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")}) }, want: focusActionable},
+		{name: "flow", enter: func() { m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("f")}) }, want: focusFlowMatrix},
+		{name: "sprint", enter: func() { m.openSprintView() }, want: focusSprint},
+		{name: "detail", enter: func() { m.resetUnderlyingViewToMainList(); m.focused = focusDetail }, want: focusDetail},
+	}
+	for _, vc := range viewChecks {
+		m.resetUnderlyingViewToMainList()
+		m.focused = focusList
+		vc.enter()
+		if m.focused != vc.want {
+			t.Fatalf("W41-5 setup %s expected focus %v, got %v", vc.name, vc.want, m.focused)
+		}
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("!")})
+		if !m.showAlertsPanel {
+			t.Fatalf("W41-5 '!' from %s did not open Alerts panel", vc.name)
+		}
+		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		if m.showAlertsPanel || m.focused != vc.want {
+			t.Fatalf("W41-5 Esc closing Alerts from %s expected focus=%v, got open=%v focus=%v", vc.name, vc.want, m.showAlertsPanel, m.focused)
+		}
+		// Also test toggle-close via '!' directly.
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("!")})
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("!")})
+		if m.showAlertsPanel || m.focused != vc.want {
+			t.Fatalf("W41-5 '!' toggle-closing Alerts from %s expected focus=%v, got open=%v focus=%v", vc.name, vc.want, m.showAlertsPanel, m.focused)
+		}
+	}
+
+	// 7. Pass 38 TUI regressions:
+	//    - A38-P1-6: Detail View alert with only prose SuggestedAction (no ActionCommand) must NOT render prose twice.
+	//    - A38-P1-7: alertCopyCommand must withhold even read-only stale_issue command when sourceStaleReason != "".
+	//    - A38-P2-11: refreshFlowMatrix() must preserve flowDetailID opened by 'u' across live reloads.
+	m.resetUnderlyingViewToMainList()
+	m.focused = focusList
+	m.alerts = []drift.Alert{
+		{Type: drift.AlertStaleIssue, Severity: drift.SeverityWarning, IssueID: "ROOT-1", Message: "Prose only alert", SuggestedAction: "Inspect backlog triage notes"},
+		{Type: drift.AlertStaleIssue, Severity: drift.SeverityWarning, IssueID: "ROOT-1", Message: "Verified show alert", ActionCommand: "br show --json -- 'ROOT-1'"},
+	}
+	m.updateViewportContent()
+	vpProse := ansi.Strip(m.viewport.View())
+	if strings.Count(vpProse, "Inspect backlog triage notes") != 1 {
+		t.Fatalf("A38-P1-6 prose SuggestedAction duplicated in Detail View alerts:\n%s", vpProse)
+	}
+	m.sourceStaleReason = "SQLite snapshot is behind JSONL"
+	if cmd, _, ok := m.alertCopyCommand(m.alerts[1]); ok || cmd != "" {
+		t.Fatalf("A38-P1-7 stale session leaked read-only alert command: %q", cmd)
+	}
+	m.sourceStaleReason = ""
+
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("f")})
+	topCasc := m.flowMatrix.TopCascadeUnblockerIssue()
+	if topCasc == nil {
+		t.Fatalf("A38-P2-11 expected non-nil TopCascadeUnblockerIssue in Flow Matrix")
+	}
+	m.flowDetailID = topCasc.ID
+	m.refreshFlowMatrix()
+	if m.flowDetailID != topCasc.ID {
+		t.Fatalf("A38-P2-11 refreshFlowMatrix() prematurely cleared active cascade flowDetailID=%q (want %q)", m.flowDetailID, topCasc.ID)
+	}
+	m.flowDetailID = ""
+}

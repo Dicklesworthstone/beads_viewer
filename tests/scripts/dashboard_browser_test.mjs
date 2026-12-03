@@ -3218,10 +3218,11 @@ async function capabilitiesJourney(page) {
       const prioCmd = 'cd -- /repo && bd update --json --priority=0 -- cap-auth-root';
       appData.meta = Object.assign({}, origMeta || {}, { source_authority: { state: 'authoritative_sqlite', claim_safe: true }, source_kind: 'sqlite', tracker_cli: 'bd' });
       appData.triageData = Object.assign({}, origTriage || {}, {
+        triage: undefined,
         source_authority: { state: 'authoritative_sqlite', claim_safe: true },
         source_kind: 'sqlite',
         recommendations: [
-          { id: 'cap-auth-root', title: 'Auth root', actions: { tracker: 'bd', claim: { shell: claimCmd }, show: { shell: showCmd } } },
+          { id: 'cap-auth-root', title: 'Auth root', claimable: true, actions: { tracker: 'bd', claim: { shell: claimCmd }, show: { shell: showCmd } } },
         ],
       });
       appData.forecastData = Object.assign({}, origForecast || {}, {
@@ -3230,6 +3231,10 @@ async function capabilitiesJourney(page) {
         ],
       });
       await appData.selectIssue('cap-auth-root');
+      // capabilities-fixture is a JSONL cycle fixture so SQLite is_claimable=0; set synthetic live readiness to match the synthetic claimable recommendation above.
+      if (appData.selectedIssue) {
+        appData.selectedIssue = Object.assign({}, appData.selectedIssue, { is_claimable: 1, is_not_ready: 0 });
+      }
       await new Promise(r => setTimeout(r, 80));
       const claimBtnLive = document.querySelector('[data-modal-claim-cmd]');
       const showBtnLive = document.querySelector('[data-modal-show-cmd]');
@@ -3655,6 +3660,252 @@ async function capabilitiesJourney(page) {
     sprintTableEnrichedOk: true,
     dynamicDepLabelOk: true,
   }, `Pass 35 + Wave 40 SPA checks: ${JSON.stringify(pass35AndWave40SpaChecks)} sprintDiag=${JSON.stringify(sprintDiag)}`);
+
+  // Pass 37 (B37-P1-1..B37-P2-3) + Wave 41 (W41-1..W41-3, W41-6) real Chrome SPA checks:
+  // SQLite MV readiness & compact actions_json columns, #11+ fallback action lookup, Table/Board/Tree/Modal/Graph Drawer
+  // [not-ready] badges & actions, Insights Suggested Fixes Preflight Cut + Copy Cut, same-repo workspace dep removal vs
+  // cross-repo fail-closed, Insights Label Top Unblocks & Cross-Repo Claim buttons, Code Hotspots filter, and Modal blocked wait!
+  const pass37AndWave41SpaCheck = await evaluate(page, `(async () => {
+    const appData = ${app};
+    const origMeta = appData.meta;
+    const origTriage = appData.triageData;
+    const origDrift = appData.driftData;
+    const origHasDrift = appData.hasDrift;
+    const origLabels = appData.labelsData;
+    const origHistory = appData.historyData;
+    const origHotspotFilter = appData.hotspotFilter;
+    const origSelected = appData.selectedIssue;
+    const origGraphDetail = appData.graphDetailNode;
+    const origCheckDepRes = appData.graphCheckDepResult;
+    const origView = appData.view;
+    const origHash = window.location.hash;
+    const origCopied = appData.copiedCommandText;
+    try {
+      // 1. W41-1: Real SQLite issue_overview_mv carries is_not_ready, is_claimable, actions_json.
+      const mvCols = execQuery('PRAGMA table_info(issue_overview_mv)').map(r => r.name);
+      const mvReadinessColsOk = mvCols.includes('is_not_ready') && mvCols.includes('is_claimable') && mvCols.includes('actions_json');
+
+      // 2. W41-1: #11+ issue (absent from triageData.recommendations) falls back cleanly to persisted readiness.actions_json,
+      //    and readiness/not_ready veto suppresses Claim while keeping Show!
+      appData.meta = { ...(origMeta || {}), source_kind: 'sqlite', tracker_cli: 'br', source_authority: { state: 'authoritative_sqlite', claim_safe: true } };
+      appData.triageData = { ...(origTriage || {}), triage: undefined, source_kind: 'sqlite', source_authority: { state: 'authoritative_sqlite', claim_safe: true }, recommendations: [], recommendations_by_track: [], recommendations_by_label: [] };
+      const fallbackReady = appData.getIssueActionCommands('synth-rank-15', 'open', {
+        is_claimable: true,
+        is_not_ready: false,
+        actions_json: JSON.stringify({ tracker: 'br', local_id: 'synth-rank-15', working_directory: '/repo', claim: { shell: "br update --json --claim -- 'synth-rank-15'" }, show: { shell: "br show --json -- 'synth-rank-15'" } }),
+      });
+      const fallbackNotReady = appData.getIssueActionCommands('synth-rank-16', 'open', {
+        is_claimable: true,
+        is_not_ready: true,
+        actions_json: JSON.stringify({ tracker: 'br', local_id: 'synth-rank-16', working_directory: '/repo', claim: { shell: "br update --json --claim -- 'synth-rank-16'" }, show: { shell: "br show --json -- 'synth-rank-16'" } }),
+      });
+      const rank15FallbackOk = Boolean(fallbackReady?.claim?.shell?.includes('--claim') && fallbackReady?.show?.shell?.includes('show')) &&
+        Boolean(!fallbackNotReady?.claim && fallbackNotReady?.show?.shell?.includes('show'));
+
+      // 3. B37-P2-2: driftData fallback for provisional authority & case-insensitive alert dedupe backfilling action.
+      appData.meta = { ...(origMeta || {}), source_kind: 'jsonl', source_authority: null };
+      appData.triageData = {
+        ...(origTriage || {}),
+        triage: undefined,
+        source_authority: null,
+        alerts: [{ type: 'STALE_ISSUE', severity: 'warning', issue_id: 'cap-auth-root', message: 'Issue stale > 14d' }],
+      };
+      appData.driftData = {
+        source_authority: { state: 'provisional_jsonl', claim_safe: false },
+        alerts: [{ type: 'stale_issue', severity: 'warning', issue_id: 'cap-auth-root', message: 'Issue stale > 14d', action_command: "br show --json -- 'cap-auth-root'" }],
+      };
+      appData.hasDrift = true;
+      const provFromDriftOk = appData.hasProvisionalSourceAuthority() === true;
+      const issueAlerts = appData.getIssueAlerts('cap-auth-root');
+      const dedupeBackfillOk = issueAlerts.filter(a => String(a.type || '').toLowerCase() === 'stale_issue').length === 1 &&
+        Boolean(issueAlerts.find(a => String(a.type || '').toLowerCase() === 'stale_issue')?.action_command?.includes('show'));
+
+      // 4. W41-2 + W41-3 + W41-6 on #/insights:
+      //    - #insights-label-top-unblocks & #insights-cross-repo-card render [not-ready] + guarded Claim buttons
+      //    - Suggested Fixes renders [data-insights-cycle-preflight-btn] & [data-insights-cycle-copy-btn]
+      //    - #insights-hotspots-filter filters Code Hotspots client-side
+      appData.meta = { ...(origMeta || {}), source_kind: 'sqlite', tracker_cli: 'br', source_authority: { state: 'authoritative_sqlite', claim_safe: true } };
+      appData.driftData = origDrift;
+      appData.hasDrift = origHasDrift;
+      appData.triageData = {
+        ...(origTriage || {}),
+        triage: undefined,
+        recommendations: [],
+        recommendations_by_track: [],
+        recommendations_by_label: [],
+        source_kind: 'sqlite',
+        source_authority: { state: 'authoritative_sqlite', claim_safe: true },
+        project_health: {
+          ...(origTriage?.project_health || {}),
+          cross_repo_flow: {
+            repos: ['api', 'web'],
+            total_cross_repo_deps: 1,
+            dependencies: [{ from_repo: 'api', to_repo: 'web', issue_count: 1 }],
+            top_handoff_blockers: [
+              { issue_id: 'cap-auth-root', title: 'Auth root', source_repo: 'api', blocked_repos: ['web'], blocked_count: 2, claimable: true, not_ready: false, actions: { claim: { shell: "br update --json --claim -- 'cap-auth-root'" }, show: { shell: "br show --json -- 'cap-auth-root'" } } },
+              { issue_id: 'cap-auth-ui', title: 'Auth UI', source_repo: 'api', blocked_repos: ['web'], blocked_count: 1, claimable: false, not_ready: true, actions: { show: { shell: "br show --json -- 'cap-auth-ui'" } } },
+            ],
+          },
+        },
+      };
+      appData.labelsData = {
+        ...(origLabels || {}),
+        total_labels: Math.max(1, Number(origLabels?.total_labels || 1)),
+        top_unblocks: [
+          { issue_id: 'cap-auth-root', label: 'auth', unblocks_count: 2, claimable: true, not_ready: false, actions: { claim: { shell: "br update --json --claim -- 'cap-auth-root'" } } },
+          { issue_id: 'cap-auth-ui', label: 'auth', unblocks_count: 1, claimable: false, not_ready: true, actions: { show: { shell: "br show --json -- 'cap-auth-ui'" } } },
+        ],
+      };
+      appData.historyData = {
+        ...(origHistory || {}),
+        file_hotspots: [
+          { path: 'pkg/auth/login.go', total_beads: 4, open_beads: 2, closed_beads: 2, open_bead_ids: ['cap-auth-root'], co_changed: ['pkg/auth/token.go'] },
+          { path: 'pkg/billing/invoice.go', total_beads: 3, open_beads: 1, closed_beads: 2, open_bead_ids: ['cap-billing-a'], co_changed: ['pkg/billing/tax.go'] },
+        ],
+        histories: {
+          ...(origHistory?.histories || {}),
+          'cap-auth-root': {
+            cycle_time: { create_to_claim_hours: 2.5, total_hours: 10.0, blocked_hours: 4.5, blocked_transitions: 2 },
+            milestones: { created: '2026-06-01T00:00:00Z' },
+          },
+        },
+      };
+      appData.view = 'insights';
+      await new Promise(r => setTimeout(r, 80));
+
+      appData.copiedCommandText = '';
+      const crNotReady = [...document.querySelectorAll('#insights-cross-repo-card [data-cross-repo-not-ready]')].filter(el => el.offsetParent !== null).length;
+      const crClaimBtns = [...document.querySelectorAll('#insights-cross-repo-card [data-cross-repo-claim-cmd]')].filter(el => el.offsetParent !== null);
+      if (crClaimBtns.length > 0) crClaimBtns[0].click();
+      const crossRepoUiOk = crNotReady === 1 && crClaimBtns.length === 1 && String(appData.copiedCommandText || '').includes('--claim');
+
+      appData.copiedCommandText = '';
+      const lbNotReady = [...document.querySelectorAll('#insights-label-top-unblocks [data-label-unblock-not-ready]')].filter(el => el.offsetParent !== null).length;
+      const lbClaimBtns = [...document.querySelectorAll('#insights-label-top-unblocks [data-label-unblock-claim-cmd]')].filter(el => el.offsetParent !== null);
+      if (lbClaimBtns.length > 0) lbClaimBtns[0].click();
+      const labelUnblockUiOk = lbNotReady === 1 && lbClaimBtns.length === 1 && String(appData.copiedCommandText || '').includes('--claim');
+
+      // W41-6: Code Hotspots filter input filters by path/co-change/bead ID cleanly.
+      const hsInput = document.getElementById('insights-hotspots-filter');
+      appData.hotspotFilter = 'token.go';
+      await new Promise(r => setTimeout(r, 40));
+      const hsFilteredToken = appData.getFilteredFileHotspots().map(h => h.path);
+      appData.hotspotFilter = 'cap-billing-a';
+      await new Promise(r => setTimeout(r, 40));
+      const hsFilteredBead = appData.getFilteredFileHotspots().map(h => h.path);
+      appData.hotspotFilter = 'no-match-zzz';
+      await new Promise(r => setTimeout(r, 40));
+      const hsFilteredNone = appData.getFilteredFileHotspots().length;
+      const hotspotsFilterOk = Boolean(hsInput) &&
+        hsFilteredToken.length === 1 && hsFilteredToken[0] === 'pkg/auth/login.go' &&
+        hsFilteredBead.length === 1 && hsFilteredBead[0] === 'pkg/billing/invoice.go' &&
+        hsFilteredNone === 0;
+
+      // W41-3: Insights Suggested Fixes Copy Cut + Preflight Cut (really clicks Preflight Cut -> opens Graph View!)
+      appData.copiedCommandText = '';
+      const cycPreflightBtns = [...document.querySelectorAll('[data-insights-cycle-preflight-btn]')].filter(el => el.offsetParent !== null);
+      const cycCopyBtns = [...document.querySelectorAll('[data-insights-cycle-copy-btn]')].filter(el => el.offsetParent !== null);
+      if (cycCopyBtns.length > 0) cycCopyBtns[0].click();
+      const copiedCycleCmd = String(appData.copiedCommandText || '');
+      let preflightOpenedGraph = false;
+      if (cycPreflightBtns.length > 0) {
+        cycPreflightBtns[0].click();
+        await new Promise(r => setTimeout(r, 150));
+        preflightOpenedGraph = appData.view === 'graph' && Boolean(appData.graphCheckDepResult && appData.graphCheckDepResult.exists);
+      }
+      const insightsCycleCutOk = cycPreflightBtns.length > 0 && cycCopyBtns.length > 0 && copiedCycleCmd.includes('dep remove') && preflightOpenedGraph;
+
+      // W41-6: Modal Lifecycle renders [data-cycle-blocked] badge with blocked duration & transition count.
+      appData.showIssue('cap-auth-root');
+      await new Promise(r => setTimeout(r, 80));
+      const blockedBadgeEl = document.querySelector('#modal-lifecycle [data-cycle-blocked]');
+      const modalBlockedWaitOk = Boolean(blockedBadgeEl && blockedBadgeEl.offsetParent !== null &&
+        blockedBadgeEl.textContent.includes('Blocked:') && blockedBadgeEl.textContent.includes('(2x)'));
+      appData.closeIssue();
+      await new Promise(r => setTimeout(r, 80));
+
+      // W41-3: Same-repo workspace dep removal emits cd -- <wd> && br dep remove; cross-repo fails closed!
+      appData.meta = { ...(origMeta || {}), source_kind: 'workspace', source_authority: { state: 'authoritative_sqlite', claim_safe: true } };
+      appData.triageData = {
+        ...(origTriage || {}),
+        triage: undefined,
+        source_kind: 'workspace',
+        source_authority: { state: 'authoritative_sqlite', claim_safe: true },
+        recommendations: [
+          { id: 'cap-auth-root', actions: { tracker: 'br', local_id: 'auth-root', working_directory: '/ws/api' } },
+          { id: 'cap-auth-ui', actions: { tracker: 'br', local_id: 'auth-ui', working_directory: '/ws/api' } },
+          { id: 'cap-billing-a', actions: { tracker: 'br', local_id: 'bill-a', working_directory: '/ws/billing' } },
+        ],
+      };
+      const sameRepoWsCmd = appData.getCycleBreakCommand('cap-auth-root', 'cap-auth-ui');
+      const diffDirWsCmd = appData.getCycleBreakCommand('cap-auth-root', 'cap-billing-a');
+      appData.triageData.recommendations[0].actions.working_directory = '/ws/my api';
+      appData.triageData.recommendations[1].actions.working_directory = '/ws/my api';
+      const spacedWsCmd = appData.getCycleBreakCommand('cap-auth-root', 'cap-auth-ui');
+      const wsSameRepoCutOk = sameRepoWsCmd === 'cd -- /ws/api && br dep remove auth-root auth-ui' &&
+        spacedWsCmd === "cd -- '/ws/my api' && br dep remove auth-root auth-ui" &&
+        diffDirWsCmd === '';
+
+      // W41-1: Graph Detail Drawer renders #graph-detail-not-ready & guarded Claim/Show buttons.
+      appData.meta = { ...(origMeta || {}), source_kind: 'sqlite', tracker_cli: 'br', source_authority: { state: 'authoritative_sqlite', claim_safe: true } };
+      appData.triageData = { ...(origTriage || {}), source_kind: 'sqlite', source_authority: { state: 'authoritative_sqlite', claim_safe: true } };
+      appData.view = 'graph';
+      appData.graphDetailNode = {
+        id: 'cap-auth-ui', title: 'Auth UI', status: 'open', priority: 1,
+        notReady: true, isClaimable: false,
+        actions: { tracker: 'br', local_id: 'cap-auth-ui', show: { shell: "br show --json -- 'cap-auth-ui'" }, claim: { shell: "br update --json --claim -- 'cap-auth-ui'" } },
+      };
+      await new Promise(r => setTimeout(r, 80));
+      const gdNR = document.getElementById('graph-detail-not-ready');
+      const gdClaim = document.querySelector('[data-graph-detail-claim-cmd]');
+      const gdShow = document.querySelector('[data-graph-detail-show-cmd]');
+      const graphDrawerReadinessOk = Boolean(gdNR && gdNR.offsetParent !== null) &&
+        !(gdClaim && gdClaim.offsetParent !== null) &&
+        Boolean(gdShow && gdShow.offsetParent !== null);
+
+      return {
+        mvReadinessColsOk,
+        rank15FallbackOk,
+        provFromDriftOk,
+        dedupeBackfillOk,
+        crossRepoUiOk,
+        labelUnblockUiOk,
+        insightsCycleCutOk,
+        hotspotsFilterOk,
+        modalBlockedWaitOk,
+        wsSameRepoCutOk,
+        graphDrawerReadinessOk,
+      };
+    } finally {
+      appData.meta = origMeta;
+      appData.triageData = origTriage;
+      appData.driftData = origDrift;
+      appData.hasDrift = origHasDrift;
+      appData.labelsData = origLabels;
+      appData.historyData = origHistory;
+      appData.hotspotFilter = origHotspotFilter;
+      appData.selectedIssue = origSelected;
+      appData.graphDetailNode = origGraphDetail;
+      appData.graphCheckDepResult = origCheckDepRes;
+      appData.copiedCommandText = origCopied;
+      appData.view = origView;
+      history.replaceState(null, '', origHash || (window.location.pathname + window.location.search));
+      await new Promise(r => setTimeout(r, 60));
+    }
+  })()`);
+  assert.deepEqual(pass37AndWave41SpaCheck, {
+    mvReadinessColsOk: true,
+    rank15FallbackOk: true,
+    provFromDriftOk: true,
+    dedupeBackfillOk: true,
+    crossRepoUiOk: true,
+    labelUnblockUiOk: true,
+    insightsCycleCutOk: true,
+    hotspotsFilterOk: true,
+    modalBlockedWaitOk: true,
+    wsSameRepoCutOk: true,
+    graphDrawerReadinessOk: true,
+  }, `Pass 37 + Wave 41 SPA checks: ${JSON.stringify(pass37AndWave41SpaCheck)}`);
 
   // Wave 25: Issues quick filters (#filter-in-cycle-btn, #filter-articulation-btn), new sorts (pagerank/betweenness/due/estimate), and Detail Modal K-Core/Slack/Correlated Commits
   await click(page, 'a[href="#/issues"]');
@@ -6143,6 +6394,92 @@ async function standaloneGraphJourney(page) {
     notReadyStandaloneOk: true,
     historicalAsOfGuardOk: true,
   }, `Pass 35 + Wave 40 standalone graph checks: ${JSON.stringify(pass35AndWave40StandaloneAudit)}`);
+
+  // Pass 37 (B37-P1-2) + Wave 41 (W41-3) Standalone HTML Graph checks:
+  // claims_proven=false blocks mutations, cycle-banner Copy Cut button visible on live cycle & hidden when blocked,
+  // and checkStandaloneDepRemoval supports same-repo workspace routing while staying fail-closed on cross-repo!
+  const pass37AndWave41StandaloneAudit = await evaluate(page, `(async () => {
+    const origSourceKind = DATA.source_kind;
+    const origSourceAuth = DATA.source_authority;
+    const origClaimsProven = DATA.claims_proven;
+    const origAsOf = DATA.as_of;
+    const origCycleBreaks = DATA.cycle_breaks;
+    const dataNodes = (DATA.nodes || []).slice();
+    const origNodeActions = new Map(dataNodes.map(n => [n.id, n.actions]));
+    const origNodeRepos = new Map(dataNodes.map(n => [n.id, n.source_repo]));
+    try {
+      // 1. B37-P1-2: claims_proven=false blocks checkStandaloneDepRemoval command & hides cycle-banner Copy Cut button.
+      DATA.source_kind = 'sqlite';
+      DATA.source_authority = { state: 'authoritative_sqlite', claim_safe: true };
+      DATA.claims_proven = true;
+      DATA.as_of = '';
+      showCycleInspector(0);
+      const copyBtn = document.getElementById('btn-cycle-copy-cut');
+      const liveCopyVisible = Boolean(copyBtn && copyBtn.style.display !== 'none' && String(copyBtn.dataset.cmd || '').includes('dep remove'));
+
+      DATA.claims_proven = false;
+      showCycleInspector(0);
+      const unprovenCopyHidden = Boolean(copyBtn && copyBtn.style.display === 'none' && !copyBtn.dataset.cmd);
+      const cyc0 = (DATA.cycles || [])[0] || [];
+      const unprovenRem = cyc0.length >= 2 ? checkStandaloneDepRemoval(cyc0[0], cyc0[1]) : null;
+      const claimsProvenBlocksDepRem = Boolean(unprovenRem && unprovenRem.exists && unprovenRem.command === '');
+
+      // 2. W41-3: Workspace mode allows same-repo dep removal via shared working_directory + tracker, fails closed on cross-repo!
+      DATA.claims_proven = true;
+      DATA.source_kind = 'workspace';
+      DATA.cycle_breaks = [];
+      let wsSameRepoOk = false;
+      let wsCrossRepoBlockedOk = false;
+      if (cyc0.length >= 2) {
+        const nFrom = dataNodes.find(n => n.id === cyc0[0]);
+        const nTo = dataNodes.find(n => n.id === cyc0[1]);
+        if (nFrom && nTo) {
+          nFrom.source_repo = 'api';
+          nTo.source_repo = 'api';
+          nFrom.actions = { tracker: 'br', local_id: 'loc-from', working_directory: '/ws/api' };
+          nTo.actions = { tracker: 'br', local_id: 'loc-to', working_directory: '/ws/api' };
+          const sameRes = checkStandaloneDepRemoval(nFrom.id, nTo.id);
+          nFrom.actions = { tracker: 'br', local_id: 'loc-from', working_directory: '/ws/my api' };
+          nTo.actions = { tracker: 'br', local_id: 'loc-to', working_directory: '/ws/my api' };
+          const spacedRes = checkStandaloneDepRemoval(nFrom.id, nTo.id);
+          wsSameRepoOk = sameRes.exists &&
+            sameRes.command === 'cd -- /ws/api && br dep remove loc-from loc-to' &&
+            spacedRes.command === "cd -- '/ws/my api' && br dep remove loc-from loc-to";
+
+          nTo.source_repo = 'web';
+          nTo.actions = { tracker: 'br', local_id: 'loc-to', working_directory: '/ws/web' };
+          const crossRes = checkStandaloneDepRemoval(nFrom.id, nTo.id);
+          wsCrossRepoBlockedOk = crossRes.crossRepo === true && crossRes.command === '';
+        }
+      }
+      document.getElementById('btn-cycle-close')?.click();
+      return {
+        liveCopyVisible,
+        unprovenCopyHidden,
+        claimsProvenBlocksDepRem,
+        wsSameRepoOk,
+        wsCrossRepoBlockedOk,
+      };
+    } finally {
+      document.getElementById('btn-cycle-close')?.click();
+      DATA.source_kind = origSourceKind;
+      DATA.source_authority = origSourceAuth;
+      DATA.claims_proven = origClaimsProven;
+      DATA.as_of = origAsOf;
+      DATA.cycle_breaks = origCycleBreaks;
+      dataNodes.forEach(n => {
+        n.actions = origNodeActions.get(n.id);
+        n.source_repo = origNodeRepos.get(n.id);
+      });
+    }
+  })()`);
+  assert.deepEqual(pass37AndWave41StandaloneAudit, {
+    liveCopyVisible: true,
+    unprovenCopyHidden: true,
+    claimsProvenBlocksDepRem: true,
+    wsSameRepoOk: true,
+    wsCrossRepoBlockedOk: true,
+  }, `Pass 37 + Wave 41 standalone graph checks: ${JSON.stringify(pass37AndWave41StandaloneAudit)}`);
   assert.equal(recentAndPathAudit.highlightedLenOn, 3);
   assert.match(recentAndPathAudit.dimmedHeatmapColor, /^hsla\(.*0\.15\)$/, 'heatmap mode preserves path dimming');
   assert.equal(recentAndPathAudit.highlightedLenAfterOff, 0, 'toggling Path Finder OFF clears highlightedNodes dimming');

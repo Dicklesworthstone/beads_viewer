@@ -4897,3 +4897,212 @@ func TestWave40_BriefAndExportReportVerifiedCommandColumns(t *testing.T) {
 		t.Fatalf("W40-6 OmitActionPlan JSON report leaked mutation command:\n%s", string(jsonNoAct))
 	}
 }
+
+func TestPass37AndWave41_MarkdownBriefAndReports(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+	// 1. A37-P1-1: formatTableCodeSpan preserves backticks inside POSIX single-quoted shell commands
+	// using CommonMark §6.1 multi-backtick delimiters (never turning ` into ') while escaping |.
+	backtickCmd := "cd -- '/tmp/a`b|c' && br update --json --priority=1 -- 'ID-1'"
+	span := formatTableCodeSpan(backtickCmd)
+	if !strings.HasPrefix(span, "``") || !strings.HasSuffix(span, "``") {
+		t.Fatalf("A37-P1-1 expected double-backtick CommonMark span, got %q", span)
+	}
+	if !strings.Contains(span, "a`b\\|c") {
+		t.Fatalf("A37-P1-1 expected preserved backtick and escaped pipe, got %q", span)
+	}
+	if strings.Contains(span, "a'b") {
+		t.Fatalf("A37-P1-1 corrupted backtick into single quote inside shell command: %q", span)
+	}
+	inlineSpan := formatInlineCodeSpan("cd -- '/tmp/a`b|c' && br show -- 'ID-1'")
+	if !strings.HasPrefix(inlineSpan, "``") || !strings.Contains(inlineSpan, "a`b|c") {
+		t.Fatalf("W41-4 formatInlineCodeSpan expected preserved backtick and unescaped pipe, got %q", inlineSpan)
+	}
+
+	// 2. A37-P1-3: Ephemeral issues must be excluded from Priority Hints, High-Risk Watchlist, and ETA Forecasts.
+	mkOrigin := func(id string) *model.IssueOrigin {
+		return &model.IssueOrigin{
+			Tracker:          "br",
+			Database:         "/repo/.beads/beads.db",
+			Executable:       "/usr/local/bin/br",
+			WorkingDirectory: "/repo",
+			TrackerDirectory: "/repo/.beads",
+			LocalID:          id,
+			SupportsClaim:    true,
+		}
+	}
+	issues := []model.Issue{
+		{ID: "READY-1", Title: "Ready root", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeTask, CreatedAt: now.Add(-48 * time.Hour), UpdatedAt: now, Origin: mkOrigin("READY-1")},
+		{ID: "NR-1", Title: "Not-ready work", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeTask, Labels: []string{"wip"}, CreatedAt: now.Add(-48 * time.Hour), UpdatedAt: now, Origin: mkOrigin("NR-1")},
+		{ID: "EPH-1", Title: "Scratch ephemeral", Status: model.StatusOpen, Priority: 4, IssueType: model.TypeTask, Ephemeral: true, CreatedAt: now.Add(-48 * time.Hour), UpdatedAt: now, Origin: mkOrigin("EPH-1")},
+	}
+	an := analysis.NewAnalyzer(issues)
+	an.SetNow(now)
+	readiness := model.NewReadinessIndex(issues).WithNotReadyLabels([]string{"wip"})
+	an.SetReadinessScope(readiness, nil)
+	stats := an.Analyze()
+	etaCtx := analysis.NewETAContext(issues, &stats, now)
+
+	opts := ReportOptions{
+		Format:            "markdown",
+		Title:             "Wave 41 Report",
+		GeneratedAt:       now,
+		GraphIssues:       issues,
+		GraphStats:        &stats,
+		ETAContext:        etaCtx,
+		Analyzer:          an,
+		Readiness:         readiness,
+		NotReadyLabels:    []string{"wip"},
+		AuthorityComplete: true,
+		BaselineDrift: &ReportDriftSummary{
+			ProactiveOnly: true,
+			HasDrift:      true,
+			WarningCount:  1,
+			TopAlerts: []ReportDriftAlert{
+				{Severity: "warning", Type: "stale_issue", IssueID: "READY-1", Message: "Stale 20d", ActionCommand: "br show --json -- 'READY-1'"},
+			},
+		},
+	}
+
+	// Markdown: Proactive Alerts without baseline + alert command + [not-ready] + ephemeral excluded from ETA.
+	mdBytes, err := GenerateReport(issues, issues, opts)
+	if err != nil {
+		t.Fatalf("GenerateReport(markdown): %v", err)
+	}
+	md := string(mdBytes)
+	if !strings.Contains(md, "### Proactive Alerts") || !strings.Contains(md, "Proactive Alerts (no baseline)") {
+		t.Fatalf("W41-4 Markdown missing Proactive Alerts section without baseline:\n%s", md)
+	}
+	if !strings.Contains(md, "br show --json -- 'READY-1'") {
+		t.Fatalf("W41-4 Markdown missing drift alert ActionCommand:\n%s", md)
+	}
+	if !strings.Contains(md, "NR-1") || !strings.Contains(md, "[not-ready]") {
+		t.Fatalf("W41-4 Markdown missing [not-ready] tag for NR-1:\n%s", md)
+	}
+	ephIdx := strings.Index(md, "## 📋 EPH-1 Scratch ephemeral")
+	if ephIdx < 0 {
+		t.Fatalf("A37-P1-3 expected EPH-1 section in markdown report:\n%s", md)
+	}
+	if strings.Contains(md[ephIdx:], "**ETA Forecast**") {
+		t.Fatalf("A37-P1-3 Ephemeral issue EPH-1 must not emit ETA Forecast:\n%s", md[ephIdx:])
+	}
+
+	// A38-P1-2: OmitActionPlan=true (--export-include-actions=false) must strip BaselineDrift.TopAlerts[].ActionCommand.
+	noActOpts := opts
+	noActOpts.OmitActionPlan = true
+	noActBytes, err := GenerateReport(issues, issues, noActOpts)
+	if err != nil {
+		t.Fatalf("GenerateReport(OmitActionPlan): %v", err)
+	}
+	if strings.Contains(string(noActBytes), "br show --json -- 'READY-1'") {
+		t.Fatalf("A38-P1-2 OmitActionPlan=true leaked BaselineDrift alert command:\n%s", string(noActBytes))
+	}
+
+	// HTML: Proactive Alerts + alert command + [not-ready] badge.
+	htmlOpts := opts
+	htmlOpts.Format = "html"
+	htmlBytes, err := GenerateReport(issues, issues, htmlOpts)
+	if err != nil {
+		t.Fatalf("GenerateReport(html): %v", err)
+	}
+	htmlStr := string(htmlBytes)
+	if !strings.Contains(htmlStr, "<h3>Proactive Alerts</h3>") || !strings.Contains(htmlStr, "badge-not-ready") || !strings.Contains(htmlStr, "br show --json -- &#39;READY-1&#39;") {
+		t.Fatalf("W41-4 HTML missing Proactive Alerts, command, or badge-not-ready:\n%s", htmlStr)
+	}
+
+	// JSON: not_ready=true on NR-1, false/omitted on READY-1, baseline_drift.proactive_only & action_command.
+	jsonOpts := opts
+	jsonOpts.Format = "json"
+	jsonBytes, err := GenerateReport(issues, issues, jsonOpts)
+	if err != nil {
+		t.Fatalf("GenerateReport(json): %v", err)
+	}
+	var decoded struct {
+		BaselineDrift *ReportDriftSummary `json:"baseline_drift"`
+		Issues        []struct {
+			ID       string `json:"id"`
+			NotReady bool   `json:"not_ready"`
+		} `json:"issues"`
+	}
+	if err := json.Unmarshal(jsonBytes, &decoded); err != nil {
+		t.Fatalf("unmarshal json report: %v", err)
+	}
+	if decoded.BaselineDrift == nil || !decoded.BaselineDrift.ProactiveOnly || len(decoded.BaselineDrift.TopAlerts) != 1 || decoded.BaselineDrift.TopAlerts[0].ActionCommand == "" {
+		t.Fatalf("W41-4 JSON report baseline_drift mismatch: %+v", decoded.BaselineDrift)
+	}
+	nrByID := map[string]bool{}
+	for _, row := range decoded.Issues {
+		nrByID[row.ID] = row.NotReady
+	}
+	if !nrByID["NR-1"] || nrByID["READY-1"] || nrByID["EPH-1"] {
+		t.Fatalf("W41-4 JSON report not_ready flags mismatch: %+v", nrByID)
+	}
+
+	// CSV: auto-appends not_ready column when NotReadyLabels active.
+	csvOpts := opts
+	csvOpts.Format = "csv"
+	csvBytes, err := GenerateReport(issues, issues, csvOpts)
+	if err != nil {
+		t.Fatalf("GenerateReport(csv): %v", err)
+	}
+	csvLines := strings.Split(strings.TrimSpace(string(csvBytes)), "\n")
+	if len(csvLines) < 4 || !strings.Contains(csvLines[0], "not_ready") {
+		t.Fatalf("W41-4 CSV missing not_ready column header:\n%s", string(csvBytes))
+	}
+	if !strings.Contains(string(csvBytes), "NR-1,") || !strings.Contains(string(csvBytes), ",true") {
+		t.Fatalf("W41-4 CSV missing true value for NR-1:\n%s", string(csvBytes))
+	}
+
+	// 3. W41-4 + A38-P1-3 Priority Brief: real ComputeTriageWithOptionsAndTime populates Recommendation.NotReady,
+	//    and GeneratePriorityBriefFromTriageJSON renders Command column + [not-ready] + Alert & Drift commands.
+	originFor := func(id string) *model.IssueOrigin {
+		return &model.IssueOrigin{
+			Tracker: "br", Database: "/repo/.beads/beads.db", Executable: "/usr/local/bin/br",
+			WorkingDirectory: "/repo", TrackerDirectory: "/repo/.beads", LocalID: id, SupportsClaim: true,
+		}
+	}
+	triageIssues := []model.Issue{
+		{ID: "READY-1", Title: "Ready root", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeTask, CreatedAt: now, UpdatedAt: now, Origin: originFor("READY-1")},
+		{ID: "NR-1", Title: "Draft work", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeTask, Labels: []string{"wip"}, CreatedAt: now, UpdatedAt: now, Origin: originFor("NR-1")},
+	}
+	realTriage := analysis.ComputeTriageWithOptionsAndTime(triageIssues, analysis.TriageOptions{
+		NotReadyLabels: []string{"wip"},
+		Readiness:      model.NewReadinessIndex(triageIssues).WithNotReadyLabels([]string{"wip"}),
+		WaitForPhase2:  true,
+	}, now)
+	realTriage.Alerts = []analysis.Alert{
+		{Type: "blocking_cascade", Severity: "warning", Message: "READY-1 blocks 3", ActionCommand: "br update --json --claim -- 'READY-1'"},
+	}
+	briefTriageJSON, err := json.Marshal(realTriage)
+	if err != nil {
+		t.Fatalf("marshal realTriage: %v", err)
+	}
+	briefCfg := DefaultPriorityBriefConfig()
+	briefCfg.BaselineDrift = &ReportDriftSummary{
+		BaselineCommit: "deadbee",
+		HasDrift:       true,
+		WarningCount:   1,
+		TopAlerts: []ReportDriftAlert{
+			{Severity: "warning", Type: "stale_issue", IssueID: "READY-1", Message: "Stale", ActionCommand: "br show --json -- 'READY-1'"},
+		},
+	}
+	briefMD, err := GeneratePriorityBriefFromTriageJSON(briefTriageJSON, briefCfg)
+	if err != nil {
+		t.Fatalf("GeneratePriorityBriefFromTriageJSON(W41-4): %v", err)
+	}
+	if !strings.Contains(briefMD, "| # | Issue | Type | P | Score | PR | BW | TI | Risk | Top Reason | Command |") {
+		t.Fatalf("W41-4 Priority Brief missing Top Recommendations Command column:\n%s", briefMD)
+	}
+	if !strings.Contains(briefMD, "`--claim`") && !strings.Contains(briefMD, "'--claim'") {
+		t.Fatalf("W41-4 Priority Brief missing READY-1 claim command:\n%s", briefMD)
+	}
+	if !strings.Contains(briefMD, "`[not-ready]`") || strings.Contains(briefMD, "'--claim' '--' 'NR-1'") {
+		t.Fatalf("W41-4/A38-P1-3 Priority Brief must badge NR-1 [not-ready] from real TriageResult and withhold its claim command:\n%s", briefMD)
+	}
+	if !strings.Contains(briefMD, "blocks 3 — `br update --json --claim -- 'READY-1'`") {
+		t.Fatalf("W41-4 Priority Brief missing Alert ActionCommand:\n%s", briefMD)
+	}
+	if !strings.Contains(briefMD, "Stale — `br show --json -- 'READY-1'`") {
+		t.Fatalf("W41-4 Priority Brief missing BaselineDrift Alert ActionCommand:\n%s", briefMD)
+	}
+}

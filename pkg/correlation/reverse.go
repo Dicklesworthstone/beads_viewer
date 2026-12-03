@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Dicklesworthstone/beads_viewer/pkg/model"
 )
 
 // CommitBeadResult represents the result of a commit-to-bead lookup.
@@ -29,12 +31,15 @@ type CommitBeadResult struct {
 
 // RelatedBead represents a bead related to a commit.
 type RelatedBead struct {
-	BeadID     string            `json:"bead_id"`
-	BeadTitle  string            `json:"bead_title"`
-	BeadStatus string            `json:"bead_status"`
-	Method     CorrelationMethod `json:"method"`
-	Confidence float64           `json:"confidence"`
-	Reason     string            `json:"reason"`
+	BeadID     string              `json:"bead_id"`
+	BeadTitle  string              `json:"bead_title"`
+	BeadStatus string              `json:"bead_status"`
+	Claimable  bool                `json:"claimable"`
+	NotReady   bool                `json:"not_ready,omitempty"`
+	Actions    *model.IssueActions `json:"actions,omitempty"`
+	Method     CorrelationMethod   `json:"method"`
+	Confidence float64             `json:"confidence"`
+	Reason     string              `json:"reason"`
 }
 
 // ReverseLookup provides reverse lookup from commits to beads.

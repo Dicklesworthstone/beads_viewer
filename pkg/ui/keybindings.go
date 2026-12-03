@@ -249,7 +249,7 @@ func GetKeyBindingDocs() []KeyBindingDoc {
 		{"P", "Sprint dashboard", "Views", "list,detail"},
 		{"[", "Label dashboard", "Views", "list,detail"},
 		{"]", "Attention view", "Views", "list,detail"},
-		{"!", "Alerts & hygiene suggestions panel (Tab switches)", "Views", "list"},
+		{"!", "Alerts & hygiene suggestions panel (Tab switches)", "Views", "list,detail,board,graph,insights,tree,actionable,sprint,flow"},
 		{"w", "Repo picker (workspace mode)", "Views", "list"},
 		{"?", "Help overlay", "Views", "all"},
 		{"`", "Interactive tutorial", "Views", "all"},
@@ -362,6 +362,7 @@ func GetKeyBindingDocs() []KeyBindingDoc {
 		{"<", "Widen detail panel", "Insights", "insights"},
 		{">", "Narrow detail panel", "Insights", "insights"},
 		{"X", "Preflight cycle-cut removal", "Insights", "insights"},
+		{"W", "Toggle issue in batch What-If", "Insights", "insights"},
 		{"c", "Copy cycle-cut / priority / claim command", "Insights", "insights"},
 
 		// History View (h)
@@ -388,6 +389,7 @@ func GetKeyBindingDocs() []KeyBindingDoc {
 		// Flow Matrix (f)
 		{"g", "Go to top", "Flow", "flow"},
 		{"tab", "Switch matrix/list panel", "Flow", "flow"},
+		{"u", "Select top cascade unblocker", "Flow", "flow"},
 		{"enter", "Label drilldown / issue detail", "Flow", "flow"},
 		{"f", "Back / close flow matrix", "Flow", "flow"},
 

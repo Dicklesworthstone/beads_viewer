@@ -1956,3 +1956,163 @@ func TestWave30_P17_5_GetExportedIssuesSkipsNilElements(t *testing.T) {
 		t.Fatalf("P17-5 regression: GetExportedIssues() with nil slice elements returned %+v, want [OK-1]", got)
 	}
 }
+
+func TestWave41_1_SQLiteReadinessAndCompactActions(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	mkOrigin := func(localID string) *model.IssueOrigin {
+		return &model.IssueOrigin{
+			Tracker:          "br",
+			Database:         "/repo/.beads/beads.db",
+			Executable:       "/usr/local/bin/br",
+			WorkingDirectory: "/repo",
+			TrackerDirectory: "/repo/.beads",
+			LocalID:          localID,
+			SupportsClaim:    true,
+		}
+	}
+	est60 := 60
+	raw := []model.Issue{
+		{ID: "READY-1", Title: "Ready root", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeTask, SourceRepo: "api", EstimatedMinutes: &est60, CreatedAt: now, UpdatedAt: now, Origin: mkOrigin("READY-1")},
+		{ID: "NR-1", Title: "WIP task", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeTask, SourceRepo: "api", Labels: []string{"wip"}, CreatedAt: now, UpdatedAt: now, Origin: mkOrigin("NR-1")},
+		{ID: "BLK-1", Title: "Blocked child", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeTask, SourceRepo: "web", CreatedAt: now, UpdatedAt: now, Origin: mkOrigin("BLK-1"),
+			Dependencies: []*model.Dependency{{IssueID: "BLK-1", DependsOnID: "READY-1", Type: model.DepBlocks}}},
+		{ID: "TPL-1", Title: "Template with wip", Status: model.StatusOpen, Priority: 3, IssueType: model.TypeTask, IsTemplate: true, Labels: []string{"wip"}, CreatedAt: now, UpdatedAt: now, Origin: mkOrigin("TPL-1")},
+		{ID: "EPH-1", Title: "Ephemeral with wip", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeTask, Ephemeral: true, EstimatedMinutes: &est60, Labels: []string{"wip"}, CreatedAt: now.Add(-30 * 24 * time.Hour), UpdatedAt: now.Add(-30 * 24 * time.Hour), Origin: mkOrigin("EPH-1")},
+		{ID: "CL-1", Title: "Closed with wip", Status: model.StatusClosed, Priority: 3, IssueType: model.TypeTask, Labels: []string{"wip"}, CreatedAt: now, UpdatedAt: now, Origin: mkOrigin("CL-1")},
+	}
+	ptrs := make([]*model.Issue, len(raw))
+	for i := range raw {
+		cp := raw[i]
+		ptrs[i] = &cp
+	}
+	readiness := model.NewReadinessIndex(raw).WithNotReadyLabels([]string{"wip"})
+	an := analysis.NewAnalyzer(raw)
+	an.SetReadinessScope(readiness, nil)
+	stats := an.Analyze()
+	liveTriage := analysis.ComputeTriageWithOptionsAndTime(raw, analysis.TriageOptions{
+		Readiness:      readiness,
+		NotReadyLabels: []string{"wip"},
+		WaitForPhase2:  true,
+	}, now)
+
+	// A38-P2-10: GetExportedIssues() called BEFORE Export() must still populate readiness & actions!
+	preExp := NewSQLiteExporter(ptrs, nil, &stats, &liveTriage)
+	preExp.Config.Readiness = readiness
+	preExp.Config.ReadinessAt = now
+	preExp.Config.RobotEnvelope = map[string]json.RawMessage{
+		"source_authority": json.RawMessage(`{"state":"authoritative_sqlite","claim_safe":true}`),
+	}
+	preByID := make(map[string]ExportIssue)
+	for _, ei := range preExp.GetExportedIssues() {
+		preByID[ei.ID] = ei
+	}
+	if !preByID["READY-1"].IsClaimable || preByID["READY-1"].Actions == nil || preByID["READY-1"].Actions.Claim == nil || !preByID["NR-1"].NotReady || preByID["EPH-1"].NotReady {
+		t.Fatalf("A38-P2-10 GetExportedIssues before Export() mismatch: ready=%+v nr=%+v eph=%+v", preByID["READY-1"], preByID["NR-1"], preByID["EPH-1"])
+	}
+
+	type mvRow struct {
+		isNotReady  int
+		isClaimable int
+		actionsJSON string
+		etaDays     sql.NullFloat64
+		riskScore   float64
+	}
+	exportAndQuery := func(t *testing.T, envelope map[string]json.RawMessage) (map[string]mvRow, map[string]ExportIssue, string) {
+		t.Helper()
+		triageCopy := liveTriage
+		exp := NewSQLiteExporter(ptrs, nil, &stats, &triageCopy)
+		exp.Config.Readiness = readiness
+		exp.Config.ReadinessAt = now
+		exp.Config.RobotEnvelope = envelope
+		outDir := t.TempDir()
+		if err := exp.Export(outDir); err != nil {
+			t.Fatalf("SQLite Export failed: %v", err)
+		}
+		db, err := sql.Open("sqlite", filepath.Join(outDir, "beads.sqlite3"))
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		defer db.Close()
+		rows, err := db.Query(`SELECT id, is_not_ready, is_claimable, actions_json, eta_days, risk_score FROM issue_overview_mv`)
+		if err != nil {
+			t.Fatalf("query issue_overview_mv: %v", err)
+		}
+		defer rows.Close()
+		gotMV := make(map[string]mvRow)
+		for rows.Next() {
+			var id string
+			var r mvRow
+			if err := rows.Scan(&id, &r.isNotReady, &r.isClaimable, &r.actionsJSON, &r.etaDays, &r.riskScore); err != nil {
+				t.Fatalf("scan mv: %v", err)
+			}
+			gotMV[id] = r
+		}
+		gotExported := make(map[string]ExportIssue)
+		for _, ei := range exp.GetExportedIssues() {
+			gotExported[ei.ID] = ei
+		}
+		phBytes, err := os.ReadFile(filepath.Join(outDir, "data", "project_health.json"))
+		if err != nil {
+			t.Fatalf("read project_health.json: %v", err)
+		}
+		return gotMV, gotExported, string(phBytes)
+	}
+
+	// 1. Live claim-safe export
+	liveMV, liveExp, livePH := exportAndQuery(t, map[string]json.RawMessage{
+		"source_authority": json.RawMessage(`{"state":"authoritative_sqlite","claim_safe":true}`),
+	})
+	if liveMV["READY-1"].isClaimable != 1 || liveMV["READY-1"].isNotReady != 0 {
+		t.Fatalf("W41-1 live READY-1 mv mismatch: %+v", liveMV["READY-1"])
+	}
+	if !strings.Contains(liveMV["READY-1"].actionsJSON, `"tracker":"br"`) ||
+		!strings.Contains(liveMV["READY-1"].actionsJSON, `"working_directory":"/repo"`) ||
+		!strings.Contains(liveMV["READY-1"].actionsJSON, `--claim`) ||
+		strings.Contains(liveMV["READY-1"].actionsJSON, `"argv"`) {
+		t.Fatalf("W41-1 live READY-1 compact actions_json mismatch: %s", liveMV["READY-1"].actionsJSON)
+	}
+	if liveMV["NR-1"].isNotReady != 1 || liveMV["NR-1"].isClaimable != 0 ||
+		strings.Contains(liveMV["NR-1"].actionsJSON, `"claim"`) || !strings.Contains(liveMV["NR-1"].actionsJSON, `"show"`) {
+		t.Fatalf("W41-1 live NR-1 mv mismatch: %+v", liveMV["NR-1"])
+	}
+	if liveMV["BLK-1"].isClaimable != 0 || liveMV["TPL-1"].isNotReady != 0 || liveMV["CL-1"].isNotReady != 0 {
+		t.Fatalf("W41-1 live BLK/TPL/CL mv mismatch: blk=%+v tpl=%+v cl=%+v", liveMV["BLK-1"], liveMV["TPL-1"], liveMV["CL-1"])
+	}
+	if liveMV["EPH-1"].isNotReady != 0 || liveMV["EPH-1"].isClaimable != 0 || liveMV["EPH-1"].etaDays.Valid || liveMV["EPH-1"].riskScore != 0 {
+		t.Fatalf("A38-P1-5 Ephemeral EPH-1 must have null ETA, zero risk, not_ready=0, claimable=0 in MV: %+v", liveMV["EPH-1"])
+	}
+	if !strings.Contains(livePH, `"top_handoff_blockers"`) || !strings.Contains(livePH, `--claim`) {
+		t.Fatalf("A38-P1-1 live project_health.json expected claimable READY-1 handoff blocker:\n%s", livePH)
+	}
+	if !liveExp["READY-1"].IsClaimable || !liveExp["NR-1"].NotReady || liveExp["NR-1"].IsClaimable || liveExp["READY-1"].Actions == nil || liveExp["READY-1"].Actions.Claim == nil {
+		t.Fatalf("W41-1 GetExportedIssues parity mismatch: ready=%+v nr=%+v", liveExp["READY-1"], liveExp["NR-1"])
+	}
+
+	// 2. Provisional export (claim_safe=false): is_claimable=0, Claim stripped, Show kept, project_health.json scrubbed!
+	provMV, provExp, provPH := exportAndQuery(t, map[string]json.RawMessage{
+		"source_authority": json.RawMessage(`{"state":"provisional_jsonl","claim_safe":false}`),
+	})
+	if provMV["READY-1"].isClaimable != 0 || strings.Contains(provMV["READY-1"].actionsJSON, `"claim"`) || !strings.Contains(provMV["READY-1"].actionsJSON, `"show"`) {
+		t.Fatalf("W41-1 provisional READY-1 mv mismatch: %+v", provMV["READY-1"])
+	}
+	if provExp["READY-1"].IsClaimable || provExp["READY-1"].Actions == nil || provExp["READY-1"].Actions.Claim != nil || provExp["READY-1"].Actions.Show == nil {
+		t.Fatalf("W41-1 provisional GetExportedIssues mismatch: %+v", provExp["READY-1"])
+	}
+	if strings.Contains(provPH, `"claimable":true`) || strings.Contains(provPH, `--claim`) {
+		t.Fatalf("A38-P1-1 provisional project_health.json leaked claimable/claim on top_handoff_blockers:\n%s", provPH)
+	}
+
+	// 3. Historical export (--as-of): is_claimable=0, empty actions_json, and project_health.json strips all handoff actions!
+	histMV, histExp, histPH := exportAndQuery(t, map[string]json.RawMessage{
+		"as_of": json.RawMessage(`"HEAD~1"`),
+	})
+	if histMV["READY-1"].isClaimable != 0 || histMV["READY-1"].actionsJSON != "" {
+		t.Fatalf("W41-1 historical READY-1 mv must clear actions_json: %+v", histMV["READY-1"])
+	}
+	if histExp["READY-1"].IsClaimable || histExp["READY-1"].Actions != nil {
+		t.Fatalf("W41-1 historical GetExportedIssues must clear Actions: %+v", histExp["READY-1"])
+	}
+	if strings.Contains(histPH, `"claimable":true`) || strings.Contains(histPH, `"actions":{`) {
+		t.Fatalf("A38-P1-1 historical project_health.json leaked claimable/actions:\n%s", histPH)
+	}
+}

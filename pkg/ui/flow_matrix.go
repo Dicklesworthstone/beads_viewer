@@ -907,7 +907,16 @@ func (m FlowMatrixModel) renderDetailPanel(width, maxHeight int) string {
 				stat.Label, cascade.BlockedCount, cascade.TotalImpact, len(cascade.CascadeLevels)))
 			if len(cascade.Recommendations) > 0 {
 				top := cascade.Recommendations[0]
-				b.WriteString(fmt.Sprintf("  Top unblock: %s (unblocks %d)\n", top.IssueID, top.UnblocksCount))
+				nrTag := ""
+				for i := range m.issues {
+					if m.issues[i].ID == top.IssueID {
+						if m.isIssueNotReady(m.issues[i]) {
+							nrTag = " [not-ready]"
+						}
+						break
+					}
+				}
+				b.WriteString(fmt.Sprintf("  Top unblock: %s%s (unblocks %d) [u: select]\n", top.IssueID, nrTag, top.UnblocksCount))
 			}
 		}
 	}
@@ -926,7 +935,11 @@ func (m FlowMatrixModel) renderDetailPanel(width, maxHeight int) string {
 			if i%2 == 1 {
 				prefix = "    ↳ blocks "
 			}
-			lineText := truncateRunesHelper(fmt.Sprintf("%s%s %s", prefix, iss.ID, iss.Title), max(1, width-2), "…")
+			nrTag := ""
+			if m.isIssueNotReady(iss) {
+				nrTag = " [not-ready]"
+			}
+			lineText := truncateRunesHelper(fmt.Sprintf("%s%s%s %s", prefix, iss.ID, nrTag, iss.Title), max(1, width-2), "…")
 			if m.focusPanel == 1 && i == m.drilldownCursor {
 				selStyle := m.theme.Renderer.NewStyle().
 					Background(m.theme.Highlight).
@@ -1031,7 +1044,7 @@ func (m FlowMatrixModel) renderFooter() string {
 	borderStyle := m.theme.Renderer.NewStyle().Foreground(m.theme.Border)
 	helpStyle := m.theme.Renderer.NewStyle().Foreground(m.theme.Subtext)
 
-	help := "j/k: navigate  Enter: drill down  Tab: switch panel  Esc: close"
+	help := "j/k: navigate  Enter: drill down  Tab: switch panel  u: top unblocker  Esc: close"
 	if m.width > 0 {
 		help = truncateRunesHelper(help, m.width, "…")
 	}
@@ -1079,7 +1092,11 @@ func (m FlowMatrixModel) renderDrilldown() string {
 		if i%2 == 1 {
 			prefix = "  blocks "
 		}
-		text := truncateRunesHelper(prefix+iss.ID+" "+iss.Title, max(0, m.width-2), "…")
+		nrTag := ""
+		if m.isIssueNotReady(iss) {
+			nrTag = " [not-ready]"
+		}
+		text := truncateRunesHelper(prefix+iss.ID+nrTag+" "+iss.Title, max(0, m.width-2), "…")
 		row := statusStyle.Render(statusIndicator) + " " + text
 		if m.width < 2 {
 			row = truncateRunesHelper(statusIndicator, m.width, "")
@@ -1104,9 +1121,67 @@ func (m FlowMatrixModel) renderDrilldown() string {
 	b.WriteString("\n")
 
 	helpStyle := m.theme.Renderer.NewStyle().Foreground(m.theme.Subtext)
-	b.WriteString(helpStyle.Render(truncateRunesHelper("j/k: endpoint  Enter: details  Esc: back", m.width, "…")))
+	b.WriteString(helpStyle.Render(truncateRunesHelper("j/k: endpoint  u: top unblocker  Enter: details  Esc: back", m.width, "…")))
 
 	return b.String()
+}
+
+func (m FlowMatrixModel) isIssueNotReady(iss model.Issue) bool {
+	if m.readiness == nil || iss.ID == "" {
+		return false
+	}
+	if iss.Status.IsClosed() || iss.Status.IsTombstone() || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned || iss.Ephemeral {
+		return false
+	}
+	return m.readiness.IsNotReady(iss.ID)
+}
+
+// TopCascadeUnblockerIssue returns the highest-leverage cascade unblock target
+// for the currently selected label (falling back to global cascade.TopUnblocks)
+// without mutating focus or drilldown cursor state.
+func (m *FlowMatrixModel) TopCascadeUnblockerIssue() *model.Issue {
+	var targetID string
+	if label := m.SelectedLabel(); label != "" {
+		if cascade := m.cascade.GetCascadeForLabel(label); cascade != nil && len(cascade.Recommendations) > 0 {
+			targetID = cascade.Recommendations[0].IssueID
+		}
+	}
+	if targetID == "" && len(m.cascade.TopUnblocks) > 0 {
+		targetID = m.cascade.TopUnblocks[0].IssueID
+	}
+	if targetID == "" {
+		return nil
+	}
+	for i := range m.issues {
+		if m.issues[i].ID == targetID {
+			cp := m.issues[i]
+			return &cp
+		}
+	}
+	return nil
+}
+
+// SelectTopCascadeUnblocker focuses the highest-leverage cascade unblock target
+// for the currently selected label (falling back to global cascade.TopUnblocks).
+// If the target appears in the label's drilldown pairs, it selects that endpoint
+// so Enter inspects it and Y copies its verified command (W41-5).
+func (m *FlowMatrixModel) SelectTopCascadeUnblocker() *model.Issue {
+	top := m.TopCascadeUnblockerIssue()
+	if top == nil {
+		return nil
+	}
+	if len(m.drilldownIssues) == 0 {
+		m.populateDrilldownForSelectedLabel()
+	}
+	for i := range m.drilldownIssues {
+		if m.drilldownIssues[i].ID == top.ID {
+			m.focusPanel = 1
+			m.drilldownCursor = i
+			m.ensureDrilldownVisible()
+			return &m.drilldownIssues[i]
+		}
+	}
+	return top
 }
 
 // MoveUp moves the cursor up by one

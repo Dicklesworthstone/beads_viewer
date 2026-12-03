@@ -49,19 +49,21 @@ type ReportSprintSummary struct {
 	AtRiskIssueIDs  []string `json:"at_risk_issue_ids,omitempty"`
 }
 
-// ReportDriftAlert summarizes one baseline drift alert for Markdown/HTML/JSON reports and priority briefs (W33-4).
+// ReportDriftAlert summarizes one baseline drift alert for Markdown/HTML/JSON reports and priority briefs (W33-4, W41-4).
 type ReportDriftAlert struct {
 	Severity       string `json:"severity"`
 	Type           string `json:"type"`
 	IssueID        string `json:"issue_id,omitempty"`
 	RelatedIssueID string `json:"related_issue_id,omitempty"`
 	Message        string `json:"message"`
+	ActionCommand  string `json:"action_command,omitempty"`
 }
 
-// ReportDriftSummary summarizes saved-baseline drift status for Markdown/HTML/JSON reports and priority briefs (W33-4).
+// ReportDriftSummary summarizes saved-baseline drift or proactive alert status for Markdown/HTML/JSON reports and priority briefs (W33-4, W41-4).
 type ReportDriftSummary struct {
 	BaselineCommit      string             `json:"baseline_commit,omitempty"`
 	BaselineCreatedAt   string             `json:"baseline_created_at,omitempty"`
+	ProactiveOnly       bool               `json:"proactive_only,omitempty"`
 	HasDrift            bool               `json:"has_drift"`
 	CriticalCount       int                `json:"critical_count"`
 	WarningCount        int                `json:"warning_count"`
@@ -713,20 +715,23 @@ func GenerateReport(selected, context []model.Issue, opts ReportOptions) ([]byte
 	case "json":
 		type row struct {
 			model.Issue
-			Actions model.IssueActions `json:"actions"`
-			Metrics map[string]float64 `json:"metrics,omitempty"`
+			NotReady bool               `json:"not_ready,omitempty"`
+			Actions  model.IssueActions `json:"actions"`
+			Metrics  map[string]float64 `json:"metrics,omitempty"`
 		}
 		rows := make([]row, 0, len(selected))
 		for _, issue := range selected {
+			notReady := isReportIssueNotReady(issue, opts)
 			var actions model.IssueActions
 			if opts.includeActions() {
-				claimable := opts.AuthorityComplete && hadCallerReadiness && opts.Readiness.Claimable(issue.ID, opts.GeneratedAt) && !hasNotReadyLabel(issue.Labels, opts.NotReadyLabels)
+				claimable := opts.AuthorityComplete && hadCallerReadiness && opts.Readiness.Claimable(issue.ID, opts.GeneratedAt) && !notReady
 				actions = issue.Actions(claimable)
 			}
 			rows = append(rows, row{
-				Issue:   issue,
-				Actions: actions,
-				Metrics: metricsAcc.mapForIssue(issue.ID),
+				Issue:    issue,
+				NotReady: notReady,
+				Actions:  actions,
+				Metrics:  metricsAcc.mapForIssue(issue.ID),
 			})
 		}
 		var graph *GraphExportResult
@@ -955,6 +960,17 @@ func writeCSVReport(selected, context []model.Issue, opts ReportOptions, metrics
 					return strings.Join(blocksByID[i.ID], ";")
 				},
 			}, true
+		case "not_ready":
+			return csvColSpec{
+				key:    "not_ready",
+				header: "not_ready",
+				render: func(i model.Issue) string {
+					if isReportIssueNotReady(i, opts) {
+						return "true"
+					}
+					return "false"
+				},
+			}, true
 		default:
 			if opts.GraphStats != nil || opts.Analyzer != nil || opts.ETAContext != nil {
 				if mKey, ok := normalizeReportMetricKey(norm); ok {
@@ -986,7 +1002,20 @@ func writeCSVReport(selected, context []model.Issue, opts ReportOptions, metrics
 		}
 	}
 	if len(specs) == 0 {
-		for _, defCol := range []string{"id", "title", "status", "priority", "issue_type", "description", "labels"} {
+		defCols := []string{"id", "title", "status", "priority", "issue_type", "description", "labels"}
+		hasAnyNotReady := len(opts.NotReadyLabels) > 0
+		if !hasAnyNotReady {
+			for _, iss := range selected {
+				if isReportIssueNotReady(iss, opts) {
+					hasAnyNotReady = true
+					break
+				}
+			}
+		}
+		if hasAnyNotReady {
+			defCols = append(defCols, "not_ready")
+		}
+		for _, defCol := range defCols {
 			if spec, ok := resolveCSVCol(defCol); ok && !seenKey[spec.key] {
 				seenKey[spec.key] = true
 				specs = append(specs, spec)
@@ -1810,6 +1839,7 @@ func (di *reportDecisionIntel) attachExternalIntel(issues []model.Issue, opts Re
 	}
 	if opts.BaselineDrift != nil {
 		drCopy := *opts.BaselineDrift
+		historical := strings.TrimSpace(opts.AsOf) != "" || strings.TrimSpace(opts.AsOfCommit) != ""
 		if len(drCopy.TopAlerts) > 0 {
 			visAlerts := make([]ReportDriftAlert, 0, min(len(drCopy.TopAlerts), 5))
 			for _, al := range drCopy.TopAlerts {
@@ -1831,6 +1861,14 @@ func (di *reportDecisionIntel) attachExternalIntel(issues []model.Issue, opts Re
 					}
 					continue
 				}
+				if !opts.includeActions() || historical {
+					al.ActionCommand = ""
+				} else if !opts.AuthorityComplete {
+					alType := strings.ToLower(strings.TrimSpace(al.Type))
+					if alType != "stale_issue" && alType != "abandoned_claim" {
+						al.ActionCommand = ""
+					}
+				}
 				if len(visAlerts) < 5 {
 					visAlerts = append(visAlerts, al)
 				}
@@ -1838,7 +1876,9 @@ func (di *reportDecisionIntel) attachExternalIntel(issues []model.Issue, opts Re
 			drCopy.TopAlerts = visAlerts
 			drCopy.HasDrift = drCopy.HasDrift && (drCopy.CriticalCount+drCopy.WarningCount+drCopy.InfoCount > 0)
 		}
-		di.baselineDrift = &drCopy
+		if !(drCopy.ProactiveOnly && len(drCopy.TopAlerts) == 0 && drCopy.CriticalCount+drCopy.WarningCount+drCopy.InfoCount == 0) {
+			di.baselineDrift = &drCopy
+		}
 	}
 	if len(opts.LabelCascades) > 0 {
 		for _, cas := range opts.LabelCascades {
@@ -2104,24 +2144,32 @@ func writeMarkdownDecisionIntel(sb *strings.Builder, di *reportDecisionIntel) {
 	}
 	if di.baselineDrift != nil {
 		dr := di.baselineDrift
-		sb.WriteString("### Baseline Drift\n\n")
-		status := "Clean (no drift)"
-		hasAlerts := dr.HasDrift || dr.CriticalCount+dr.WarningCount+dr.InfoCount > 0
-		if hasAlerts && dr.SkippedChecksCount > 0 {
-			status = fmt.Sprintf("Drift detected (%d check(s) skipped)", dr.SkippedChecksCount)
-		} else if hasAlerts {
-			status = "Drift detected"
-		} else if dr.SkippedChecksCount > 0 {
-			status = fmt.Sprintf("Partial (%d check(s) skipped)", dr.SkippedChecksCount)
+		if dr.ProactiveOnly {
+			sb.WriteString("### Proactive Alerts\n\n")
+			sb.WriteString("| Status | Critical | Warning | Info |\n")
+			sb.WriteString("|:------:|:--------:|:-------:|:----:|\n")
+			sb.WriteString(fmt.Sprintf("| Proactive Alerts (no baseline) | %d | %d | %d |\n\n",
+				dr.CriticalCount, dr.WarningCount, dr.InfoCount))
+		} else {
+			sb.WriteString("### Baseline Drift\n\n")
+			status := "Clean (no drift)"
+			hasAlerts := dr.HasDrift || dr.CriticalCount+dr.WarningCount+dr.InfoCount > 0
+			if hasAlerts && dr.SkippedChecksCount > 0 {
+				status = fmt.Sprintf("Drift detected (%d check(s) skipped)", dr.SkippedChecksCount)
+			} else if hasAlerts {
+				status = "Drift detected"
+			} else if dr.SkippedChecksCount > 0 {
+				status = fmt.Sprintf("Partial (%d check(s) skipped)", dr.SkippedChecksCount)
+			}
+			commitLabel := "-"
+			if dr.BaselineCommit != "" {
+				commitLabel = "`" + escapeTableCodeSpan(dr.BaselineCommit) + "`"
+			}
+			sb.WriteString("| Baseline Commit | Status | Critical | Warning | Info |\n")
+			sb.WriteString("|-----------------|:------:|:--------:|:-------:|:----:|\n")
+			sb.WriteString(fmt.Sprintf("| %s | %s | %d | %d | %d |\n\n",
+				commitLabel, status, dr.CriticalCount, dr.WarningCount, dr.InfoCount))
 		}
-		commitLabel := "-"
-		if dr.BaselineCommit != "" {
-			commitLabel = "`" + escapeTableCodeSpan(dr.BaselineCommit) + "`"
-		}
-		sb.WriteString("| Baseline Commit | Status | Critical | Warning | Info |\n")
-		sb.WriteString("|-----------------|:------:|:--------:|:-------:|:----:|\n")
-		sb.WriteString(fmt.Sprintf("| %s | %s | %d | %d | %d |\n\n",
-			commitLabel, status, dr.CriticalCount, dr.WarningCount, dr.InfoCount))
 		if len(dr.SkippedCheckReasons) > 0 {
 			reasons := make([]string, 0, min(len(dr.SkippedCheckReasons), 3))
 			for i, r := range dr.SkippedCheckReasons {
@@ -2138,11 +2186,16 @@ func writeMarkdownDecisionIntel(sb *strings.Builder, di *reportDecisionIntel) {
 				if al.IssueID != "" {
 					target = fmt.Sprintf(" (`%s`)", sanitizeInlineCodeSpan(al.IssueID))
 				}
-				sb.WriteString(fmt.Sprintf("- **%s** `%s`%s: %s\n",
+				cmdSuffix := ""
+				if strings.TrimSpace(al.ActionCommand) != "" {
+					cmdSuffix = " — " + formatInlineCodeSpan(al.ActionCommand)
+				}
+				sb.WriteString(fmt.Sprintf("- **%s** `%s`%s: %s%s\n",
 					sanitizeInlineMarkdown(strings.ToUpper(al.Severity)),
 					sanitizeInlineCodeSpan(al.Type),
 					target,
 					sanitizeInlineMarkdown(truncateString(al.Message, 110)),
+					cmdSuffix,
 				))
 			}
 			sb.WriteString("\n")
@@ -2449,23 +2502,30 @@ func writeHTMLDecisionIntel(sb *strings.Builder, di *reportDecisionIntel) {
 	}
 	if di.baselineDrift != nil {
 		dr := di.baselineDrift
-		status := "Clean (no drift)"
-		hasAlerts := dr.HasDrift || dr.CriticalCount+dr.WarningCount+dr.InfoCount > 0
-		if hasAlerts && dr.SkippedChecksCount > 0 {
-			status = fmt.Sprintf("Drift detected (%d check(s) skipped)", dr.SkippedChecksCount)
-		} else if hasAlerts {
-			status = "Drift detected"
-		} else if dr.SkippedChecksCount > 0 {
-			status = fmt.Sprintf("Partial (%d check(s) skipped)", dr.SkippedChecksCount)
+		if dr.ProactiveOnly {
+			sb.WriteString("<h3>Proactive Alerts</h3>\n<table><thead><tr><th>Status</th><th>Critical</th><th>Warning</th><th>Info</th></tr></thead><tbody>\n")
+			sb.WriteString(fmt.Sprintf("<tr><td>Proactive Alerts (no baseline)</td><td>%d</td><td>%d</td><td>%d</td></tr>\n",
+				dr.CriticalCount, dr.WarningCount, dr.InfoCount))
+			sb.WriteString("</tbody></table>\n")
+		} else {
+			status := "Clean (no drift)"
+			hasAlerts := dr.HasDrift || dr.CriticalCount+dr.WarningCount+dr.InfoCount > 0
+			if hasAlerts && dr.SkippedChecksCount > 0 {
+				status = fmt.Sprintf("Drift detected (%d check(s) skipped)", dr.SkippedChecksCount)
+			} else if hasAlerts {
+				status = "Drift detected"
+			} else if dr.SkippedChecksCount > 0 {
+				status = fmt.Sprintf("Partial (%d check(s) skipped)", dr.SkippedChecksCount)
+			}
+			commitCell := "-"
+			if dr.BaselineCommit != "" {
+				commitCell = "<code>" + html.EscapeString(dr.BaselineCommit) + "</code>"
+			}
+			sb.WriteString("<h3>Baseline Drift</h3>\n<table><thead><tr><th>Baseline Commit</th><th>Status</th><th>Critical</th><th>Warning</th><th>Info</th></tr></thead><tbody>\n")
+			sb.WriteString(fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%d</td><td>%d</td><td>%d</td></tr>\n",
+				commitCell, html.EscapeString(status), dr.CriticalCount, dr.WarningCount, dr.InfoCount))
+			sb.WriteString("</tbody></table>\n")
 		}
-		commitCell := "-"
-		if dr.BaselineCommit != "" {
-			commitCell = "<code>" + html.EscapeString(dr.BaselineCommit) + "</code>"
-		}
-		sb.WriteString("<h3>Baseline Drift</h3>\n<table><thead><tr><th>Baseline Commit</th><th>Status</th><th>Critical</th><th>Warning</th><th>Info</th></tr></thead><tbody>\n")
-		sb.WriteString(fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%d</td><td>%d</td><td>%d</td></tr>\n",
-			commitCell, html.EscapeString(status), dr.CriticalCount, dr.WarningCount, dr.InfoCount))
-		sb.WriteString("</tbody></table>\n")
 		if len(dr.SkippedCheckReasons) > 0 {
 			reasons := make([]string, 0, min(len(dr.SkippedCheckReasons), 3))
 			for i, r := range dr.SkippedCheckReasons {
@@ -2483,11 +2543,16 @@ func writeHTMLDecisionIntel(sb *strings.Builder, di *reportDecisionIntel) {
 				if al.IssueID != "" {
 					target = " (<code>" + html.EscapeString(al.IssueID) + "</code>)"
 				}
-				sb.WriteString(fmt.Sprintf("<li><strong>%s</strong> <code>%s</code>%s: %s</li>\n",
+				cmdSuffix := ""
+				if strings.TrimSpace(al.ActionCommand) != "" {
+					cmdSuffix = " — <code>" + html.EscapeString(al.ActionCommand) + "</code>"
+				}
+				sb.WriteString(fmt.Sprintf("<li><strong>%s</strong> <code>%s</code>%s: %s%s</li>\n",
 					html.EscapeString(strings.ToUpper(al.Severity)),
 					html.EscapeString(al.Type),
 					target,
 					html.EscapeString(truncateString(al.Message, 110)),
+					cmdSuffix,
 				))
 			}
 			sb.WriteString("</ul>\n")
@@ -3021,7 +3086,11 @@ func writeSummaryTable(sb *strings.Builder, issues []model.Issue, opts ReportOpt
 			return summaryColumnSpec{
 				header: "Status",
 				render: func(i model.Issue) string {
-					return fmt.Sprintf("%s %s", getStatusEmoji(string(i.Status)), escapeTableText(string(i.Status)))
+					cell := fmt.Sprintf("%s %s", getStatusEmoji(string(i.Status)), escapeTableText(string(i.Status)))
+					if isReportIssueNotReady(i, opts) {
+						cell += " [not-ready]"
+					}
+					return cell
 				},
 			}, "status", true
 		case "assignee":
@@ -3205,7 +3274,11 @@ func writeMarkdownIssueSection(sb *strings.Builder, i model.Issue, slug string, 
 	sb.WriteString("| Property | Value |\n|----------|-------|\n")
 	sb.WriteString(fmt.Sprintf("| **Type** | %s %s |\n", typeIcon, escapeTableText(string(i.IssueType))))
 	sb.WriteString(fmt.Sprintf("| **Priority** | %s |\n", escapeTableText(getPriorityLabel(i.Priority))))
-	sb.WriteString(fmt.Sprintf("| **Status** | %s %s |\n", getStatusEmoji(string(i.Status)), escapeTableText(string(i.Status))))
+	statusText := fmt.Sprintf("%s %s", getStatusEmoji(string(i.Status)), escapeTableText(string(i.Status)))
+	if isReportIssueNotReady(i, opts) {
+		statusText += " [not-ready]"
+	}
+	sb.WriteString(fmt.Sprintf("| **Status** | %s |\n", statusText))
 	if i.Assignee != "" {
 		sb.WriteString(fmt.Sprintf("| **Assignee** | @%s |\n", escapeTableText(i.Assignee)))
 	}
@@ -3249,7 +3322,7 @@ func writeMarkdownIssueSection(sb *strings.Builder, i model.Issue, slug string, 
 		}
 	}
 	if !isClosedLikeStatus(i.Status) {
-		if opts.ETAContext != nil && !i.IsTemplate && !i.Pinned && i.Status != model.StatusPinned {
+		if opts.ETAContext != nil && !i.IsTemplate && !i.Pinned && i.Status != model.StatusPinned && !i.Ephemeral {
 			eta := opts.ETAContext.EstimateForIssue(i, 1)
 			if eta.EstimatedDays > 0 && !eta.ETADate.IsZero() {
 				sb.WriteString(fmt.Sprintf("| **ETA Forecast** | ~%.1fd (%s, %.0f%% conf) |\n",
@@ -3431,7 +3504,17 @@ func GenerateHTMLReport(issues []model.Issue, title string, opts ReportOptions) 
 		case "priority":
 			return htmlCol{key: "priority", header: "Priority", render: func(i model.Issue) string { return fmt.Sprintf("P%d", i.Priority) }}, true
 		case "status":
-			return htmlCol{key: "status", header: "Status", render: func(i model.Issue) string { return html.EscapeString(string(i.Status)) }}, true
+			return htmlCol{
+				key:    "status",
+				header: "Status",
+				render: func(i model.Issue) string {
+					cell := html.EscapeString(string(i.Status))
+					if isReportIssueNotReady(i, opts) {
+						cell += " <span class=\"badge-not-ready\">[not-ready]</span>"
+					}
+					return cell
+				},
+			}, true
 		case "assignee":
 			return htmlCol{
 				key:    "assignee",
@@ -3624,7 +3707,11 @@ func GenerateHTMLReport(issues []model.Issue, title string, opts ReportOptions) 
 		sb.WriteString("<table><tbody>\n")
 		sb.WriteString(fmt.Sprintf("<tr><th>Type</th><td>%s</td></tr>\n", html.EscapeString(string(iss.IssueType))))
 		sb.WriteString(fmt.Sprintf("<tr><th>Priority</th><td>%s</td></tr>\n", html.EscapeString(getPriorityLabel(iss.Priority))))
-		sb.WriteString(fmt.Sprintf("<tr><th>Status</th><td>%s</td></tr>\n", html.EscapeString(string(iss.Status))))
+		statusHTML := html.EscapeString(string(iss.Status))
+		if isReportIssueNotReady(iss, opts) {
+			statusHTML += " <span class=\"badge-not-ready\">[not-ready]</span>"
+		}
+		sb.WriteString(fmt.Sprintf("<tr><th>Status</th><td>%s</td></tr>\n", statusHTML))
 		if iss.Assignee != "" {
 			sb.WriteString(fmt.Sprintf("<tr><th>Assignee</th><td>@%s</td></tr>\n", html.EscapeString(iss.Assignee)))
 		}
@@ -3669,7 +3756,7 @@ func GenerateHTMLReport(issues []model.Issue, title string, opts ReportOptions) 
 			}
 		}
 		if !isClosedLikeStatus(iss.Status) {
-			if opts.ETAContext != nil && !iss.IsTemplate && !iss.Pinned && iss.Status != model.StatusPinned {
+			if opts.ETAContext != nil && !iss.IsTemplate && !iss.Pinned && iss.Status != model.StatusPinned && !iss.Ephemeral {
 				eta := opts.ETAContext.EstimateForIssue(iss, 1)
 				if eta.EstimatedDays > 0 && !eta.ETADate.IsZero() {
 					sb.WriteString(fmt.Sprintf("<tr><th>ETA Forecast</th><td>~%.1fd (%s, %.0f%% conf)</td></tr>\n",
@@ -3985,6 +4072,16 @@ func generateQuickActions(issues []model.Issue, options ReportOptions) string {
 	return sb.String()
 }
 
+func isReportIssueNotReady(iss model.Issue, opts ReportOptions) bool {
+	if isClosedLikeStatus(iss.Status) || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned || iss.Ephemeral {
+		return false
+	}
+	if opts.Readiness != nil && opts.Readiness.IsNotReady(iss.ID) {
+		return true
+	}
+	return hasNotReadyLabel(iss.Labels, opts.NotReadyLabels)
+}
+
 func hasNotReadyLabel(issueLabels, notReadyLabels []string) bool {
 	if len(notReadyLabels) == 0 || len(issueLabels) == 0 {
 		return false
@@ -4168,6 +4265,34 @@ func formatTableCodeSpan(s string) string {
 	return delim + escaped + delim
 }
 
+// formatInlineCodeSpan formats s as a CommonMark §6.1 inline code span outside
+// pipe tables, preserving backticks and pipes verbatim (W41-4).
+func formatInlineCodeSpan(s string) string {
+	clean := strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(s)
+	maxRun := 0
+	curRun := 0
+	for i := 0; i < len(clean); i++ {
+		if clean[i] == '`' {
+			curRun++
+			if curRun > maxRun {
+				maxRun = curRun
+			}
+		} else {
+			curRun = 0
+		}
+	}
+	delim := strings.Repeat("`", maxRun+1)
+	if clean == "" {
+		return delim + delim
+	}
+	needsPad := clean[0] == '`' || clean[len(clean)-1] == '`' ||
+		(clean[0] == ' ' && clean[len(clean)-1] == ' ' && strings.TrimSpace(clean) != "")
+	if needsPad {
+		return delim + " " + clean + " " + delim
+	}
+	return delim + clean + delim
+}
+
 // DefaultPriorityBriefConfig returns sensible defaults for the priority brief
 func DefaultPriorityBriefConfig() PriorityBriefConfig {
 	return PriorityBriefConfig{
@@ -4204,13 +4329,20 @@ func GeneratePriorityBriefFromTriageJSON(triageJSON []byte, config PriorityBrief
 			} `json:"top_picks"`
 		} `json:"quick_ref"`
 		Recommendations []struct {
-			ID          string   `json:"id"`
-			Title       string   `json:"title"`
-			Type        string   `json:"type"`
-			Status      string   `json:"status"`
-			Priority    int      `json:"priority"`
-			Score       float64  `json:"score"`
-			Action      string   `json:"action"`
+			ID        string  `json:"id"`
+			Title     string  `json:"title"`
+			Type      string  `json:"type"`
+			Status    string  `json:"status"`
+			Priority  int     `json:"priority"`
+			Score     float64 `json:"score"`
+			Action    string  `json:"action"`
+			Claimable bool    `json:"claimable"`
+			NotReady  bool    `json:"not_ready"`
+			Actions   struct {
+				Claim *struct {
+					Shell string `json:"shell"`
+				} `json:"claim"`
+			} `json:"actions"`
 			Reasons     []string `json:"reasons"`
 			UnblocksIDs []string `json:"unblocks_ids"`
 			Breakdown   struct {
@@ -4235,9 +4367,10 @@ func GeneratePriorityBriefFromTriageJSON(triageJSON []byte, config PriorityBrief
 			Actionable    bool     `json:"actionable"`
 		} `json:"blockers_to_clear"`
 		Alerts []struct {
-			Type     string `json:"type"`
-			Severity string `json:"severity"`
-			Message  string `json:"message"`
+			Type          string `json:"type"`
+			Severity      string `json:"severity"`
+			Message       string `json:"message"`
+			ActionCommand string `json:"action_command"`
 		} `json:"alerts"`
 	}
 
@@ -4281,7 +4414,11 @@ func GeneratePriorityBriefFromTriageJSON(triageJSON []byte, config PriorityBrief
 			case "warning":
 				icon = "🟡"
 			}
-			sb.WriteString(fmt.Sprintf("- %s **%s**: %s\n", icon, sanitizeInlineMarkdown(alert.Type), sanitizeInlineMarkdown(alert.Message)))
+			cmdSuffix := ""
+			if strings.TrimSpace(alert.ActionCommand) != "" {
+				cmdSuffix = " — " + formatInlineCodeSpan(alert.ActionCommand)
+			}
+			sb.WriteString(fmt.Sprintf("- %s **%s**: %s%s\n", icon, sanitizeInlineMarkdown(alert.Type), sanitizeInlineMarkdown(alert.Message), cmdSuffix))
 		}
 		sb.WriteString("\n")
 	}
@@ -4306,12 +4443,24 @@ func GeneratePriorityBriefFromTriageJSON(triageJSON []byte, config PriorityBrief
 	if len(triage.Recommendations) == 0 {
 		sb.WriteString("*No recommendations available.*\n\n")
 	} else {
-		sb.WriteString("| # | Issue | Type | P | Score | PR | BW | TI | Risk | Top Reason |\n")
-		sb.WriteString("|:-:|-------|:----:|:-:|:-----:|:--:|:--:|:--:|:----:|------------|\n")
-
 		limit := config.MaxRecommendations
 		if limit > len(triage.Recommendations) {
 			limit = len(triage.Recommendations)
+		}
+		hasRecCmd := false
+		for i := 0; i < limit; i++ {
+			rec := triage.Recommendations[i]
+			if rec.Claimable && !rec.NotReady && rec.Actions.Claim != nil && strings.TrimSpace(rec.Actions.Claim.Shell) != "" {
+				hasRecCmd = true
+				break
+			}
+		}
+		if hasRecCmd {
+			sb.WriteString("| # | Issue | Type | P | Score | PR | BW | TI | Risk | Top Reason | Command |\n")
+			sb.WriteString("|:-:|-------|:----:|:-:|:-----:|:--:|:--:|:--:|:----:|------------|---------|\n")
+		} else {
+			sb.WriteString("| # | Issue | Type | P | Score | PR | BW | TI | Risk | Top Reason |\n")
+			sb.WriteString("|:-:|-------|:----:|:-:|:-----:|:--:|:--:|:--:|:----:|------------|\n")
 		}
 
 		for i := 0; i < limit; i++ {
@@ -4330,19 +4479,42 @@ func GeneratePriorityBriefFromTriageJSON(triageJSON []byte, config PriorityBrief
 			} else if riskVal > 0 {
 				riskCell = fmt.Sprintf("%.0f%%", riskVal*100)
 			}
-			sb.WriteString(fmt.Sprintf("| %d | **%s** %s | %s | P%d | %.2f | %s | %s | %s | %s | %s |\n",
-				i+1,
-				escapeTableText(rec.ID),
-				escapeTableText(truncateString(rec.Title, 25)),
-				typeIcon,
-				rec.Priority,
-				rec.Score,
-				barChart(rec.Breakdown.PageRankNorm),
-				barChart(rec.Breakdown.BetweennessNorm),
-				barChart(rec.Breakdown.TimeToImpactNorm),
-				riskCell,
-				escapeTableText(reason),
-			))
+			issueCell := fmt.Sprintf("**%s** %s", escapeTableText(rec.ID), escapeTableText(truncateString(rec.Title, 25)))
+			if rec.NotReady {
+				issueCell += " `[not-ready]`"
+			}
+			if hasRecCmd {
+				cmdCell := "-"
+				if rec.Claimable && !rec.NotReady && rec.Actions.Claim != nil && strings.TrimSpace(rec.Actions.Claim.Shell) != "" {
+					cmdCell = formatTableCodeSpan(rec.Actions.Claim.Shell)
+				}
+				sb.WriteString(fmt.Sprintf("| %d | %s | %s | P%d | %.2f | %s | %s | %s | %s | %s | %s |\n",
+					i+1,
+					issueCell,
+					typeIcon,
+					rec.Priority,
+					rec.Score,
+					barChart(rec.Breakdown.PageRankNorm),
+					barChart(rec.Breakdown.BetweennessNorm),
+					barChart(rec.Breakdown.TimeToImpactNorm),
+					riskCell,
+					escapeTableText(reason),
+					cmdCell,
+				))
+			} else {
+				sb.WriteString(fmt.Sprintf("| %d | %s | %s | P%d | %.2f | %s | %s | %s | %s | %s |\n",
+					i+1,
+					issueCell,
+					typeIcon,
+					rec.Priority,
+					rec.Score,
+					barChart(rec.Breakdown.PageRankNorm),
+					barChart(rec.Breakdown.BetweennessNorm),
+					barChart(rec.Breakdown.TimeToImpactNorm),
+					riskCell,
+					escapeTableText(reason),
+				))
+			}
 		}
 		sb.WriteString("\n")
 	}
@@ -4899,11 +5071,16 @@ func GeneratePriorityBriefFromTriageJSON(triageJSON []byte, config PriorityBrief
 				if al.IssueID != "" {
 					target = fmt.Sprintf(" (`%s`)", sanitizeInlineCodeSpan(al.IssueID))
 				}
-				sb.WriteString(fmt.Sprintf("- **%s** `%s`%s: %s\n",
+				cmdSuffix := ""
+				if strings.TrimSpace(al.ActionCommand) != "" {
+					cmdSuffix = " — " + formatInlineCodeSpan(al.ActionCommand)
+				}
+				sb.WriteString(fmt.Sprintf("- **%s** `%s`%s: %s%s\n",
 					sanitizeInlineMarkdown(strings.ToUpper(al.Severity)),
 					sanitizeInlineCodeSpan(al.Type),
 					target,
 					sanitizeInlineMarkdown(truncateString(al.Message, 110)),
+					cmdSuffix,
 				))
 			}
 			sb.WriteString("\n")
