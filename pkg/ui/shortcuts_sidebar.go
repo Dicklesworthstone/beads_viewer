@@ -145,7 +145,11 @@ func (s *ShortcutsSidebar) sectionsFromRegistry() []shortcutSection {
 		return nil
 	}
 
-	bindings := s.keyRegistry.AllBindingsForFocus(s.focusHint)
+	f := s.focusHint
+	if s.context == "tree" && f == focusList {
+		f = focusTree // Help context only; runtime selection is the shared list.
+	}
+	bindings := s.keyRegistry.AllBindingsForFocus(f)
 	if len(bindings) == 0 {
 		return nil
 	}
@@ -218,7 +222,7 @@ func (s *ShortcutsSidebar) hardcodedSections() []shortcutSection {
 			title: "Navigation",
 			contexts: []string{
 				"list", "detail", "split", "board", "graph", "insights",
-				"history", "actionable", "tree", "flow", "attention", "label",
+				"history", "actionable", "flow", "attention", "label",
 			},
 			items: []shortcutItem{
 				{"j/k", "Move ↓/↑"},
@@ -258,6 +262,23 @@ func (s *ShortcutsSidebar) hardcodedSections() []shortcutSection {
 			},
 		},
 		{
+			title:    "Views",
+			contexts: []string{"tree"},
+			items: []shortcutItem{
+				{"a", "Actionable"},
+				{"b", "Board"},
+				{"g", "Graph"},
+				{"E", "Flat list"},
+				{"h", "History"},
+				{"i", "Insights"},
+				{"P", "Sprint"},
+				{"[", "Labels"},
+				{"]", "Attention"},
+				{"f", "Flow matrix"},
+				{"p", "Priority hints"},
+			},
+		},
+		{
 			title:    "Graph",
 			contexts: []string{"graph"},
 			items: []shortcutItem{
@@ -279,16 +300,29 @@ func (s *ShortcutsSidebar) hardcodedSections() []shortcutSection {
 			contexts: []string{"tree"},
 			items: []shortcutItem{
 				{"j/k", "Move ↓/↑"},
-				{"Enter", "Expand/collapse"},
-				{"h/l", "Parent / Child"},
-				{"o/X/Z", "Expand/Collapse all"},
-				{"b/m", "Hierarchy/Blocking"},
+				{"alt+Enter", "Expand/collapse"},
+				{"Space", "Expand/collapse"},
+				{"alt+h/left", "Collapse / Parent"},
+				{"alt+l/right", "Expand / Child"},
+				{"alt+o/X", "Expand all"},
+				{"Z", "Collapse all"},
+				{"alt+b/m", "Hierarchy/Blocking"},
+				{"/", "Search"},
+				{"o/c/r", "Open/Closed/Ready"},
+				{"l/s", "Labels / Sort"},
+				{"ctrl+s/H", "Semantic / Hybrid"},
+				{"alt+p", "Hybrid preset"},
+				{"w", "Repo picker"},
 				{"W", "Batch What-If"},
-				{"gg/G", "Top / Bottom"},
-				{"Tab", "Toggle detail"},
+				{"alt+g/Home", "Top"},
+				{"G/End", "Bottom"},
+				{"^d/^u", "Page ↓/↑"},
+				{"\\", "Show/hide details"},
+				{"Enter", "Open details"},
+				{"Tab", "Open/focus details"},
 				{"y", "Copy ID"},
 				{"V", "Cass sessions"},
-				{"E/Esc", "Exit tree"},
+				{"E/Esc/q", "Flat list"},
 			},
 		},
 		{
@@ -432,7 +466,7 @@ func (s *ShortcutsSidebar) hardcodedSections() []shortcutSection {
 		},
 		{
 			title:    "Actions",
-			contexts: []string{"list", "detail", "split"},
+			contexts: []string{"list", "detail", "split", "tree"},
 			items: []shortcutItem{
 				{"t/T", "Time-travel"},
 				{"x", "Export .md"},
@@ -491,12 +525,16 @@ func (s *ShortcutsSidebar) View() string {
 
 	// Filter sections by context
 	sections := s.allSections()
+	context := s.context
+	if context == "tree" && s.focusHint == focusDetail {
+		context = "detail"
+	}
 	for _, section := range sections {
 		// Check if this section applies to current context
 		if len(section.contexts) > 0 {
 			found := false
 			for _, ctx := range section.contexts {
-				if ctx == s.context {
+				if ctx == context {
 					found = true
 					break
 				}

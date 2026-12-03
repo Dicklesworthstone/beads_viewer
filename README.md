@@ -1696,7 +1696,11 @@ The `[Created ↓]` badge instantly communicates the active sort mode without re
 
 ## 🌲 Hierarchical Tree View: Parent-Child Visualization
 
-Press `E` to open the **Hierarchical Tree View**—a collapsible tree that visualizes parent-child relationships between issues by default, and toggles to **blocking dependency chains** with `b` or `m`. The Graph View renders expandable dependency graphs; the Tree View gives a compact indented outline of either structural hierarchy or blocking chains.
+Press `E` to switch the **main issue panel** between a flat list and a collapsible tree. The tree uses the same filtering, fuzzy/semantic search, sorting, recipes, repository scope, issue actions, and detail renderer as the normal list; it is not a separate reduced-function screen.
+
+Every transition into the tree **hides details**, preserving the original tree-only appearance. Press `\` to show/hide them: beside the tree on wide terminals, or full-screen on narrow terminals. `Tab` opens/focuses the selected issue's details; Tab from details returns to the tree. Switching back with `E` or Esc restores the flat list's previous details layout.
+
+The tree visualizes parent-child relationships by default; Alt+b or `m` switches to blocking chains. Tree-specific Alt keys preserve access to its navigation commands without stealing shared list keys: Alt+h/l parent/child, Alt+Enter toggle branch, Alt+o expand all, Alt+g first row. Ordinary list commands keep their meanings: `o`/`c`/`r` status/readiness filters, `l` labels, `h` History, `b` Board, `g` immediate Graph, Enter details, `/` search, `s` sorting and `O` editor. In Tree, Alt+p cycles hybrid-search presets (flat list still uses Alt+h). Search input and modal dialogs own their keys; flat-list and detail-pane bindings are unchanged.
 
 ### Why Parent-Child Matters
 
@@ -1709,7 +1713,7 @@ In its default hierarchy mode, the Tree View renders parent-child relationships,
 - "Which feature does this bug belong to?"
 - "How is work decomposed across the project?"
 
-Press `b` or `m` inside Tree View to switch to **blocking mode**, where blockers appear as parents of the issues they block so you can inspect multi-hop blocking cascades in the same collapsible outline.
+Press `m` inside the tree to switch to **blocking mode**, where blockers appear as parents of the issues they block. Both modes use the same matching issue set as the main list. Filtered-out parents are not silently reintroduced: a matching descendant whose parent is absent becomes a root. Roots and siblings follow the active list sort/search ranking without breaking the hierarchy.
 
 ### Tree Layout
 
@@ -1764,18 +1768,23 @@ The tree construction uses a **parent-child only** filter with intelligent root 
 |-----|--------|
 | **Movement** | |
 | `j` / `k` / `↓` / `↑` | Move cursor down / up |
-| `gg` / `G` | Jump to first / last node |
+| `Alt+g` / `Home`, `G` / `End` | Jump to first / last node |
 | `Ctrl+D` / `Ctrl+U` | Page down / up (half viewport) |
 | **Expand/Collapse** | |
-| `Enter` / `Space` | Toggle expand/collapse on current node |
-| `l` / `→` | Expand node, or move to first child if already expanded |
-| `h` / `←` | Collapse node, or jump to parent if already collapsed |
-| `o` / `X` | Expand all nodes in the tree |
+| `Alt+Enter` / `Space` | Toggle expand/collapse on current node |
+| `Alt+l` / `→` | Expand node, or move to first child if already expanded |
+| `Alt+h` / `←` | Collapse node, or jump to parent if already collapsed |
+| `Alt+o` / `X` | Expand all matching nodes in the tree |
 | `Z` | Collapse all nodes in the tree |
 | **Integration** | |
-| `b` / `m` | Toggle between parent-child hierarchy mode and blocking dependency mode |
-| `Tab` | Sync selection to detail panel (in split view) |
-| `E` / `Esc` | Exit tree view, return to list |
+| `Alt+b` / `m` | Toggle hierarchy / blocking-chain rendering |
+| `\` | Show/hide issue details |
+| `Enter` / `Tab` | Open/focus details; Tab from details returns to tree |
+| `E` / `Esc` / `q` | Switch back to flat list, preserving filters; Esc first clears an active batch |
+| `g` | Open Graph immediately, without a gg timeout |
+| `o` / `c` / `r` | Open / closed / ready filters |
+| `l` / `h` / `b` | Labels / History / Board |
+| `Ctrl+s` / `H` / `Alt+p` | Semantic search / hybrid ranking / hybrid preset |
 
 ### Use Cases
 
@@ -1791,10 +1800,10 @@ The tree construction uses a **parent-child only** filter with intelligent root 
 
 | Aspect | Tree View (`E`) | Graph View (`g`) |
 |--------|-----------------|------------------|
-| **Relationships** | Parent-child hierarchy (default) or blocking chains (`b` / `m`) | Blocking dependencies |
+| **Relationships** | Parent-child hierarchy (default) or blocking chains (`m`) | Blocking dependencies |
 | **Layout** | Indented hierarchy | Selected-node boxes and expandable dependency paths |
 | **Focus** | Work breakdown structure | Dependency flow |
-| **Navigation** | Vim-style (j/k/h/l) | hjkl selection, H/L panning, J/K scrolling, Space expansion |
+| **Navigation** | j/k selection, Alt+h/l or arrows for branches, Alt+Enter/Space expansion; shared list commands | hjkl selection, H/L panning, J/K scrolling, Space expansion |
 | **Best For** | "What's inside this epic?" | "What blocks this task?" |
 
 Both views complement each other: use Tree View to understand structure, Graph View to understand flow.
@@ -4288,7 +4297,7 @@ bv has a comprehensive built-in help system:
 |  | `k` | Move up |
 | **list,detail,board,graph,insights,tree,actionable,history,flow,attention,label,velocity** | `G` | Go to end |
 |  | `home` | Go to start |
-| **board,tree** | `gg` | Go to start |
+| **board** | `gg` | Go to start |
 | **list,detail,board,graph,insights,tree,actionable,history,flow,attention,label,velocity,sprint** | `ctrl+d` | Page down |
 |  | `ctrl+u` | Page up |
 | **list,detail,board,graph,insights,actionable,history** | `enter` | Open details |
@@ -4302,7 +4311,7 @@ bv has a comprehensive built-in help system:
 | **detail** | `g` | Go to top |
 | **list,detail** | `h` | History view |
 |  | `i` | Insights panel |
-|  | `E` | Tree view (parent-child hierarchy) |
+|  | `E` | Toggle flat list / tree presentation |
 |  | `f` | Flow matrix (cross-label dependencies) |
 |  | `P` | Sprint dashboard |
 |  | `[` | Label dashboard |
@@ -4375,20 +4384,25 @@ bv has a comprehensive built-in help system:
 |  | `tab` | Toggle detail |
 |  | `ctrl+j` | Scroll detail down |
 |  | `ctrl+k` | Scroll detail up |
-| **tree** | `enter` | Expand/collapse node |
-|  | `space` | Expand/collapse node |
-|  | `h` | Collapse or jump to parent |
-|  | `l` | Expand or move to child |
-|  | `o` | Expand all nodes |
-|  | `X` | Expand all nodes |
-|  | `Z` | Collapse all nodes |
-|  | `tab` | Toggle detail pane |
-|  | `PgUp` | Page up |
-|  | `PgDn` | Page down |
-|  | `b` | Toggle hierarchy / blocking tree mode |
-|  | `m` | Toggle hierarchy / blocking tree mode |
-|  | `W` | Toggle issue in batch What-If |
-|  | `E` | Exit tree view |
+| **tree** | `alt+enter` | Expand/collapse node (tree) |
+|  | `space` | Expand/collapse node (tree) |
+|  | `alt+h` | Collapse node or go to parent (tree) |
+|  | `left` | Collapse node or go to parent (tree) |
+|  | `alt+l` | Expand node or go to child (tree) |
+|  | `right` | Expand node or go to child (tree) |
+|  | `alt+o` | Expand all nodes (tree) |
+|  | `X` | Expand all nodes (tree) |
+|  | `Z` | Collapse all nodes (tree) |
+|  | `alt+b` | Toggle hierarchy / blocking chains (tree) |
+|  | `m` | Toggle hierarchy / blocking chains (tree) |
+|  | `alt+g` | Go to start (tree) |
+|  | `tab` | Open/focus issue details |
+|  | `\` | Show/hide issue details |
+|  | `esc` | Clear batch / return to flat list |
+|  | `q` | Return to flat list |
+|  | `PgUp` | Page up (tree) |
+|  | `PgDn` | Page down (tree) |
+|  | `alt+p` | Cycle hybrid search preset |
 | **actionable** | `W` | Toggle issue in batch What-If |
 |  | `PgUp` | Page up |
 |  | `PgDn` | Page down |

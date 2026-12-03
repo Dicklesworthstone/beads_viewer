@@ -49,14 +49,14 @@ func sidebarViewTestIssues() []model.Issue {
 // TestShortcutsSidebarFitsEveryView is the regression test for GH #209, the
 // follow-up to #168. #168 made the list/split layout reserve the shortcuts
 // sidebar's column, but the other views (board, graph, insights, actionable,
-// history, tree, label dashboard, attention, flow matrix) were still laid out
-// at the full terminal width and the sidebar was appended to them anyway. The
+// history, the former tree view, label dashboard, attention, flow matrix) were
+// laid out at the full terminal width and the sidebar was appended anyway. The
 // composed rows were then wider than the terminal; the final full-screen clamp
 // wrapped them, interleaving sidebar fragments with the view's rows and
 // pushing the footer off the bottom.
 //
-// For each view, driven through the real key path at several terminal sizes
-// with the sidebar opened via `;`, it asserts:
+// For each view and both list presentations, driven through the real key path
+// at several terminal sizes with the sidebar opened via `;`, it asserts:
 //   - the body (everything above the footer) is at most m.width cells wide and
 //     m.height-1 rows tall, i.e. nothing needs wrapping;
 //   - the sidebar is pinned to the right edge (first row ends in its corner);
@@ -74,7 +74,9 @@ func TestShortcutsSidebarFitsEveryView(t *testing.T) {
 		{"insights", []string{"i"}, focusInsights},
 		{"actionable", []string{"a"}, focusActionable},
 		{"history", []string{"h"}, focusHistory},
-		{"tree", []string{"E"}, focusTree},
+		{"tree", []string{"E"}, focusList},
+		{"tree_blocking", []string{"E", "m"}, focusList},
+		{"tree_details", []string{"E", "tab"}, focusDetail},
 		{"label_dashboard", []string{"["}, focusLabelDashboard},
 		{"velocity_comparison", []string{"[", "v"}, focusVelocityComparison},
 		{"attention", []string{"]"}, focusAttention},
@@ -103,10 +105,24 @@ func TestShortcutsSidebarFitsEveryView(t *testing.T) {
 						m = sendRunes(t, m, ";")
 					}
 					for _, k := range v.keys {
-						m = sendRunes(t, m, k)
+						updated, _ := m.Update(keyMsg(k))
+						m = updated.(*Model)
 					}
-					if m.focused != v.wantFocus {
-						t.Fatalf("keys %v: focused=%v, want %v", v.keys, m.focused, v.wantFocus)
+					wantFocus := v.wantFocus
+					if m.focused != wantFocus {
+						t.Fatalf("keys %v: focused=%v, want %v", v.keys, m.focused, wantFocus)
+					}
+					if strings.HasPrefix(v.name, "tree") {
+						details := v.name == "tree_details"
+						if !m.treeList || m.treeDetailsEnabled != details ||
+							m.isSplitView != (details && sz.w > SplitViewThreshold) ||
+							m.showDetails != (details && sz.w <= SplitViewThreshold) {
+							t.Fatalf("unexpected tree layout: tree=%v enabled=%v split=%v details=%v",
+								m.treeList, m.treeDetailsEnabled, m.isSplitView, m.showDetails)
+						}
+						if v.name == "tree_blocking" && m.tree.Mode() != TreeModeBlocking {
+							t.Fatalf("m did not select blocking-chain rendering: %v", m.tree.Mode())
+						}
 					}
 					if !sidebarFirst {
 						m = sendRunes(t, m, ";")
@@ -122,17 +138,27 @@ func TestShortcutsSidebarFitsEveryView(t *testing.T) {
 }
 
 // TestShortcutsSidebarFitsAfterResize checks the WindowSizeMsg path: with the
-// sidebar open in a full-screen view, shrinking or growing the terminal must
-// reflow the view into the new reserved width.
+// sidebar open in a full-screen view or tree list, shrinking or growing the
+// terminal must reflow the view into the new reserved width.
 func TestShortcutsSidebarFitsAfterResize(t *testing.T) {
-	for _, key := range []string{"b", "i", "E", "a", "f"} {
-		t.Run("key_"+key, func(t *testing.T) {
+	for _, keys := range [][]string{{"b"}, {"i"}, {"E"}, {"E", "tab"}, {"a"}, {"f"}} {
+		t.Run("keys_"+strings.Join(keys, "_"), func(t *testing.T) {
 			m := sizedModel(t, sidebarViewTestIssues(), 160, 45)
-			m = sendRunes(t, m, key)
+			for _, key := range keys {
+				updated, _ := m.Update(keyMsg(key))
+				m = updated.(*Model)
+			}
 			m = sendRunes(t, m, ";")
 			for _, sz := range []struct{ w, h int }{{100, 30}, {220, 60}, {160, 45}} {
 				updated, _ := m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
 				m = updated.(*Model)
+				if keys[0] == "E" {
+					details := len(keys) > 1
+					if !m.treeList || m.treeDetailsEnabled != details || m.isSplitView != (details && sz.w > SplitViewThreshold) {
+						t.Fatalf("resize lost tree details preference: tree=%v enabled=%v split=%v",
+							m.treeList, m.treeDetailsEnabled, m.isSplitView)
+					}
+				}
 				assertSidebarLayoutFits(t, m)
 			}
 		})
@@ -167,7 +193,7 @@ func TestShortcutsSidebarFitsSprintView(t *testing.T) {
 // terminal cannot fit the sidebar next to a minimally wide body, the sidebar
 // is not drawn (rather than overflowing), and the body gets the full width.
 func TestShortcutsSidebarHiddenWhenTooNarrow(t *testing.T) {
-	for _, key := range []string{"", "b", "i"} {
+	for _, key := range []string{"", "b", "i", "E"} {
 		t.Run("key_"+key, func(t *testing.T) {
 			m := sizedModel(t, sidebarViewTestIssues(), 50, 20)
 			if key != "" {

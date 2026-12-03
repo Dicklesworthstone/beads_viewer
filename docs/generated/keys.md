@@ -6,7 +6,7 @@
 |  | `k` | Move up |
 | **list,detail,board,graph,insights,tree,actionable,history,flow,attention,label,velocity** | `G` | Go to end |
 |  | `home` | Go to start |
-| **board,tree** | `gg` | Go to start |
+| **board** | `gg` | Go to start |
 | **list,detail,board,graph,insights,tree,actionable,history,flow,attention,label,velocity,sprint** | `ctrl+d` | Page down |
 |  | `ctrl+u` | Page up |
 | **list,detail,board,graph,insights,actionable,history** | `enter` | Open details |
@@ -20,7 +20,7 @@
 | **detail** | `g` | Go to top |
 | **list,detail** | `h` | History view |
 |  | `i` | Insights panel |
-|  | `E` | Tree view (parent-child hierarchy) |
+|  | `E` | Toggle flat list / tree presentation |
 |  | `f` | Flow matrix (cross-label dependencies) |
 |  | `P` | Sprint dashboard |
 |  | `[` | Label dashboard |
@@ -93,20 +93,25 @@
 |  | `tab` | Toggle detail |
 |  | `ctrl+j` | Scroll detail down |
 |  | `ctrl+k` | Scroll detail up |
-| **tree** | `enter` | Expand/collapse node |
-|  | `space` | Expand/collapse node |
-|  | `h` | Collapse or jump to parent |
-|  | `l` | Expand or move to child |
-|  | `o` | Expand all nodes |
-|  | `X` | Expand all nodes |
-|  | `Z` | Collapse all nodes |
-|  | `tab` | Toggle detail pane |
-|  | `PgUp` | Page up |
-|  | `PgDn` | Page down |
-|  | `b` | Toggle hierarchy / blocking tree mode |
-|  | `m` | Toggle hierarchy / blocking tree mode |
-|  | `W` | Toggle issue in batch What-If |
-|  | `E` | Exit tree view |
+| **tree** | `alt+enter` | Expand/collapse node (tree) |
+|  | `space` | Expand/collapse node (tree) |
+|  | `alt+h` | Collapse node or go to parent (tree) |
+|  | `left` | Collapse node or go to parent (tree) |
+|  | `alt+l` | Expand node or go to child (tree) |
+|  | `right` | Expand node or go to child (tree) |
+|  | `alt+o` | Expand all nodes (tree) |
+|  | `X` | Expand all nodes (tree) |
+|  | `Z` | Collapse all nodes (tree) |
+|  | `alt+b` | Toggle hierarchy / blocking chains (tree) |
+|  | `m` | Toggle hierarchy / blocking chains (tree) |
+|  | `alt+g` | Go to start (tree) |
+|  | `tab` | Open/focus issue details |
+|  | `\` | Show/hide issue details |
+|  | `esc` | Clear batch / return to flat list |
+|  | `q` | Return to flat list |
+|  | `PgUp` | Page up (tree) |
+|  | `PgDn` | Page down (tree) |
+|  | `alt+p` | Cycle hybrid search preset |
 | **actionable** | `W` | Toggle issue in batch What-If |
 |  | `PgUp` | Page up |
 |  | `PgDn` | Page down |
