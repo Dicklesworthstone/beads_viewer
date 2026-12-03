@@ -10847,16 +10847,7 @@ func (m *Model) handleBoardKeys(msg tea.KeyMsg) (*Model, tea.Cmd) {
 			m.revealRecipeIssue(selected.ID)
 			m.selectListIssueByID(selected.ID)
 			m.exitBoardView()
-			m.focused = focusList
-			if m.isSplitView {
-				m.focused = focusDetail
-			} else {
-				m.showDetails = true
-				m.focused = focusDetail
-				m.viewport.GotoTop()
-			}
-			m.syncListWhatIfBatch()
-			m.updateViewportContent()
+			m.openSelectedIssueDetails()
 		}
 	}
 	return m, cmd
@@ -10897,16 +10888,7 @@ func (m *Model) handleGraphKeys(msg tea.KeyMsg) *Model {
 			// Find and select in list
 			m.selectListIssueByID(selected.ID)
 			m.exitGraphView()
-			m.focused = focusList
-			if m.isSplitView {
-				m.focused = focusDetail
-			} else {
-				m.showDetails = true
-				m.focused = focusDetail
-				m.viewport.GotoTop()
-			}
-			m.syncListWhatIfBatch()
-			m.updateViewportContent()
+			m.openSelectedIssueDetails()
 		}
 	}
 	return m
@@ -12164,13 +12146,7 @@ func (m *Model) handleTreeKeys(msg tea.KeyMsg) *Model {
 			m.revealRecipeIssue(selected.ID)
 			// Sync detail panel with tree selection
 			m.selectListIssueByID(selected.ID)
-			m.syncListWhatIfBatch()
-			m.updateViewportContent()
-			m.focused = focusDetail
-			if !m.isSplitView {
-				m.showDetails = true
-				m.viewport.GotoTop()
-			}
+			m.openSelectedIssueDetails()
 		}
 	}
 	return m
@@ -12198,16 +12174,7 @@ func (m *Model) handleActionableKeys(msg tea.KeyMsg) *Model {
 			m.revealRecipeIssue(selectedID)
 			m.selectListIssueByID(selectedID)
 			m.exitActionableView()
-			m.focused = focusList
-			if m.isSplitView {
-				m.focused = focusDetail
-			} else {
-				m.showDetails = true
-				m.focused = focusDetail
-				m.viewport.GotoTop()
-			}
-			m.syncListWhatIfBatch()
-			m.updateViewportContent()
+			m.openSelectedIssueDetails()
 		}
 	}
 	return m
@@ -12448,16 +12415,7 @@ func (m *Model) handleHistoryKeys(msg tea.KeyMsg) (*Model, tea.Cmd) {
 			m.revealRecipeIssue(selectedID)
 			m.selectListIssueByID(selectedID)
 			m.isHistoryView = false
-			m.focused = focusList
-			if m.isSplitView {
-				m.focused = focusDetail
-			} else {
-				m.showDetails = true
-				m.focused = focusDetail
-				m.viewport.GotoTop()
-			}
-			m.syncListWhatIfBatch()
-			m.updateViewportContent()
+			m.openSelectedIssueDetails()
 		}
 	case "y":
 		if m.historyView.IsHotspotsMode() {
@@ -12685,14 +12643,7 @@ func (m *Model) handleHistoryKeys(msg tea.KeyMsg) (*Model, tea.Cmd) {
 				m.causalityRequestGen++
 				m.flowDetailID = ""
 				m.isHistoryView = false
-				if m.isSplitView {
-					m.focused = focusDetail
-				} else {
-					m.showDetails = true
-					m.focused = focusDetail
-				}
-				m.syncListWhatIfBatch()
-				m.updateViewportContent()
+				m.openSelectedIssueDetails()
 				m.viewport.GotoTop()
 				m.statusMsg = fmt.Sprintf("🔥 Opened hotspot bead: %s", selectedID)
 				m.statusIsError = false
@@ -13662,16 +13613,7 @@ func (m *Model) handleInsightsKeys(msg tea.KeyMsg) *Model {
 			m.insightsPanel.SetCycleCutPreflight(nil)
 			m.revealRecipeIssue(selectedID)
 			m.selectListIssueByID(selectedID)
-			m.focused = focusList
-			if m.isSplitView {
-				m.focused = focusDetail
-			} else {
-				m.showDetails = true
-				m.focused = focusDetail
-				m.viewport.GotoTop()
-			}
-			m.syncListWhatIfBatch()
-			m.updateViewportContent()
+			m.openSelectedIssueDetails()
 		}
 	}
 	return m
@@ -13704,6 +13646,25 @@ func (m *Model) toggleTimeTravelPrompt() (*Model, tea.Cmd) {
 	return m, cmd
 }
 
+// openSelectedIssueDetails is the common destination for issue jumps from
+// other views. Presentation controls layout, not the view the jump came from.
+func (m *Model) openSelectedIssueDetails() {
+	m.focused = focusDetail
+	if m.treeList {
+		m.treeDetailsEnabled = true
+		m.isSplitView = m.width > SplitViewThreshold
+		m.showDetails = !m.isSplitView
+		m.applyContentSizing()
+		m.syncTreeList()
+	}
+	if !m.isSplitView {
+		m.showDetails = true
+		m.viewport.GotoTop()
+	}
+	m.syncListWhatIfBatch()
+	m.updateViewportContent()
+}
+
 // handleListKeys handles keyboard input when the list is focused and returns
 // any command needed by a newly focused embedded component.
 func (m *Model) handleListKeys(msg tea.KeyMsg) (*Model, tea.Cmd) {
@@ -13711,13 +13672,8 @@ func (m *Model) handleListKeys(msg tea.KeyMsg) (*Model, tea.Cmd) {
 	switch msg.String() {
 	case "enter":
 		if m.treeList {
-			if !m.treeDetailsEnabled {
-				m.toggleTreeListDetails()
-			}
-			m.focused = focusDetail
-			m.showDetails = !m.isSplitView
+			m.openSelectedIssueDetails()
 			m.viewport.GotoTop()
-			m.updateViewportContent()
 			return m, nil
 		}
 		if !m.isSplitView {

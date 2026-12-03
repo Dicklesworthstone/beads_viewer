@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/beads_viewer/pkg/correlation"
 	"github.com/Dicklesworthstone/beads_viewer/pkg/model"
 	"github.com/charmbracelet/bubbles/list"
 	tea "github.com/charmbracelet/bubbletea"
@@ -106,6 +107,81 @@ func TestTreeListRestoresFlatFullScreenDetails(t *testing.T) {
 	if m.treeList || !m.showDetails || m.focused != focusDetail ||
 		!strings.Contains(m.viewportContent, "alpha-description") {
 		t.Fatal("returning must restore the flat list's full-screen details and selected issue")
+	}
+}
+
+func TestTreeListCrossViewDetailsPolicy(t *testing.T) {
+	views := []struct {
+		name  string
+		enter func(*Model) string
+	}{
+		{"board", func(m *Model) string {
+			m.Update(keyMsg("b"))
+			return m.board.SelectedIssue().ID
+		}},
+		{"actionable", func(m *Model) string {
+			m.Update(keyMsg("a"))
+			return m.actionableView.SelectedIssueID()
+		}},
+		{"graph", func(m *Model) string {
+			m.Update(keyMsg("g"))
+			return m.graphView.SelectedIssue().ID
+		}},
+		{"insights", func(m *Model) string {
+			m.Update(keyMsg("i"))
+			return m.insightsPanel.SelectedIssueID()
+		}},
+		{"history", func(m *Model) string {
+			makeHistoryReportCurrent(m, &correlation.HistoryReport{
+				Histories: map[string]correlation.BeadHistory{
+					"alpha": {
+						BeadID: "alpha", Title: "Alpha searchneedle", Status: "open",
+						Commits: []correlation.CorrelatedCommit{{SHA: "1234567", Confidence: 1}},
+					},
+				},
+			})
+			m.Update(keyMsg("h"))
+			return m.historyView.SelectedBeadID()
+		}},
+		{"sprint", func(m *Model) string {
+			m.SetSprints([]model.Sprint{{ID: "sprint", BeadIDs: []string{"alpha"}}})
+			m.isSprintView, m.focused = true, focusSprint
+			return "alpha"
+		}},
+	}
+	for _, width := range []int{80, 160} {
+		for _, tree := range []bool{false, true} {
+			for _, view := range views {
+				t.Run(fmt.Sprintf("%s/width=%d/tree=%v", view.name, width, tree), func(t *testing.T) {
+					m := newTreeListTestModel(t, width)
+					if tree {
+						m.Update(keyMsg("E"))
+					}
+					target := view.enter(m)
+					if target == "" {
+						t.Fatal("positive control: secondary view must select an issue")
+					}
+					m.Update(keyMsg("enter"))
+					if m.focused != focusDetail || m.treeList != tree ||
+						m.isSplitView != (width == 160) || m.showDetails != (width == 80) ||
+						m.selectedIssueIDForEditor() != target ||
+						!strings.Contains(m.viewportContent, target+"-description") {
+						t.Fatalf("cross-view jump must open current issue with responsive details: focus=%v split=%v full=%v target=%q selected=%q",
+							m.focused, m.isSplitView, m.showDetails, target, m.selectedIssueIDForEditor())
+					}
+					if tree {
+						if !m.treeDetailsEnabled {
+							t.Fatal("opening tree details must enable Tab navigation")
+						}
+						m.Update(keyMsg("tab"))
+						if m.focused != focusList || (width == 80 && m.showDetails) ||
+							m.tree.GetSelectedID() != target {
+							t.Fatal("Tab must return from details to the same tree selection")
+						}
+					}
+				})
+			}
+		}
 	}
 }
 

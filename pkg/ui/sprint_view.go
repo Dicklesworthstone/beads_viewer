@@ -698,16 +698,7 @@ func (m *Model) handleSprintKeys(msg tea.KeyMsg) *Model {
 			return m
 		}
 		m.isSprintView = false
-		m.focused = focusList
-		m.syncListWhatIfBatch()
-		if m.isSplitView {
-			m.focused = focusDetail
-		} else {
-			m.showDetails = true
-			m.focused = focusDetail
-			m.viewport.GotoTop()
-		}
-		m.updateViewportContent()
+		m.openSelectedIssueDetails()
 	}
 	return m
 }
