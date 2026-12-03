@@ -8831,8 +8831,12 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "alt+p":
 				msg = tea.KeyMsg{Type: tea.KeyRunes, Alt: true, Runes: []rune{'h'}}
 			case "tab":
-				m.openSelectedIssueDetails()
-				return m, nil
+				if !m.treeDetailsEnabled {
+					m.openSelectedIssueDetails()
+					return m, nil
+				}
+				// Already enabled: use ordinary pane focus switching below,
+				// without recreating the viewport or resetting its scroll.
 			case "esc", "q":
 				if msg.String() == "esc" && m.hasListWhatIfBatch() {
 					m.clearListWhatIfBatch()

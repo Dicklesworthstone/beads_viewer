@@ -627,6 +627,33 @@ func TestTreeListTabRefreshesNarrowDetailsAfterNavigation(t *testing.T) {
 	}
 }
 
+func TestTreeListTabPreservesDetailScroll(t *testing.T) {
+	for _, width := range []int{80, 160} {
+		t.Run(fmt.Sprint(width), func(t *testing.T) {
+			m := newTreeListTestModel(t, width)
+			m.selectVisibleListItemByID("alpha")
+			m.Update(keyMsg("E"))
+			m.Update(keyMsg("tab"))
+			m.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
+			offset := m.viewport.YOffset
+			if offset == 0 {
+				t.Fatal("positive control must scroll long issue details")
+			}
+			m.Update(keyMsg("tab"))
+			m.Update(keyMsg("tab"))
+			if m.focused != focusDetail || m.viewport.YOffset != offset {
+				t.Fatalf("Tab back to the same details must preserve scroll: got %d, want %d", m.viewport.YOffset, offset)
+			}
+			m.Update(keyMsg("tab"))
+			m.Update(keyMsg("home"))
+			m.Update(keyMsg("tab"))
+			if m.viewport.YOffset != 0 || !strings.Contains(m.viewportContent, "epic-description") {
+				t.Fatal("Tab to a newly selected issue must show its details from the top")
+			}
+		})
+	}
+}
+
 func TestTreeListPreservesEnrichedSearchItem(t *testing.T) {
 	m := newTreeListTestModel(t, 160)
 	m.Update(keyMsg("E"))
