@@ -168,6 +168,7 @@ type HistoryModel struct {
 	fileLookup          *correlation.FileLookup                  // Prebuilt file-to-bead reverse index for hotspots & related work
 	hotspots            []correlation.FileHotspot                // Ranked code hotspots for Hotspots leaderboard mode (W35-5)
 	selectedHotspot     int                                      // Selected index in filteredHotspots()
+	selectedHotspotBead int                                      // Selected linked bead cursor within the selected hotspot (W42-4)
 	hotspotScrollOffset int                                      // Scroll offset in Hotspots mode
 	hotspotOpenCounts   map[string]int                           // Normalized file path -> active bead count
 	hotspotTotalCounts  map[string]int                           // Normalized file path -> total bead count
@@ -245,6 +246,7 @@ func (h *HistoryModel) refreshFileIntelligence() {
 		h.fileLookup = nil
 		h.hotspots = nil
 		h.selectedHotspot = 0
+		h.selectedHotspotBead = 0
 		h.hotspotScrollOffset = 0
 		h.hotspotOpenCounts = nil
 		h.hotspotTotalCounts = nil
@@ -444,6 +446,7 @@ func (h *HistoryModel) clampHotspotSelection() {
 	list := h.filteredHotspots()
 	if len(list) == 0 {
 		h.selectedHotspot = 0
+		h.selectedHotspotBead = 0
 		h.hotspotScrollOffset = 0
 		return
 	}
@@ -463,6 +466,86 @@ func (h *HistoryModel) clampHotspotSelection() {
 	if h.hotspotScrollOffset < 0 {
 		h.hotspotScrollOffset = 0
 	}
+	h.clampHotspotBeadSelection()
+}
+
+func (h *HistoryModel) hotspotSelectableBeads() (beads []correlation.BeadReference, isOpen bool) {
+	hs := h.SelectedHotspot()
+	if hs == nil || h.fileLookup == nil {
+		return nil, false
+	}
+	res := h.fileLookup.LookupByFile(hs.FilePath)
+	if res == nil {
+		return nil, false
+	}
+	if len(res.OpenBeads) > 0 {
+		return res.OpenBeads, true
+	}
+	if len(res.ClosedBeads) > 0 {
+		return res.ClosedBeads, false
+	}
+	return nil, false
+}
+
+func (h *HistoryModel) clampHotspotBeadSelection() {
+	beads, _ := h.hotspotSelectableBeads()
+	if len(beads) == 0 || h.selectedHotspotBead < 0 {
+		h.selectedHotspotBead = 0
+		return
+	}
+	if h.selectedHotspotBead >= len(beads) {
+		h.selectedHotspotBead = len(beads) - 1
+	}
+}
+
+// NextHotspotBead advances the selected linked bead cursor for the active hotspot file (W42-4).
+func (h *HistoryModel) NextHotspotBead() {
+	beads, _ := h.hotspotSelectableBeads()
+	if len(beads) == 0 {
+		h.selectedHotspotBead = 0
+		return
+	}
+	if h.selectedHotspotBead < 0 {
+		h.selectedHotspotBead = 0
+	}
+	if h.selectedHotspotBead < len(beads)-1 {
+		h.selectedHotspotBead++
+	} else {
+		h.selectedHotspotBead = len(beads) - 1
+	}
+}
+
+// PrevHotspotBead moves the selected linked bead cursor up for the active hotspot file (W42-4).
+func (h *HistoryModel) PrevHotspotBead() {
+	beads, _ := h.hotspotSelectableBeads()
+	if len(beads) == 0 {
+		h.selectedHotspotBead = 0
+		return
+	}
+	if h.selectedHotspotBead >= len(beads) {
+		h.selectedHotspotBead = len(beads) - 1
+	}
+	if h.selectedHotspotBead > 0 {
+		h.selectedHotspotBead--
+	} else {
+		h.selectedHotspotBead = 0
+	}
+}
+
+// SelectedHotspotBeadID returns the currently selected open (or fallback closed) bead for the active hotspot (W42-4).
+func (h *HistoryModel) SelectedHotspotBeadID() string {
+	beads, _ := h.hotspotSelectableBeads()
+	if len(beads) == 0 {
+		return ""
+	}
+	idx := h.selectedHotspotBead
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(beads) {
+		idx = len(beads) - 1
+	}
+	return beads[idx].BeadID
 }
 
 // ToggleHotspotsMode switches between Code Hotspots mode and the previous Bead/Git mode (W35-5).
@@ -480,6 +563,7 @@ func (h *HistoryModel) ToggleHotspotsMode() {
 		}
 		h.viewMode = historyModeHotspots
 		h.fileTreeFocus = false
+		h.selectedHotspotBead = 0
 		h.clampHotspotSelection()
 	}
 	h.modeChangedAt = time.Now()
@@ -495,23 +579,9 @@ func (h *HistoryModel) SelectedHotspot() *correlation.FileHotspot {
 	return &hs
 }
 
-// SelectedHotspotPrimaryBeadID returns the first open (or recent closed) bead linked to the selected hotspot.
+// SelectedHotspotPrimaryBeadID returns the currently selected open (or recent closed) bead linked to the selected hotspot.
 func (h *HistoryModel) SelectedHotspotPrimaryBeadID() string {
-	hs := h.SelectedHotspot()
-	if hs == nil || h.fileLookup == nil {
-		return ""
-	}
-	res := h.fileLookup.LookupByFile(hs.FilePath)
-	if res == nil {
-		return ""
-	}
-	if len(res.OpenBeads) > 0 {
-		return res.OpenBeads[0].BeadID
-	}
-	if len(res.ClosedBeads) > 0 {
-		return res.ClosedBeads[0].BeadID
-	}
-	return ""
+	return h.SelectedHotspotBeadID()
 }
 
 // ApplyHotspotFileFilter filters History Bead view to the currently selected hotspot file and returns its path.
@@ -1488,6 +1558,7 @@ func (h *HistoryModel) MoveUp() {
 	if h.viewMode == historyModeHotspots {
 		if h.selectedHotspot > 0 {
 			h.selectedHotspot--
+			h.selectedHotspotBead = 0
 			if h.selectedHotspot < h.hotspotScrollOffset {
 				h.hotspotScrollOffset = h.selectedHotspot
 			}
@@ -1533,6 +1604,7 @@ func (h *HistoryModel) MoveDown() {
 		list := h.filteredHotspots()
 		if h.selectedHotspot < len(list)-1 {
 			h.selectedHotspot++
+			h.selectedHotspotBead = 0
 			vis := h.hotspotsVisibleRows(h.currentPanelHeight())
 			if h.selectedHotspot >= h.hotspotScrollOffset+vis {
 				h.hotspotScrollOffset = h.selectedHotspot - vis + 1
@@ -1590,6 +1662,7 @@ func (h *HistoryModel) MoveToStart() {
 	if h.viewMode == historyModeHotspots {
 		if len(h.filteredHotspots()) > 0 {
 			h.selectedHotspot = 0
+			h.selectedHotspotBead = 0
 			h.hotspotScrollOffset = 0
 		}
 		return
@@ -1627,6 +1700,7 @@ func (h *HistoryModel) MoveToEnd() {
 		list := h.filteredHotspots()
 		if len(list) > 0 {
 			h.selectedHotspot = len(list) - 1
+			h.selectedHotspotBead = 0
 			vis := h.hotspotsVisibleRows(h.currentPanelHeight())
 			if h.selectedHotspot >= vis {
 				h.hotspotScrollOffset = h.selectedHotspot - vis + 1
@@ -5605,7 +5679,7 @@ func (h *HistoryModel) renderHotspotsView() string {
 		rightLines = append(rightLines, t.Renderer.NewStyle().Bold(true).Foreground(t.Primary).Render("HOTSPOT & CO-CHANGE DETAIL"))
 		rightLines = append(rightLines, t.Renderer.NewStyle().Foreground(t.Secondary).Bold(true).Render(ansi.Truncate(hs.FilePath, innerW, "…")))
 		rightLines = append(rightLines, t.Renderer.NewStyle().Foreground(t.Muted).Render(
-			ansi.Truncate(fmt.Sprintf("Open: %d  •  Closed: %d  •  Total: %d beads  •  Enter filter", hs.OpenBeads, hs.ClosedBeads, hs.TotalBeads), innerW, "…")))
+			ansi.Truncate(fmt.Sprintf("Open: %d  •  Closed: %d  •  Total: %d beads  •  J/K bead • o open • Y cmd • Enter filter", hs.OpenBeads, hs.ClosedBeads, hs.TotalBeads), innerW, "…")))
 		rightLines = append(rightLines, "")
 
 		if h.fileLookup != nil {
@@ -5635,25 +5709,71 @@ func (h *HistoryModel) renderHotspotsView() string {
 			}
 
 			if lookup := h.fileLookup.LookupByFile(hs.FilePath); lookup != nil {
+				selStyle := t.Renderer.NewStyle().Foreground(t.Primary).Bold(true)
 				if len(lookup.OpenBeads) > 0 {
-					rightLines = append(rightLines, t.Renderer.NewStyle().Bold(true).Foreground(t.Open).Render(fmt.Sprintf("Open Beads (%d):", len(lookup.OpenBeads))))
-					for i, ref := range lookup.OpenBeads {
-						if i >= 6 {
-							rightLines = append(rightLines, t.Renderer.NewStyle().Foreground(t.Muted).Italic(true).Render(fmt.Sprintf("  +%d more open", len(lookup.OpenBeads)-6)))
-							break
+					rightLines = append(rightLines, t.Renderer.NewStyle().Bold(true).Foreground(t.Open).Render(fmt.Sprintf("Open Beads (%d)  [J/K select • o open • Y cmd]:", len(lookup.OpenBeads))))
+					cur := h.selectedHotspotBead
+					if cur < 0 {
+						cur = 0
+					}
+					if cur >= len(lookup.OpenBeads) {
+						cur = len(lookup.OpenBeads) - 1
+					}
+					maxShow := 6
+					winStart := 0
+					if cur >= maxShow {
+						winStart = cur - maxShow + 1
+					}
+					winEnd := min(len(lookup.OpenBeads), winStart+maxShow)
+					if winStart > 0 {
+						rightLines = append(rightLines, t.Renderer.NewStyle().Foreground(t.Muted).Italic(true).Render(fmt.Sprintf("  ↑ %d earlier open", winStart)))
+					}
+					for i := winStart; i < winEnd; i++ {
+						ref := lookup.OpenBeads[i]
+						if i == cur {
+							rightLines = append(rightLines, selStyle.Render(ansi.Truncate(fmt.Sprintf("▸ ○ %s — %s", ref.BeadID, ref.Title), innerW, "…")))
+						} else {
+							rightLines = append(rightLines, t.Renderer.NewStyle().Foreground(t.Secondary).Render(ansi.Truncate(fmt.Sprintf("  ○ %s — %s", ref.BeadID, ref.Title), innerW, "…")))
 						}
-						rightLines = append(rightLines, t.Renderer.NewStyle().Foreground(t.Secondary).Render(ansi.Truncate(fmt.Sprintf("  ○ %s — %s", ref.BeadID, ref.Title), innerW, "…")))
+					}
+					if winEnd < len(lookup.OpenBeads) {
+						rightLines = append(rightLines, t.Renderer.NewStyle().Foreground(t.Muted).Italic(true).Render(fmt.Sprintf("  +%d more open", len(lookup.OpenBeads)-winEnd)))
 					}
 					rightLines = append(rightLines, "")
 				}
 				if len(lookup.ClosedBeads) > 0 {
-					rightLines = append(rightLines, t.Renderer.NewStyle().Foreground(t.Muted).Render(fmt.Sprintf("Recent Closed Beads (%d):", len(lookup.ClosedBeads))))
-					for i, ref := range lookup.ClosedBeads {
-						if i >= 4 {
-							rightLines = append(rightLines, t.Renderer.NewStyle().Foreground(t.Muted).Italic(true).Render(fmt.Sprintf("  +%d more closed", len(lookup.ClosedBeads)-4)))
-							break
+					selectInClosed := len(lookup.OpenBeads) == 0
+					closedHdr := fmt.Sprintf("Recent Closed Beads (%d):", len(lookup.ClosedBeads))
+					if selectInClosed {
+						closedHdr = fmt.Sprintf("Recent Closed Beads (%d)  [J/K select • o open • Y cmd]:", len(lookup.ClosedBeads))
+					}
+					rightLines = append(rightLines, t.Renderer.NewStyle().Foreground(t.Muted).Render(closedHdr))
+					cur := h.selectedHotspotBead
+					if cur < 0 {
+						cur = 0
+					}
+					if cur >= len(lookup.ClosedBeads) {
+						cur = len(lookup.ClosedBeads) - 1
+					}
+					maxShow := 4
+					winStart := 0
+					if selectInClosed && cur >= maxShow {
+						winStart = cur - maxShow + 1
+					}
+					winEnd := min(len(lookup.ClosedBeads), winStart+maxShow)
+					if selectInClosed && winStart > 0 {
+						rightLines = append(rightLines, t.Renderer.NewStyle().Foreground(t.Muted).Italic(true).Render(fmt.Sprintf("  ↑ %d earlier closed", winStart)))
+					}
+					for i := winStart; i < winEnd; i++ {
+						ref := lookup.ClosedBeads[i]
+						if selectInClosed && i == cur {
+							rightLines = append(rightLines, selStyle.Render(ansi.Truncate(fmt.Sprintf("▸ ✓ %s — %s", ref.BeadID, ref.Title), innerW, "…")))
+						} else {
+							rightLines = append(rightLines, t.Renderer.NewStyle().Foreground(t.Muted).Render(ansi.Truncate(fmt.Sprintf("  ✓ %s — %s", ref.BeadID, ref.Title), innerW, "…")))
 						}
-						rightLines = append(rightLines, t.Renderer.NewStyle().Foreground(t.Muted).Render(ansi.Truncate(fmt.Sprintf("  ✓ %s — %s", ref.BeadID, ref.Title), innerW, "…")))
+					}
+					if winEnd < len(lookup.ClosedBeads) {
+						rightLines = append(rightLines, t.Renderer.NewStyle().Foreground(t.Muted).Italic(true).Render(fmt.Sprintf("  +%d more closed", len(lookup.ClosedBeads)-winEnd)))
 					}
 				}
 			}

@@ -5105,4 +5105,22 @@ func TestPass37AndWave41_MarkdownBriefAndReports(t *testing.T) {
 	if !strings.Contains(briefMD, "Stale — `br show --json -- 'READY-1'`") {
 		t.Fatalf("W41-4 Priority Brief missing BaselineDrift Alert ActionCommand:\n%s", briefMD)
 	}
+
+	// A39-P2-10: ProactiveOnly drift summary must render "Proactive Alerts", never "Drift Alerts (vs baseline ``)".
+	proactiveCfg := DefaultPriorityBriefConfig()
+	proactiveCfg.BaselineDrift = &ReportDriftSummary{
+		ProactiveOnly: true,
+		HasDrift:      true,
+		WarningCount:  1,
+		TopAlerts: []ReportDriftAlert{
+			{Severity: "warning", Type: "stale_issue", IssueID: "READY-1", Message: "Proactive stale", ActionCommand: "br show --json -- 'READY-1'"},
+		},
+	}
+	proactiveMD, err := GeneratePriorityBriefFromTriageJSON(briefTriageJSON, proactiveCfg)
+	if err != nil {
+		t.Fatalf("A39-P2-10 GeneratePriorityBriefFromTriageJSON(ProactiveOnly): %v", err)
+	}
+	if !strings.Contains(proactiveMD, "## ⚠️ Proactive Alerts") || !strings.Contains(proactiveMD, "Proactive Alerts (no baseline)") || strings.Contains(proactiveMD, "vs baseline ``") {
+		t.Fatalf("A39-P2-10 ProactiveOnly rendered wrong heading:\n%s", proactiveMD)
+	}
 }

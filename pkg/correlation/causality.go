@@ -94,19 +94,22 @@ type CausalLink struct {
 
 // CausalChain represents the full causal flow for a bead
 type CausalChain struct {
-	BeadID         string             `json:"bead_id"`
-	Title          string             `json:"title"`
-	Status         string             `json:"status"`
-	Events         []CausalEvent      `json:"events"`      // Recorded transitions in Git order; correlations are separate
-	EdgeCount      int                `json:"edge_count"`  // Number of causal links
-	StartTime      time.Time          `json:"start_time"`  // First event time
-	EndTime        time.Time          `json:"end_time"`    // Last event time (or now if open)
-	TotalTime      time.Duration      `json:"total_time"`  // Total elapsed time
-	IsComplete     bool               `json:"is_complete"` // True if bead is closed
-	Links          []CausalLink       `json:"links"`
-	RelatedCommits []CorrelatedCommit `json:"related_commits,omitempty"` // Correlation is not causal evidence
-	DurationKnown  bool               `json:"duration_known"`
-	TimeBasis      string             `json:"time_basis"`
+	BeadID         string              `json:"bead_id"`
+	Title          string              `json:"title"`
+	Status         string              `json:"status"`
+	Claimable      bool                `json:"claimable"`
+	NotReady       bool                `json:"not_ready,omitempty"`
+	Actions        *model.IssueActions `json:"actions,omitempty"`
+	Events         []CausalEvent       `json:"events"`      // Recorded transitions in Git order; correlations are separate
+	EdgeCount      int                 `json:"edge_count"`  // Number of causal links
+	StartTime      time.Time           `json:"start_time"`  // First event time
+	EndTime        time.Time           `json:"end_time"`    // Last event time (or now if open)
+	TotalTime      time.Duration       `json:"total_time"`  // Total elapsed time
+	IsComplete     bool                `json:"is_complete"` // True if bead is closed
+	Links          []CausalLink        `json:"links"`
+	RelatedCommits []CorrelatedCommit  `json:"related_commits,omitempty"` // Correlation is not causal evidence
+	DurationKnown  bool                `json:"duration_known"`
+	TimeBasis      string              `json:"time_basis"`
 }
 
 func (c CausalChain) MarshalJSON() ([]byte, error) {

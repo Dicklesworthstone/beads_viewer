@@ -62,16 +62,19 @@ func makeNetworkPair(beadA, beadB string) networkPair {
 
 // NetworkNode represents a bead in the impact network.
 type NetworkNode struct {
-	BeadID       string    `json:"bead_id"`
-	Title        string    `json:"title"`
-	Status       string    `json:"status"`
-	Priority     int       `json:"priority"`
-	LastActivity time.Time `json:"last_activity"`
-	Degree       int       `json:"degree"`       // Number of connections
-	ClusterID    int       `json:"cluster_id"`   // Cluster membership (-1 if none)
-	CommitCount  int       `json:"commit_count"` // Number of associated commits
-	FileCount    int       `json:"file_count"`   // Number of touched files
-	Connectivity float64   `json:"connectivity"` // Ratio of edges to potential edges in cluster
+	BeadID       string              `json:"bead_id"`
+	Title        string              `json:"title"`
+	Status       string              `json:"status"`
+	Priority     int                 `json:"priority"`
+	Claimable    bool                `json:"claimable"`
+	NotReady     bool                `json:"not_ready,omitempty"`
+	Actions      *model.IssueActions `json:"actions,omitempty"`
+	LastActivity time.Time           `json:"last_activity"`
+	Degree       int                 `json:"degree"`       // Number of connections
+	ClusterID    int                 `json:"cluster_id"`   // Cluster membership (-1 if none)
+	CommitCount  int                 `json:"commit_count"` // Number of associated commits
+	FileCount    int                 `json:"file_count"`   // Number of touched files
+	Connectivity float64             `json:"connectivity"` // Ratio of edges to potential edges in cluster
 }
 
 // BeadCluster represents a group of tightly connected beads.

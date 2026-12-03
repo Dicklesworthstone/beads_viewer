@@ -2993,6 +2993,8 @@ type Model struct {
 	alertsTab              int // 0 = Alerts, 1 = Hygiene Suggestions
 	alertsCursor           int
 	suggestionsCursor      int
+	alertsSeverityFilter   string // "", "critical", "warning", "info" (W42-4)
+	suggestionsTypeFilter  string // "", "cycle", "duplicate", "dependency", "label", "stale" (W42-4)
 	dismissedAlerts        map[string]bool
 	suggestionsCache       []analysis.Suggestion
 	suggestionsCacheGen    uint64
@@ -4269,6 +4271,7 @@ func NewModel(issues []model.Issue, activeRecipe *recipe.Recipe, beadsPath strin
 	shortcutsSidebar.SetKeyRegistry(keyRegistry)                                                                        // bv-xl6g: auto-generate help
 	ins := generateTUIInsights(analyzer, graphStats, issues, len(issues), recipeExplicitlyIncludesClosed(activeRecipe)) // allow UI to show as many as fit
 	insightsPanel := NewInsightsModel(ins, issueMap, theme)
+	insightsPanel.SetReadiness(readiness)
 	insightsPanel.SetSize(defaultWidth, defaultHeight-1)
 	graphView := NewGraphModel(issues, &ins, theme)
 	graphView.SetAnalyzer(analyzer, analyzer.Now)
@@ -4717,7 +4720,7 @@ func (m *Model) computeGlobalCapacitySummary(scoped []model.Issue, scopedStats *
 		if m.candidateIDs != nil && !m.candidateIDs[iss.ID] {
 			continue
 		}
-		if isClosedLikeStatus(iss.Status) || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned {
+		if isClosedLikeStatus(iss.Status) || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned || iss.Ephemeral {
 			continue
 		}
 		openIssues = append(openIssues, iss)
@@ -5444,7 +5447,7 @@ func (m *Model) activeScopeRiskMap() map[string]analysis.RiskSignals {
 	riskMap := make(map[string]analysis.RiskSignals, len(scoped))
 	refUTC := now.UTC()
 	for _, iss := range scoped {
-		if isClosedLikeStatus(iss.Status) || iss.Status.IsTombstone() || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned {
+		if isClosedLikeStatus(iss.Status) || iss.Status.IsTombstone() || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned || iss.Ephemeral {
 			continue
 		}
 		issCopy := iss
@@ -7077,6 +7080,8 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.insightsPanel.SetInsights(panelIns)
 			m.insightsPanel.SetIssueMap(m.issueMap)
+			m.insightsPanel.SetReadiness(m.exportReadiness())
+			m.insightsPanel.SetWhatIfBatch(m.listWhatIfBatchSet, m.listWhatIfBatchResult)
 			m.insightsPanel.SetAdvancedInsights(nil)
 			m.insightsPanel.SetGlobalCapacity(nil)
 			m.insightsPanel.SetFeedbackSummary(m.feedbackSummary)
@@ -7786,6 +7791,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.insightsPanel.SetInsights(m.generateModelInsights(m.analysis, len(m.issues)))
 			m.insightsPanel.SetIssueMap(m.issueMap)
+			m.insightsPanel.SetReadiness(m.exportReadiness())
 			m.insightsPanel.SetAdvancedInsights(nil)
 			m.insightsPanel.SetGlobalCapacity(nil)
 			m.insightsPanel.SetFeedbackSummary(m.feedbackSummary)
@@ -8400,7 +8406,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		// 10) Alerts & Hygiene Suggestions panel modal (bv-168) — routed ABOVE focusAttention and all lower pickers/views
 		if m.showAlertsPanel {
-			activeAlerts := m.activeScopedAlerts()
+			activeAlerts := m.filteredModalAlerts()
 			s := msg.String()
 			if s == "?" || s == "f1" {
 				m.openHelpFromFocus(m.focused)
@@ -8413,7 +8419,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if s == "tab" || s == "shift+tab" {
 				m.alertsTab = 1 - m.alertsTab
 				if m.alertsTab == 1 {
-					suggestions := m.activeScopedSuggestions()
+					suggestions := m.filteredModalSuggestions()
 					if m.suggestionsCursor >= len(suggestions) {
 						m.suggestionsCursor = max(0, len(suggestions)-1)
 					}
@@ -8423,8 +8429,18 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if m.alertsTab == 1 {
-				suggestions := m.activeScopedSuggestions()
+				suggestions := m.filteredModalSuggestions()
+				if len(suggestions) == 0 {
+					m.suggestionsCursor = 0
+				} else if m.suggestionsCursor < 0 {
+					m.suggestionsCursor = 0
+				} else if m.suggestionsCursor >= len(suggestions) {
+					m.suggestionsCursor = len(suggestions) - 1
+				}
 				switch s {
+				case "f":
+					m.cycleSuggestionsTypeFilter()
+					return m, nil
 				case "j", "down":
 					if m.suggestionsCursor < len(suggestions)-1 {
 						m.suggestionsCursor++
@@ -8477,7 +8493,17 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return m, nil
 			}
+			if len(activeAlerts) == 0 {
+				m.alertsCursor = 0
+			} else if m.alertsCursor < 0 {
+				m.alertsCursor = 0
+			} else if m.alertsCursor >= len(activeAlerts) {
+				m.alertsCursor = len(activeAlerts) - 1
+			}
 			switch s {
+			case "f":
+				m.cycleAlertsSeverityFilter()
+				return m, nil
 			case "j", "down":
 				if m.alertsCursor < len(activeAlerts)-1 {
 					m.alertsCursor++
@@ -8489,7 +8515,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return m, nil
 			case "enter":
-				if m.alertsCursor < len(activeAlerts) {
+				if m.alertsCursor >= 0 && m.alertsCursor < len(activeAlerts) {
 					issueID := activeAlerts[m.alertsCursor].IssueID
 					if issueID != "" {
 						m.revealRecipeIssue(issueID)
@@ -8506,18 +8532,19 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.ensureActiveModalInputFocus()
 				return m, m.pendingSemanticFilterCmd()
 			case "d":
-				if m.alertsCursor < len(activeAlerts) {
+				if m.alertsCursor >= 0 && m.alertsCursor < len(activeAlerts) {
 					key := alertKey(activeAlerts[m.alertsCursor])
 					m.dismissedAlerts[key] = true
 					m.recomputeVisibleAlertCounts()
-					remaining := len(m.activeScopedAlerts())
-					if m.alertsCursor >= remaining {
-						m.alertsCursor = remaining - 1
+					remainingFiltered := len(m.filteredModalAlerts())
+					remainingTotal := len(m.activeScopedAlerts())
+					if m.alertsCursor >= remainingFiltered {
+						m.alertsCursor = remainingFiltered - 1
 					}
 					if m.alertsCursor < 0 {
 						m.alertsCursor = 0
 					}
-					if remaining == 0 && len(m.alertsSkippedChecks) == 0 {
+					if remainingTotal == 0 && len(m.alertsSkippedChecks) == 0 {
 						if len(m.activeScopedSuggestions()) > 0 {
 							m.alertsTab = 1
 							m.suggestionsCursor = 0
@@ -9785,6 +9812,13 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, m.copyIssueIDByIDCmd(m.selectedIssueIDForEditor())
 				case "Y":
 					return m, m.copyFocusedIssueTrackerCommandCmd()
+				case "W":
+					m.handleListWhatIfBatchKey()
+					m.updateViewportContent()
+					return m, nil
+				case "B":
+					m.jumpToDetailRootBlocker()
+					return m, nil
 				case "O":
 					// Intercept "O" in detail view for editor dispatch (bv-134)
 					if editorCmd := m.openInEditor(); editorCmd != nil {
@@ -10247,27 +10281,41 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if m.showAlertsPanel {
 				if m.alertsTab == 1 {
-					suggestions := m.activeScopedSuggestions()
+					suggestions := m.filteredModalSuggestions()
 					if len(suggestions) == 0 {
 						m.suggestionsCursor = 0
-					} else if up {
-						if m.suggestionsCursor > 0 {
-							m.suggestionsCursor--
+					} else {
+						if m.suggestionsCursor < 0 {
+							m.suggestionsCursor = 0
+						} else if m.suggestionsCursor >= len(suggestions) {
+							m.suggestionsCursor = len(suggestions) - 1
 						}
-					} else if m.suggestionsCursor < len(suggestions)-1 {
-						m.suggestionsCursor++
+						if up {
+							if m.suggestionsCursor > 0 {
+								m.suggestionsCursor--
+							}
+						} else if m.suggestionsCursor < len(suggestions)-1 {
+							m.suggestionsCursor++
+						}
 					}
 					return m, nil
 				}
-				alerts := m.activeScopedAlerts()
+				alerts := m.filteredModalAlerts()
 				if len(alerts) == 0 {
 					m.alertsCursor = 0
-				} else if up {
-					if m.alertsCursor > 0 {
-						m.alertsCursor--
+				} else {
+					if m.alertsCursor < 0 {
+						m.alertsCursor = 0
+					} else if m.alertsCursor >= len(alerts) {
+						m.alertsCursor = len(alerts) - 1
 					}
-				} else if m.alertsCursor < len(alerts)-1 {
-					m.alertsCursor++
+					if up {
+						if m.alertsCursor > 0 {
+							m.alertsCursor--
+						}
+					} else if m.alertsCursor < len(alerts)-1 {
+						m.alertsCursor++
+					}
 				}
 				return m, nil
 			}
@@ -10749,6 +10797,7 @@ func (m *Model) handleBoardKeys(msg tea.KeyMsg) (*Model, tea.Cmd) {
 				m.focused = focusDetail
 				m.viewport.GotoTop()
 			}
+			m.syncListWhatIfBatch()
 			m.updateViewportContent()
 		}
 	}
@@ -10798,6 +10847,7 @@ func (m *Model) handleGraphKeys(msg tea.KeyMsg) *Model {
 				m.focused = focusDetail
 				m.viewport.GotoTop()
 			}
+			m.syncListWhatIfBatch()
 			m.updateViewportContent()
 		}
 	}
@@ -11832,16 +11882,22 @@ func (m *Model) toggleAlertsPanel() {
 		m.showAlertsPanel = true
 		m.alertsTab = 0
 		m.alertsCursor = 0
+		m.alertsSeverityFilter = ""
+		m.suggestionsTypeFilter = ""
 	} else if len(m.activeScopedSuggestions()) > 0 {
 		m.recordSavedViewFocus()
 		m.showAlertsPanel = true
 		m.alertsTab = 1
 		m.suggestionsCursor = 0
+		m.alertsSeverityFilter = ""
+		m.suggestionsTypeFilter = ""
 	} else if len(m.alertsSkippedChecks) > 0 {
 		m.recordSavedViewFocus()
 		m.showAlertsPanel = true
 		m.alertsTab = 0
 		m.alertsCursor = 0
+		m.alertsSeverityFilter = ""
+		m.suggestionsTypeFilter = ""
 	} else {
 		m.statusMsg = "No active alerts"
 		m.statusIsError = false
@@ -12050,6 +12106,7 @@ func (m *Model) handleTreeKeys(msg tea.KeyMsg) *Model {
 			m.revealRecipeIssue(selected.ID)
 			// Sync detail panel with tree selection
 			m.selectListIssueByID(selected.ID)
+			m.syncListWhatIfBatch()
 			m.updateViewportContent()
 			m.focused = focusDetail
 			if !m.isSplitView {
@@ -12091,6 +12148,7 @@ func (m *Model) handleActionableKeys(msg tea.KeyMsg) *Model {
 				m.focused = focusDetail
 				m.viewport.GotoTop()
 			}
+			m.syncListWhatIfBatch()
 			m.updateViewportContent()
 		}
 	}
@@ -12263,6 +12321,7 @@ func (m *Model) handleHistoryKeys(msg tea.KeyMsg) (*Model, tea.Cmd) {
 		}
 	case "J":
 		if m.historyView.IsHotspotsMode() {
+			m.historyView.NextHotspotBead()
 			break
 		}
 		// In orphans mode: next probable bead; in git mode: next related bead; in bead mode: next commit
@@ -12275,6 +12334,7 @@ func (m *Model) handleHistoryKeys(msg tea.KeyMsg) (*Model, tea.Cmd) {
 		}
 	case "K":
 		if m.historyView.IsHotspotsMode() {
+			m.historyView.PrevHotspotBead()
 			break
 		}
 		// In orphans mode: prev probable bead; in git mode: prev related bead; in bead mode: prev commit
@@ -12338,6 +12398,7 @@ func (m *Model) handleHistoryKeys(msg tea.KeyMsg) (*Model, tea.Cmd) {
 				m.focused = focusDetail
 				m.viewport.GotoTop()
 			}
+			m.syncListWhatIfBatch()
 			m.updateViewportContent()
 		}
 	case "y":
@@ -12396,7 +12457,7 @@ func (m *Model) handleHistoryKeys(msg tea.KeyMsg) (*Model, tea.Cmd) {
 		// Toggle Code Hotspots & Co-Change leaderboard mode (W35-5)
 		m.historyView.ToggleHotspotsMode()
 		if m.historyView.IsHotspotsMode() {
-			m.statusMsg = fmt.Sprintf("🔥 Hotspots mode (%d files) • j/k nav • Enter filter file • g graph • H back", m.historyView.HotspotCount())
+			m.statusMsg = fmt.Sprintf("🔥 Hotspots mode (%d files) • j/k file • J/K bead • o open • Y cmd • Enter filter • g graph • H back", m.historyView.HotspotCount())
 		} else {
 			m.statusMsg = "◈ Returned to History mode"
 		}
@@ -12544,8 +12605,43 @@ func (m *Model) handleHistoryKeys(msg tea.KeyMsg) (*Model, tea.Cmd) {
 		m.statusIsError = false
 	case "o":
 		if m.historyView.IsHotspotsMode() {
-			m.statusMsg = "🔥 Press Enter to view commits for this hotspot file first"
-			m.statusIsError = false
+			selectedID := m.historyView.SelectedHotspotBeadID()
+			if selectedID != "" {
+				m.revealRecipeIssue(selectedID)
+				selected := m.selectListIssueByID(selectedID)
+				if !selected && m.issueMap[selectedID] != nil && m.currentFilter != "all" {
+					prevFilter := m.currentFilter
+					m.SetFilter("all")
+					if m.selectListIssueByID(selectedID) {
+						selected = true
+					} else {
+						m.SetFilter(prevFilter)
+					}
+				}
+				if !selected {
+					m.statusMsg = fmt.Sprintf("⚠ Bead %s is hidden by active filter or not in current dataset", selectedID)
+					m.statusIsError = true
+					break
+				}
+				m.cancelCausalityLoad()
+				m.causalityRequestGen++
+				m.flowDetailID = ""
+				m.isHistoryView = false
+				if m.isSplitView {
+					m.focused = focusDetail
+				} else {
+					m.showDetails = true
+					m.focused = focusDetail
+				}
+				m.syncListWhatIfBatch()
+				m.updateViewportContent()
+				m.viewport.GotoTop()
+				m.statusMsg = fmt.Sprintf("🔥 Opened hotspot bead: %s", selectedID)
+				m.statusIsError = false
+			} else {
+				m.statusMsg = "❌ No linked bead for this hotspot"
+				m.statusIsError = true
+			}
 			break
 		}
 		// Open commit in browser (bv-xf4p)
@@ -13510,6 +13606,7 @@ func (m *Model) handleInsightsKeys(msg tea.KeyMsg) *Model {
 				m.focused = focusDetail
 				m.viewport.GotoTop()
 			}
+			m.syncListWhatIfBatch()
 			m.updateViewportContent()
 		}
 	}
@@ -17038,7 +17135,7 @@ func (m *Model) cycleSortMode() {
 }
 
 func isGraphSortIneligible(iss model.Issue) bool {
-	return isClosedLikeStatus(iss.Status) || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned
+	return isClosedLikeStatus(iss.Status) || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned || iss.Ephemeral
 }
 
 func (m *Model) buildSortDerivedMaps(issues []model.Issue) (riskScores map[string]float64, etaDays map[string]float64) {
@@ -18048,7 +18145,7 @@ func (m *Model) updateViewportContent() {
 		whatIf := scopeWhatIf
 		var eta analysis.ETAEstimate
 		hasETA := false
-		if etaCtx != nil && !item.IsTemplate && !item.Pinned && item.Status != model.StatusPinned {
+		if etaCtx != nil && !item.IsTemplate && !item.Pinned && item.Status != model.StatusPinned && !item.Ephemeral {
 			eta = etaCtx.EstimateForIssue(item, 1)
 			hasETA = eta.EstimatedDays > 0 && !eta.ETADate.IsZero()
 		}
@@ -18177,7 +18274,11 @@ func (m *Model) updateViewportContent() {
 				}
 			}
 			if len(visibleRoots) > 0 || chain.HasCycle || hiddenRoots > 0 {
-				sb.WriteString("### 🎯 Start Here: Root Blockers\n")
+				if len(visibleRoots) > 0 && !(m.effectiveUnderlyingFocus() == focusFlowMatrix && m.flowDetailID != "") {
+					sb.WriteString("### 🎯 Start Here: Root Blockers (press B to jump)\n")
+				} else {
+					sb.WriteString("### 🎯 Start Here: Root Blockers\n")
+				}
 				if chain.ChainLength > 0 {
 					fmt.Fprintf(&sb, "- **Chain:** %d upstream blocker(s)\n", chain.ChainLength)
 				}
@@ -22578,6 +22679,181 @@ func (m *Model) activeScopedAlerts() []drift.Alert {
 	return visible
 }
 
+func (m *Model) filteredModalAlerts() []drift.Alert {
+	all := m.activeScopedAlerts()
+	if m.alertsSeverityFilter == "" {
+		return all
+	}
+	filtered := make([]drift.Alert, 0, len(all))
+	for _, a := range all {
+		if strings.EqualFold(string(a.Severity), m.alertsSeverityFilter) {
+			filtered = append(filtered, a)
+		}
+	}
+	return filtered
+}
+
+func (m *Model) cycleAlertsSeverityFilter() {
+	switch m.alertsSeverityFilter {
+	case "":
+		m.alertsSeverityFilter = string(drift.SeverityCritical)
+	case string(drift.SeverityCritical):
+		m.alertsSeverityFilter = string(drift.SeverityWarning)
+	case string(drift.SeverityWarning):
+		m.alertsSeverityFilter = string(drift.SeverityInfo)
+	default:
+		m.alertsSeverityFilter = ""
+	}
+	m.alertsCursor = 0
+}
+
+func matchesSuggestionTypeFilter(sgType analysis.SuggestionType, filter string) bool {
+	switch filter {
+	case "":
+		return true
+	case "cycle":
+		return sgType == analysis.SuggestionCycleWarning
+	case "duplicate":
+		return sgType == analysis.SuggestionPotentialDuplicate
+	case "dependency":
+		return sgType == analysis.SuggestionMissingDependency
+	case "label":
+		return sgType == analysis.SuggestionLabelSuggestion
+	case "stale":
+		return sgType == analysis.SuggestionStaleCleanup
+	default:
+		return strings.EqualFold(string(sgType), filter)
+	}
+}
+
+func (m *Model) filteredModalSuggestions() []analysis.Suggestion {
+	all := m.activeScopedSuggestions()
+	if m.suggestionsTypeFilter == "" {
+		return all
+	}
+	filtered := make([]analysis.Suggestion, 0, len(all))
+	for _, sg := range all {
+		if matchesSuggestionTypeFilter(sg.Type, m.suggestionsTypeFilter) {
+			filtered = append(filtered, sg)
+		}
+	}
+	return filtered
+}
+
+func (m *Model) cycleSuggestionsTypeFilter() {
+	switch m.suggestionsTypeFilter {
+	case "":
+		m.suggestionsTypeFilter = "cycle"
+	case "cycle":
+		m.suggestionsTypeFilter = "duplicate"
+	case "duplicate":
+		m.suggestionsTypeFilter = "dependency"
+	case "dependency":
+		m.suggestionsTypeFilter = "label"
+	case "label":
+		m.suggestionsTypeFilter = "stale"
+	default:
+		m.suggestionsTypeFilter = ""
+	}
+	m.suggestionsCursor = 0
+}
+
+// jumpToDetailRootBlocker navigates from the currently inspected blocked issue
+// directly to its highest-priority actionable (or top visible) root blocker (W42-4).
+func (m *Model) jumpToDetailRootBlocker() {
+	sel, errMsg := m.selectedIssueForActionWithReason()
+	if sel == nil {
+		if errMsg != "" {
+			m.statusMsg = errMsg
+		} else {
+			m.statusMsg = "❌ No issue selected"
+		}
+		m.statusIsError = false
+		return
+	}
+	if isClosedLikeStatus(sel.Status) {
+		m.statusMsg = fmt.Sprintf("✓ %s is already closed", sel.ID)
+		m.statusIsError = false
+		return
+	}
+	if m.analyzer == nil {
+		m.statusMsg = "Analysis unavailable for blocker chain"
+		m.statusIsError = false
+		return
+	}
+	chain := m.analyzer.GetBlockerChain(sel.ID)
+	if chain == nil || !chain.IsBlocked {
+		m.statusMsg = fmt.Sprintf("✓ %s has no upstream blockers", sel.ID)
+		m.statusIsError = false
+		return
+	}
+	blockerVisible := func(id string) bool {
+		iss, ok := m.issueMap[id]
+		if !ok || iss == nil {
+			return false
+		}
+		if m.workspaceMode && m.activeRepos != nil {
+			if rk := issueRepoKey(*iss); rk != "" && !m.activeRepos[rk] {
+				return false
+			}
+		}
+		if m.candidateIDs != nil && !m.candidateIDs[id] {
+			return false
+		}
+		return true
+	}
+	var visibleRoots []analysis.BlockerChainEntry
+	for _, rb := range chain.RootBlockers {
+		if blockerVisible(rb.ID) {
+			visibleRoots = append(visibleRoots, rb)
+		}
+	}
+	if len(visibleRoots) == 0 {
+		if chain.HasCycle {
+			m.statusMsg = fmt.Sprintf("⚠ %s is blocked by a dependency cycle (press i or g to break)", sel.ID)
+		} else {
+			m.statusMsg = fmt.Sprintf("⚠ Upstream blockers for %s are outside the active repo/filter scope", sel.ID)
+		}
+		m.statusIsError = false
+		return
+	}
+	targetID := visibleRoots[0].ID
+	readiness := m.analyzer.Readiness()
+	now := m.analysisReferenceTime()
+	for _, rb := range visibleRoots {
+		iss := m.issueMap[rb.ID]
+		if iss == nil || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned || iss.Ephemeral {
+			continue
+		}
+		if readiness != nil && readiness.Claimable(rb.ID, now) {
+			targetID = rb.ID
+			break
+		}
+	}
+	m.revealRecipeIssue(targetID)
+	selected := m.selectListIssueByID(targetID)
+	if !selected && m.currentFilter != "all" {
+		prevFilter := m.currentFilter
+		m.SetFilter("all")
+		if m.selectListIssueByID(targetID) {
+			selected = true
+		} else {
+			m.SetFilter(prevFilter)
+		}
+	}
+	if !selected {
+		m.statusMsg = fmt.Sprintf("⚠ Root blocker %s is hidden by active filter or search", targetID)
+		m.statusIsError = false
+		return
+	}
+	m.flowDetailID = ""
+	m.syncListWhatIfBatch()
+	m.updateViewportContent()
+	m.viewport.GotoTop()
+	m.statusMsg = fmt.Sprintf("🎯 Jumped to root blocker %s (from %s)", targetID, sel.ID)
+	m.statusIsError = false
+}
+
 // activeScopedSuggestions lazily computes and caches hygiene suggestions
 // (duplicates, missing dependencies, label recommendations, cycle warnings)
 // for the current dataset generation and repo/candidate scope.
@@ -22717,11 +22993,14 @@ func (m *Model) renderAlertsPanel() string {
 		Bold(true).
 		Foreground(t.Primary)
 
-	// Filter out dismissed and out-of-scope alerts
-	visibleAlerts := m.activeScopedAlerts()
+	// Filter out dismissed and out-of-scope alerts (plus modal severity/type filter, W42-4)
+	allAlerts := m.activeScopedAlerts()
+	visibleAlerts := m.filteredModalAlerts()
+	var allSuggestions []analysis.Suggestion
 	var suggestions []analysis.Suggestion
 	if m.alertsTab == 1 || m.suggestionsCacheLoaded {
-		suggestions = m.activeScopedSuggestions()
+		allSuggestions = m.activeScopedSuggestions()
+		suggestions = m.filteredModalSuggestions()
 	}
 
 	// Gate footer copy hints strictly on whether the currently selected item can emit a command (P30-10 / P31-3).
@@ -22742,25 +23021,32 @@ func (m *Model) renderAlertsPanel() string {
 	} else if len(suggestions) > 0 {
 		canCopySelected = m.canEmitSuggestionCommand(suggestions[suggCur])
 	}
-	footerText := "Tab: suggest • j/k • Enter • d: dismiss • S: save • Esc: close"
+	footerText := "Tab • f: filter • j/k • Enter • d: dismiss • S: save • Esc: close"
 	if canCopySelected {
-		footerText = "Tab: suggest • j/k • Enter • c: copy • d: dismiss • S: save • Esc: close"
+		footerText = "Tab • f • j/k • Enter • c: copy • d: dismiss • S: save • Esc: close"
 	}
 	if m.alertsTab == 1 {
 		if canCopySelected {
-			footerText = "Tab: alerts • j/k: nav • Enter: jump • c: copy cmd • Esc: close"
+			footerText = "Tab • f: filter • j/k • Enter • c: copy cmd • Esc: close"
 		} else {
-			footerText = "Tab: alerts • j/k: nav • Enter: jump • Esc: close"
+			footerText = "Tab: alerts • f: filter • j/k • Enter: jump • Esc: close"
 		}
 	}
 
 	var sb strings.Builder
 	activeTabStyle := t.Renderer.NewStyle().Bold(true).Foreground(t.Primary)
 	inactiveTabStyle := t.Renderer.NewStyle().Foreground(t.Muted)
-	alertTabLabel := fmt.Sprintf("Alerts (%d)", len(visibleAlerts))
+	alertTabLabel := fmt.Sprintf("Alerts (%d)", len(allAlerts))
+	if m.alertsSeverityFilter != "" {
+		alertTabLabel = fmt.Sprintf("Alerts (%d/%d:%s)", len(visibleAlerts), len(allAlerts), m.alertsSeverityFilter)
+	}
 	suggTabLabel := "Suggestions"
 	if m.suggestionsCacheLoaded || m.alertsTab == 1 {
-		suggTabLabel = fmt.Sprintf("Suggestions (%d)", len(suggestions))
+		if m.suggestionsTypeFilter != "" {
+			suggTabLabel = fmt.Sprintf("Suggestions (%d/%d:%s)", len(suggestions), len(allSuggestions), m.suggestionsTypeFilter)
+		} else {
+			suggTabLabel = fmt.Sprintf("Suggestions (%d)", len(allSuggestions))
+		}
 	}
 	var headerRendered string
 	if m.alertsTab == 1 {
@@ -22779,16 +23065,19 @@ func (m *Model) renderAlertsPanel() string {
 	compactFooter = ansi.Truncate(compactFooter, innerWidth, "…")
 	if lipgloss.Width(footerText) > innerWidth {
 		if m.alertsTab == 0 {
-			mid := "Tab • j/k • d: dismiss • S: save baseline • Esc: close"
+			mid := "Tab • f: filter • j/k • d: dismiss • S • Esc: close"
+			if canCopySelected {
+				mid = "Tab • f • j/k • c: copy • d • S • Esc: close"
+			}
 			if lipgloss.Width(mid) <= innerWidth {
 				footerText = mid
 			} else {
 				footerText = compactFooter
 			}
 		} else {
-			mid := "Tab • j/k • Enter: jump • Esc: close"
+			mid := "Tab • f: filter • j/k • Enter • Esc: close"
 			if canCopySelected {
-				mid = "Tab • j/k • c: copy • Esc: close"
+				mid = "Tab • f • j/k • c: copy • Esc: close"
 			}
 			if lipgloss.Width(mid) <= innerWidth {
 				footerText = mid
@@ -22866,10 +23155,17 @@ func (m *Model) renderAlertsPanel() string {
 	if m.alertsTab == 1 {
 		footerSep := "\n"
 		if len(suggestions) == 0 {
-			footerSep = writeEmptyState("✓ No hygiene suggestions")
+			emptySuggMsg := "✓ No hygiene suggestions"
+			if m.suggestionsTypeFilter != "" {
+				emptySuggMsg = fmt.Sprintf("✓ No %s suggestions (press f to cycle filter)", m.suggestionsTypeFilter)
+			}
+			footerSep = writeEmptyState(emptySuggMsg)
 		} else {
 			summaryStyle := t.Renderer.NewStyle().Foreground(t.Secondary)
 			summaryText := fmt.Sprintf("%d hygiene suggestion(s)", len(suggestions))
+			if m.suggestionsTypeFilter != "" {
+				summaryText += fmt.Sprintf(" • Filter: %s (f to cycle)", m.suggestionsTypeFilter)
+			}
 			var lineBudget int
 			lineBudget, footerSep = writeChrome(summaryText, summaryStyle)
 			totalS := len(suggestions)
@@ -23043,6 +23339,9 @@ func (m *Model) renderAlertsPanel() string {
 	skippedHint := m.alertsSkippedChecksSummary()
 	if len(visibleAlerts) == 0 {
 		emptyMsg := "✓ No active alerts"
+		if m.alertsSeverityFilter != "" {
+			emptyMsg = fmt.Sprintf("✓ No %s alerts (press f to cycle filter)", m.alertsSeverityFilter)
+		}
 		if baselineHint != "" {
 			emptyMsg += "\n" + baselineHint
 		}
@@ -23065,6 +23364,9 @@ func (m *Model) renderAlertsPanel() string {
 		}
 		summaryStyle := t.Renderer.NewStyle().Foreground(t.Secondary)
 		summary := fmt.Sprintf("%d total", len(visibleAlerts))
+		if m.alertsSeverityFilter != "" {
+			summary += fmt.Sprintf(" • Filter: %s (f to cycle)", m.alertsSeverityFilter)
+		}
 		if critical > 0 {
 			summary += fmt.Sprintf(" • %d critical", critical)
 		}

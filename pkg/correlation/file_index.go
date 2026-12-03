@@ -338,6 +338,8 @@ func (fl *FileLookup) GetHotspots(limit int) []FileHotspot {
 	for path, refs := range fl.index.FileToBeads {
 		openCount := 0
 		closedCount := 0
+		var openIDs []string
+		seenOpen := make(map[string]bool)
 		for _, ref := range refs {
 			// Get current status from beads map (may have changed since index was built)
 			status := ref.Status
@@ -352,17 +354,23 @@ func (fl *FileLookup) GetHotspots(limit int) []FileHotspot {
 				closedCount++
 			} else {
 				openCount++
+				if ref.BeadID != "" && !seenOpen[ref.BeadID] {
+					seenOpen[ref.BeadID] = true
+					openIDs = append(openIDs, ref.BeadID)
+				}
 			}
 		}
 		total := openCount + closedCount
 		if total == 0 {
 			continue
 		}
+		sort.Strings(openIDs)
 		counts = append(counts, FileHotspot{
 			FilePath:    path,
 			TotalBeads:  total,
 			OpenBeads:   openCount,
 			ClosedBeads: closedCount,
+			OpenBeadIDs: openIDs,
 		})
 	}
 
@@ -378,16 +386,29 @@ func (fl *FileLookup) GetHotspots(limit int) []FileHotspot {
 	if limit <= 0 || limit > len(counts) {
 		limit = len(counts)
 	}
+	top := counts[:limit]
 
-	return counts[:limit]
+	// Enrich returned hotspots with top co-changed files from the precomputed matrix (W42-2 / A40-2).
+	// Uses O(deg log deg) TopRelatedFilePaths without scanning CommitFiles.
+	if fl.coChange != nil {
+		for i := range top {
+			if co := fl.coChange.TopRelatedFilePaths(top[i].FilePath, 0.5, 5); len(co) > 0 {
+				top[i].CoChanged = co
+			}
+		}
+	}
+
+	return top
 }
 
 // FileHotspot represents a file that has been touched by many beads.
 type FileHotspot struct {
-	FilePath    string `json:"file_path"`
-	TotalBeads  int    `json:"total_beads"`
-	OpenBeads   int    `json:"open_beads"`
-	ClosedBeads int    `json:"closed_beads"`
+	FilePath    string   `json:"file_path"`
+	TotalBeads  int      `json:"total_beads"`
+	OpenBeads   int      `json:"open_beads"`
+	ClosedBeads int      `json:"closed_beads"`
+	OpenBeadIDs []string `json:"open_bead_ids,omitempty"`
+	CoChanged   []string `json:"co_changed,omitempty"`
 }
 
 // CoChangeEntry represents a file that frequently co-changes with another file.
@@ -492,6 +513,61 @@ func BuildCoChangeMatrix(report *HistoryReport) *CoChangeMatrix {
 	}
 
 	return matrix
+}
+
+// TopRelatedFilePaths returns up to limit normalized file paths that co-change
+// with filePath at correlation >= threshold, in O(deg log deg) without scanning
+// CommitFiles (A40-2).
+func (m *CoChangeMatrix) TopRelatedFilePaths(filePath string, threshold float64, limit int) []string {
+	if m == nil {
+		return nil
+	}
+	if threshold <= 0 {
+		threshold = 0.5
+	}
+	if limit <= 0 {
+		limit = 5
+	}
+	normalizedPath := normalizePath(filePath)
+	totalCommits := m.FileCommitCounts[normalizedPath]
+	if totalCommits == 0 {
+		return nil
+	}
+	related := m.Matrix[normalizedPath]
+	if len(related) == 0 {
+		return nil
+	}
+	type pair struct {
+		path string
+		corr float64
+	}
+	var pairs []pair
+	for rf, count := range related {
+		if rf == "" {
+			continue
+		}
+		corr := float64(count) / float64(totalCommits)
+		if corr >= threshold {
+			pairs = append(pairs, pair{path: rf, corr: corr})
+		}
+	}
+	if len(pairs) == 0 {
+		return nil
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].corr != pairs[j].corr {
+			return pairs[i].corr > pairs[j].corr
+		}
+		return pairs[i].path < pairs[j].path
+	})
+	if len(pairs) > limit {
+		pairs = pairs[:limit]
+	}
+	out := make([]string, len(pairs))
+	for i, p := range pairs {
+		out[i] = p.path
+	}
+	return out
 }
 
 // GetRelatedFiles returns files that frequently co-change with the given file.

@@ -751,7 +751,10 @@ func ComputeTriageFromAnalyzer(analyzer *Analyzer, stats *GraphStats, issues []m
 		allRecommendations = selectedRecommendations
 
 		claimableIDs = make(map[string]bool, len(allRecommendations))
-		groupedReadiness := analyzer.Readiness()
+		groupedReadiness := opts.Readiness
+		if groupedReadiness == nil {
+			groupedReadiness = analyzer.Readiness()
+		}
 		for i := range allRecommendations {
 			issue := analyzer.getIssue(allRecommendations[i].ID)
 			if isWithheldIssue(issue) {
@@ -799,7 +802,10 @@ func ComputeTriageFromAnalyzer(analyzer *Analyzer, stats *GraphStats, issues []m
 		recommendations = make([]Recommendation, 0, min(opts.TopN, len(triageScores)))
 		topPicks = make([]TopPick, 0, 3)
 		claimableIDs = make(map[string]bool)
-		readiness := analyzer.Readiness()
+		readiness := opts.Readiness
+		if readiness == nil {
+			readiness = analyzer.Readiness()
+		}
 
 		for _, score := range triageScores {
 			if !eligibleIDs[score.IssueID] {
@@ -917,9 +923,9 @@ func ComputeTriageFromAnalyzer(analyzer *Analyzer, stats *GraphStats, issues []m
 
 	crossRepoFlow := ComputeCrossRepoFlow(candidateIssues, opts.CandidateIDs)
 	if crossRepoFlow != nil && len(crossRepoFlow.TopHandoffBlockers) > 0 {
-		triageReadiness := analyzer.Readiness()
-		if len(opts.NotReadyLabels) > 0 && triageReadiness != nil {
-			triageReadiness = triageReadiness.WithNotReadyLabels(opts.NotReadyLabels)
+		triageReadiness := opts.Readiness
+		if triageReadiness == nil {
+			triageReadiness = analyzer.Readiness()
 		}
 		for i := range crossRepoFlow.TopHandoffBlockers {
 			hb := &crossRepoFlow.TopHandoffBlockers[i]
@@ -928,8 +934,10 @@ func ComputeTriageFromAnalyzer(analyzer *Analyzer, stats *GraphStats, issues []m
 				continue
 			}
 			isClosed := iss.Status.IsClosed() || iss.Status.IsTombstone()
-			hb.NotReady = !isClosed && !iss.IsTemplate && !iss.Pinned && iss.Status != model.StatusPinned && !iss.Ephemeral && triageReadiness != nil && triageReadiness.IsNotReady(iss.ID)
-			hb.Claimable = !isClosed && triageReadiness != nil && triageReadiness.Claimable(iss.ID, now)
+			isNotReady := !isClosed && !isWithheldIssue(&iss) &&
+				((triageReadiness != nil && triageReadiness.IsNotReady(iss.ID)) || hasAnyLabel(iss.Labels, opts.NotReadyLabels))
+			hb.NotReady = isNotReady
+			hb.Claimable = !isClosed && !isWithheldIssue(&iss) && !isNotReady && triageReadiness != nil && triageReadiness.Claimable(iss.ID, now)
 			if iss.Origin != nil {
 				acts := iss.Actions(hb.Claimable)
 				if acts.Claim != nil || acts.Show != nil {

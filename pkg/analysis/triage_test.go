@@ -4056,3 +4056,58 @@ func TestBuildUnblocksMap_RetainsFutureDeferredBlockerWithholdingDeferredSuccess
 		t.Fatalf("closed blocker must not appear in UnblocksMap: %v", res.UnblocksMap)
 	}
 }
+
+func TestPass39TriageUnionedNotReadyLabelsAndEphemeralCrossRepoExclusion(t *testing.T) {
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	issues := []model.Issue{
+		{
+			ID: "api-1", Title: "API draft blocker", Status: model.StatusOpen, IssueType: model.TypeTask, Priority: 1,
+			SourceRepo: "api", Labels: []string{"draft"}, CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "api-2", Title: "API wip blocker", Status: model.StatusOpen, IssueType: model.TypeTask, Priority: 1,
+			SourceRepo: "api", Labels: []string{"wip"}, CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "api-eph", Title: "API ephemeral scratch", Status: model.StatusOpen, IssueType: model.TypeTask, Priority: 0,
+			SourceRepo: "api", Ephemeral: true, CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "web-1", Title: "Web consumer", Status: model.StatusOpen, IssueType: model.TypeTask, Priority: 1,
+			SourceRepo: "web", CreatedAt: now, UpdatedAt: now,
+			Dependencies: []*model.Dependency{
+				{IssueID: "web-1", DependsOnID: "api-1", Type: model.DepBlocks},
+				{IssueID: "web-1", DependsOnID: "api-2", Type: model.DepBlocks},
+				{IssueID: "web-1", DependsOnID: "api-eph", Type: model.DepBlocks},
+			},
+		},
+	}
+
+	// Pre-configure Readiness with "draft", and pass opts.NotReadyLabels = ["wip"]:
+	// A39-P2-6 requires UNIONING both sets without clobbering "draft"!
+	an := NewAnalyzer(issues)
+	an.SetNow(now)
+	stats := an.Analyze()
+	res := ComputeTriageFromAnalyzer(an, &stats, issues, TriageOptions{
+		WaitForPhase2:  true,
+		Readiness:      model.NewReadinessIndex(issues).WithNotReadyLabels([]string{"draft"}),
+		NotReadyLabels: []string{"wip"},
+	}, now)
+	if res.ProjectHealth.CrossRepoFlow == nil {
+		t.Fatalf("expected CrossRepoFlow in ProjectHealth, got %+v", res.ProjectHealth)
+	}
+	flow := res.ProjectHealth.CrossRepoFlow
+	byID := make(map[string]RepoHandoffBlocker, len(flow.TopHandoffBlockers))
+	for _, b := range flow.TopHandoffBlockers {
+		byID[b.IssueID] = b
+	}
+	if _, leaked := byID["api-eph"]; leaked {
+		t.Fatalf("A39-P2-9 Ephemeral api-eph leaked into CrossRepoFlow.TopHandoffBlockers: %+v", flow.TopHandoffBlockers)
+	}
+	if b1, ok := byID["api-1"]; !ok || !b1.NotReady || b1.Claimable {
+		t.Fatalf("A39-P2-6 api-1 (readiness 'draft') must stay NotReady=true Claimable=false: %+v", b1)
+	}
+	if b2, ok := byID["api-2"]; !ok || !b2.NotReady || b2.Claimable {
+		t.Fatalf("A39-P2-6 api-2 (opts 'wip') must be unioned as NotReady=true Claimable=false: %+v", b2)
+	}
+}

@@ -1924,25 +1924,43 @@ function resolveSameRepoWorkspaceDepRemoveCommand(fromId, toId, fromRowOpt = nul
     return pools;
   };
   const triagePools = collectTriagePools(triageSrc);
+  const hasRouteMeta = (a) => {
+    if (!a || typeof a !== 'object') return false;
+    const wd = typeof a.working_directory === 'string' && a.working_directory.trim()
+      ? a.working_directory.trim()
+      : (typeof a.claim?.working_directory === 'string' && a.claim.working_directory.trim()
+          ? a.claim.working_directory.trim()
+          : (typeof a.show?.working_directory === 'string' ? a.show.working_directory.trim() : ''));
+    const tr = typeof a.tracker === 'string' ? a.tracker.trim().toLowerCase() : '';
+    const lid = typeof a.local_id === 'string' ? a.local_id.trim() : '';
+    return Boolean(wd && (tr === 'br' || tr === 'bd') && lid);
+  };
   const parseActionsObj = (id, rowOpt) => {
     const row = rowOpt || getIssueSummaryRow(id);
     if (row && typeof row.actions_json === 'string' && row.actions_json.trim()) {
       try {
         const parsed = JSON.parse(row.actions_json);
-        if (parsed && typeof parsed === 'object') return parsed;
+        if (hasRouteMeta(parsed)) return parsed;
       } catch {}
     }
     for (const pool of triagePools) {
       for (const r of pool) {
-        if (r && r.id === id && r.actions && typeof r.actions === 'object') return r.actions;
+        if (r && r.id === id && hasRouteMeta(r.actions)) return r.actions;
       }
     }
     return null;
   };
+  const extractWD = (a) => {
+    if (!a || typeof a !== 'object') return '';
+    for (const v of [a.working_directory, a.claim?.working_directory, a.show?.working_directory]) {
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return '';
+  };
   const fromAct = parseActionsObj(fromId, fromRowOpt);
   const toAct = parseActionsObj(toId, toRowOpt);
-  const fromWD = typeof fromAct?.working_directory === 'string' ? fromAct.working_directory.trim() : '';
-  const toWD = typeof toAct?.working_directory === 'string' ? toAct.working_directory.trim() : '';
+  const fromWD = extractWD(fromAct);
+  const toWD = extractWD(toAct);
   const fromTracker = typeof fromAct?.tracker === 'string' ? fromAct.tracker.trim().toLowerCase() : '';
   const toTracker = typeof toAct?.tracker === 'string' ? toAct.tracker.trim().toLowerCase() : '';
   const fromLocal = typeof fromAct?.local_id === 'string' ? fromAct.local_id.trim() : '';
@@ -3375,6 +3393,36 @@ function buildFilterClauses(filters = {}, tableAlias = '') {
     } else {
       clauses.push(`${col('id')} IN (${changedIds.map(() => '?').join(',')})`);
       params.push(...changedIds);
+    }
+  }
+
+  // Readiness filters (W42-3 / B40-3: claimable / not-ready; fail closed under provisional/historical sources)
+  if (filters.claimable === true || filters.claimable === 'true') {
+    const metaInfo = (typeof window !== 'undefined' && window.BV_META) || getMeta() || {};
+    const metaClaimsBlocked =
+      metaInfo.claims_proven === false ||
+      metaInfo.claims_proven === 'false' ||
+      Boolean(metaInfo.as_of || metaInfo.as_of_commit) ||
+      Boolean(metaInfo.source_authority && metaInfo.source_authority.claim_safe !== true);
+    if (filters.claimsBlocked === true || metaClaimsBlocked) {
+      clauses.push('1 = 0');
+    } else {
+      const mvCols = getOverviewColumnSet();
+      if (mvCols.has('is_claimable')) {
+        clauses.push(`${col('is_claimable')} = 1`);
+      } else if (mvCols.has('is_actionable')) {
+        const nrGate = mvCols.has('is_not_ready') ? ` AND COALESCE(${col('is_not_ready')}, 0) = 0` : '';
+        clauses.push(`${col('is_actionable')} = 1${nrGate}`);
+      } else {
+        clauses.push('1 = 0');
+      }
+    }
+  }
+  if (filters.notReady === true || filters.notReady === 'true') {
+    if (getOverviewColumnSet().has('is_not_ready')) {
+      clauses.push(`${col('is_not_ready')} = 1`);
+    } else {
+      clauses.push('1 = 0');
     }
   }
 
@@ -5309,6 +5357,10 @@ function getMeta() {
         return;
       } catch (_) {}
     }
+    if (row.key === 'claims_proven') {
+      meta[row.key] = row.value === 'true' || row.value === true;
+      return;
+    }
     meta[row.key] = row.value;
   });
   return meta;
@@ -5494,6 +5546,8 @@ function createDefaultFilters() {
     articulation: false,
     changedOnly: false,
     highRisk: false,
+    claimable: false,
+    notReady: false,
   };
 }
 
@@ -5564,6 +5618,12 @@ function filtersToURL(filters = {}, sort = 'priority', searchQuery = '', searchM
   }
   if (filters.highRisk === true || filters.highRisk === 'true') {
     params.set('highrisk', 'true');
+  }
+  if (filters.claimable === true || filters.claimable === 'true') {
+    params.set('claimable', 'true');
+  }
+  if (filters.notReady === true || filters.notReady === 'true') {
+    params.set('not_ready', 'true');
   }
 
   if (searchQuery) {
@@ -5670,6 +5730,17 @@ function filtersFromURL() {
   const highRiskParam = params.get('highrisk');
   if (highRiskParam === 'true' || highRiskParam === '1') {
     filters.highRisk = true;
+  }
+  const claimableParam = params.get('claimable');
+  if (claimableParam === 'true' || claimableParam === '1') {
+    filters.claimable = true;
+  }
+  const notReadyParam = params.get('not_ready');
+  if (notReadyParam === 'true' || notReadyParam === '1') {
+    filters.notReady = true;
+  }
+  if (filters.notReady) {
+    filters.claimable = false;
   }
 
   const rawMode = params.get('mode') || 'text';
@@ -6290,6 +6361,7 @@ function beadsApp() {
     issueNavList: [], // List of issue IDs for j/k navigation
     focusedIssueIndex: -1, // Highlighted row cursor in #/issues list view
     issuesViewMode: 'list', // 'list' | 'board' | 'tree' (W30-6)
+    issuesExportMenuOpen: false, // Filtered CSV/JSON/Markdown export dropdown (W42-3)
     issuesModeRows: [], // Capped unpaginated rows for Board / Tree modes
     issuesTreeMode: 'hierarchy', // 'hierarchy' (parent-child) | 'blocking' (blocker -> blocked)
     issuesTreeCollapsed: {}, // Map<issueId, boolean> for collapsible Tree nodes
@@ -6473,6 +6545,9 @@ function beadsApp() {
 
       // Scroll to top on view change, hide stray graph tooltips/popovers/timers, and guard direct view transitions
       this.$watch('view', (newView, oldView) => {
+        if (newView !== 'issues' && this.issuesExportMenuOpen) {
+          this.issuesExportMenuOpen = false;
+        }
         if (newView !== 'graph') {
           if (this.graphDetailNode) {
             this.graphDetailNode = null;
@@ -6588,6 +6663,12 @@ function beadsApp() {
           this.resetGraphCheckDep();
           return;
         }
+        if (e.key === 'Escape' && !this.selectedIssue && !this.showKeyboardHelp && this.view === 'issues' && this.issuesExportMenuOpen) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          this.issuesExportMenuOpen = false;
+          return;
+        }
         if (e.key === 'Escape' && !this.selectedIssue && !this.showKeyboardHelp && this.graphFiltersOpen) {
           e.preventDefault();
           e.stopImmediatePropagation();
@@ -6679,6 +6760,18 @@ function beadsApp() {
               const idx = this.focusedIssueIndex >= 0 && this.focusedIssueIndex < this.issues.length ? this.focusedIssueIndex : 0;
               this.focusedIssueIndex = idx;
               this.selectIssue(this.issues[idx].id);
+            }
+            return;
+          }
+          if (e.key === 'W' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+            if (this.graphReady && this.issues.length > 0) {
+              const idx = this.focusedIssueIndex >= 0 && this.focusedIssueIndex < this.issues.length ? this.focusedIssueIndex : 0;
+              const target = this.issues[idx];
+              if (target && this.isActiveNodeStatus(target.status)) {
+                e.preventDefault();
+                this.focusedIssueIndex = idx;
+                this.toggleModalWhatIfBatch(target.id);
+              }
             }
             return;
           }
@@ -7734,13 +7827,13 @@ function beadsApp() {
     },
 
     /**
-     * Load issues based on current filters
+     * Assemble the active query filter object (shared by pagination, board/tree, and client-side export).
      */
-    loadIssues() {
-      const offset = (this.page - 1) * this.pageSize;
+    buildActiveIssueQueryFilters() {
       const filters = {
         ...this.filters,
         search: this.searchQuery,
+        claimsBlocked: !this.canEmitRoutedMutationCommand(),
       };
       if (filters.criticalPath) {
         filters.criticalPathIds = this.criticalPathData?.path || getCriticalPathSequence()?.path || [];
@@ -7754,6 +7847,64 @@ function beadsApp() {
       if (filters.changedOnly) {
         filters.changedIds = Object.keys(this.getDiffStatusMap());
       }
+      return filters;
+    },
+
+    /**
+     * Format all currently matching filtered issues as CSV, JSON, or Markdown (W42-3).
+     */
+    buildFilteredIssuesExport(format = 'csv') {
+      const fmt = String(format || 'csv').toLowerCase();
+      const filters = this.buildActiveIssueQueryFilters();
+      const exportCap = 10000;
+      const rows = this.searchQuery
+        ? searchIssues(this.searchQuery, {
+            mode: this.searchMode,
+            preset: this.searchPreset,
+            limit: exportCap,
+            offset: 0,
+            filters,
+          })
+        : queryIssues(filters, this.sort, exportCap, 0);
+      return formatFilteredIssuesExport(rows, fmt, {
+        filters: this.filters,
+        search: this.searchQuery,
+        sort: this.sort,
+        includeRepo: hasSourceRepoColumn(),
+        claimsBlocked: !this.canEmitRoutedMutationCommand(),
+      });
+    },
+
+    /**
+     * Trigger browser download of filtered issues in CSV, JSON, or Markdown format (W42-3).
+     */
+    downloadFilteredIssues(format = 'csv') {
+      this.issuesExportMenuOpen = false;
+      const { content, mime, filename, count } = this.buildFilteredIssuesExport(format);
+      try {
+        const blob = new Blob([content], { type: mime });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast(`Exported ${count} issue${count === 1 ? '' : 's'} as ${String(format).toUpperCase()}`, 'success');
+      } catch (err) {
+        console.error('[Viewer] Filtered export failed:', err);
+        showToast('Failed to export issues', 'error');
+      }
+    },
+
+    /**
+     * Load issues based on current filters
+     */
+    loadIssues() {
+      const offset = (this.page - 1) * this.pageSize;
+      const filters = this.buildActiveIssueQueryFilters();
 
       if (this.searchQuery) {
         this.issues = searchIssues(this.searchQuery, {
@@ -7841,6 +7992,8 @@ function beadsApp() {
         articulation: Boolean(overrides.articulation),
         changedOnly: Boolean(overrides.changedOnly),
         highRisk: Boolean(overrides.highRisk),
+        claimable: Boolean(overrides.claimable) && !Boolean(overrides.notReady),
+        notReady: Boolean(overrides.notReady),
       };
       this.filters = nextFilters;
       if (!nextFilters.criticalPath) {
@@ -9132,18 +9285,37 @@ function beadsApp() {
       });
     },
 
+    getLoadedEnvelopes() {
+      return [
+        this.meta,
+        this.triageData,
+        this.triageData?.triage,
+        this.driftData,
+        this.labelsData,
+        this.sprintsData,
+        this.forecastData,
+        this.suggestionsData,
+        this.diffData,
+      ].filter(e => e && typeof e === 'object');
+    },
+
+    isWorkspaceSource() {
+      return this.getLoadedEnvelopes().some(e => e.source_kind === 'workspace');
+    },
+
     getTriageSourceAuthority() {
-      return this.triageData?.source_authority ??
-        this.triageData?.triage?.source_authority ??
-        this.driftData?.source_authority ??
-        this.meta?.source_authority ??
-        null;
+      const envs = this.getLoadedEnvelopes();
+      // Fail-closed: if ANY loaded envelope declares non-claim-safe authority, return it first.
+      const unsafe = envs.find(e => e.source_authority && e.source_authority.claim_safe !== true);
+      if (unsafe) return unsafe.source_authority;
+      const present = envs.find(e => e.source_authority);
+      return present ? present.source_authority : null;
     },
 
     hasProvisionalSourceAuthority() {
-      if (this.meta?.claims_proven === false || this.triageData?.claims_proven === false) return true;
-      const sa = this.getTriageSourceAuthority();
-      return Boolean(sa && sa.claim_safe !== true);
+      const envs = this.getLoadedEnvelopes();
+      if (envs.some(e => e.claims_proven === false || e.claims_proven === 'false')) return true;
+      return envs.some(e => Boolean(e.source_authority && e.source_authority.claim_safe !== true));
     },
 
     getTriageQuickWins() {
@@ -9395,21 +9567,25 @@ function beadsApp() {
       return (n / 24).toFixed(1) + 'd';
     },
 
-    getFileHotspots() {
+    getAllFileHotspots() {
       const list = Array.isArray(this.historyData?.file_hotspots) ? this.historyData.file_hotspots : [];
-      return list.filter(h => Number(h?.total_beads || 0) >= 2).slice(0, 12);
+      return list.filter(h => Number(h?.total_beads || 0) >= 2);
+    },
+
+    getFileHotspots() {
+      return this.getAllFileHotspots().slice(0, 12);
     },
 
     getFilteredFileHotspots() {
-      const all = this.getFileHotspots();
+      const all = this.getAllFileHotspots();
       const q = String(this.hotspotFilter || '').trim().toLowerCase();
-      if (!q) return all;
+      if (!q) return all.slice(0, 12);
       return all.filter(h => {
         if (String(h?.path || '').toLowerCase().includes(q)) return true;
         if (Array.isArray(h?.co_changed) && h.co_changed.some(cf => String(cf || '').toLowerCase().includes(q))) return true;
         if (Array.isArray(h?.open_bead_ids) && h.open_bead_ids.some(bid => String(bid || '').toLowerCase().includes(q))) return true;
         return false;
-      });
+      }).slice(0, 12);
     },
 
     formatBlockedWaitBadge(ct) {
@@ -9597,8 +9773,7 @@ function beadsApp() {
       if (!raw) return '';
       const t = String(al.type || '').toLowerCase();
       if (t === 'stale_issue' || t === 'abandoned_claim') {
-        const isWorkspace = this.meta?.source_kind === 'workspace' || this.triageData?.source_kind === 'workspace' || this.driftData?.source_kind === 'workspace';
-        if (isWorkspace) {
+        if (this.isWorkspaceSource()) {
           const hasWd = Boolean(al.action && typeof al.action.working_directory === 'string' && al.action.working_directory.trim());
           if (!hasWd && !/^cd\s+--\s+/.test(raw)) return '';
         }
@@ -9621,7 +9796,7 @@ function beadsApp() {
         ? this.getRoutedActionCommand(actions.claim?.shell, actions.claim)
         : '';
       const rawShow = typeof actions.show?.shell === 'string' ? actions.show.shell.trim() : '';
-      const isWorkspace = this.meta?.source_kind === 'workspace' || this.triageData?.source_kind === 'workspace' || this.driftData?.source_kind === 'workspace';
+      const isWorkspace = this.isWorkspaceSource();
       const showHasRoute = !isWorkspace || Boolean(actions.show?.working_directory && String(actions.show.working_directory).trim()) || /^cd\s+--\s+/.test(rawShow);
       const showShell = rawShow && showHasRoute ? rawShow : '';
       if (!claimShell && !showShell) return null;
@@ -9633,6 +9808,7 @@ function beadsApp() {
 
     getIssueActionCommands(issueId, issueStatus = null, readiness = null) {
       if (!issueId || this.isHistoricalSnapshot()) return null;
+      const hasActionShell = (a) => Boolean(a && typeof a === 'object' && ((typeof a.claim?.shell === 'string' && a.claim.shell.trim()) || (typeof a.show?.shell === 'string' && a.show.shell.trim())));
       const pools = [
         this.getTriageRecommendations(),
         Array.isArray(this.triageData?.quick_ref?.top_picks) ? this.triageData.quick_ref.top_picks : [],
@@ -9649,35 +9825,67 @@ function beadsApp() {
         }
       }
       let actions = null;
-      let matchedRec = null;
+      let poolNotReady = false;
+      let poolNotClaimable = false;
+      let poolStatus = null;
+      let hasPoolClaimableFlag = false;
+      let hasPoolNotReadyFlag = false;
       for (const pool of pools) {
         const rec = pool.find(r => r && r.id === issueId);
         if (rec) {
-          if (!matchedRec) matchedRec = rec;
-          if (rec.actions && (rec.actions.claim?.shell || rec.actions.show?.shell)) {
+          if (rec.not_ready || rec.notReady) poolNotReady = true;
+          if (rec.not_ready !== undefined || rec.notReady !== undefined) hasPoolNotReadyFlag = true;
+          if (rec.claimable === false) poolNotClaimable = true;
+          if (rec.claimable !== undefined) hasPoolClaimableFlag = true;
+          if (!poolStatus && rec.status) poolStatus = rec.status;
+          if (!actions && hasActionShell(rec.actions)) {
             actions = rec.actions;
-            matchedRec = rec;
-            break;
           }
         }
       }
       let dbRow = null;
+      let dbRowQueried = false;
+      const loadDbRow = () => {
+        if (!dbRowQueried) {
+          dbRowQueried = true;
+          dbRow = getIssueSummaryRow(issueId);
+        }
+        return dbRow;
+      };
       if (!actions) {
-        if (readiness && readiness.actions && typeof readiness.actions === 'object') {
+        if (readiness && hasActionShell(readiness.actions)) {
           actions = readiness.actions;
         } else if (readiness && typeof readiness.actions_json === 'string' && readiness.actions_json.trim()) {
-          actions = parseJsonObjectSafe(readiness.actions_json);
-        } else {
-          dbRow = getIssueSummaryRow(issueId);
-          if (dbRow && typeof dbRow.actions_json === 'string' && dbRow.actions_json.trim()) {
-            actions = parseJsonObjectSafe(dbRow.actions_json);
+          const parsed = parseJsonObjectSafe(readiness.actions_json);
+          if (hasActionShell(parsed)) actions = parsed;
+        } else if (!(readiness && Object.prototype.hasOwnProperty.call(readiness, 'actions_json'))) {
+          const row = loadDbRow();
+          if (row && typeof row.actions_json === 'string' && row.actions_json.trim()) {
+            const parsed = parseJsonObjectSafe(row.actions_json);
+            if (hasActionShell(parsed)) actions = parsed;
           }
         }
       }
       if (!actions) return null;
+      const hasReadinessClaimFlag = Boolean(readiness && (
+        readiness.claimable !== undefined ||
+        readiness.is_claimable !== undefined ||
+        readiness.isClaimable !== undefined
+      ));
+      const hasReadinessNRFlag = Boolean(readiness && (
+        readiness.not_ready !== undefined ||
+        readiness.notReady !== undefined ||
+        readiness.is_not_ready !== undefined
+      ));
+      const needsDbStatusOrReadiness = (!issueStatus && !poolStatus) ||
+        (!hasReadinessClaimFlag && !hasPoolClaimableFlag) ||
+        (!hasReadinessNRFlag && !hasPoolNotReadyFlag);
+      if (needsDbStatusOrReadiness && !(readiness && Object.prototype.hasOwnProperty.call(readiness, 'actions_json'))) {
+        loadDbRow();
+      }
       const effNotReady = Boolean(
         readiness?.not_ready || readiness?.notReady || Number(readiness?.is_not_ready) ||
-        matchedRec?.not_ready || matchedRec?.notReady ||
+        poolNotReady ||
         Number(dbRow?.is_not_ready)
       );
       const effBlocked = Boolean(readiness?.is_blocked || readiness?.isBlocked);
@@ -9685,11 +9893,13 @@ function beadsApp() {
         readiness?.claimable === false ||
         readiness?.is_claimable === false ||
         readiness?.is_claimable === 0 ||
+        readiness?.is_claimable === null ||
         readiness?.isClaimable === false ||
-        matchedRec?.claimable === false ||
-        (dbRow && dbRow.is_claimable !== undefined && !Number(dbRow.is_claimable))
+        poolNotClaimable ||
+        (!hasReadinessClaimFlag && !hasPoolClaimableFlag && dbRow && dbRow.is_claimable !== undefined && !Number(dbRow.is_claimable))
       );
-      return this.resolveActionsForDisplay(actions, issueStatus || matchedRec?.status || dbRow?.status || null, {
+      const effStatus = issueStatus || poolStatus || dbRow?.status || null;
+      return this.resolveActionsForDisplay(actions, effStatus, {
         not_ready: effNotReady,
         is_blocked: effBlocked,
         claimable: effClaimable,
@@ -9875,15 +10085,8 @@ function beadsApp() {
     // Go-verified origin-routed commands (claim, priority, orphan confirm) are valid in
     // single-repo and multi-repo workspaces, but suppressed for provisional/read-only/time-travel snapshots.
     isHistoricalSnapshot() {
-      return Boolean(
-        this.meta?.as_of ||
-        this.meta?.as_of_commit ||
-        this.triageData?.as_of ||
-        this.triageData?.as_of_commit ||
-        this.driftData?.as_of ||
-        this.driftData?.as_of_commit ||
-        this.timeTravelActive
-      );
+      if (this.timeTravelActive) return true;
+      return this.getLoadedEnvelopes().some(e => Boolean(e.as_of || e.as_of_commit));
     },
 
     canEmitRoutedMutationCommand() {
@@ -9894,8 +10097,7 @@ function beadsApp() {
       if (!this.canEmitRoutedMutationCommand()) return '';
       const trimmed = typeof cmd === 'string' ? cmd.trim() : '';
       if (!trimmed) return '';
-      const isWorkspace = this.meta?.source_kind === 'workspace' || this.triageData?.source_kind === 'workspace' || this.driftData?.source_kind === 'workspace';
-      if (isWorkspace) {
+      if (this.isWorkspaceSource()) {
         const hasWorkDir = Boolean(actionObj && typeof actionObj.working_directory === 'string' && actionObj.working_directory.trim());
         if (!hasWorkDir && !/^cd\s+--\s+/.test(trimmed)) return '';
       }
@@ -9904,10 +10106,7 @@ function beadsApp() {
 
     // JS-synthesized CLI commands (dep add/remove) additionally require non-workspace single-tracker context.
     canEmitMutationCommand() {
-      return this.canEmitRoutedMutationCommand() &&
-        this.meta?.source_kind !== 'workspace' &&
-        this.triageData?.source_kind !== 'workspace' &&
-        this.driftData?.source_kind !== 'workspace';
+      return this.canEmitRoutedMutationCommand() && !this.isWorkspaceSource();
     },
 
     evaluateModalDepRemoval(fromId, toId) {
@@ -10095,10 +10294,7 @@ function beadsApp() {
       const fromRepo = String(fromRow.source_repo || '').trim();
       const toRepo = String(toRow.source_repo || '').trim();
       if (fromRepo && toRepo && fromRepo.toLowerCase() !== toRepo.toLowerCase()) return '';
-      const isWorkspace = this.meta?.source_kind === 'workspace' ||
-        this.triageData?.source_kind === 'workspace' ||
-        this.driftData?.source_kind === 'workspace';
-      if (isWorkspace) {
+      if (this.isWorkspaceSource()) {
         return resolveSameRepoWorkspaceDepRemoveCommand(fromId, toId, fromRow, toRow, this.triageData);
       }
       const isSafeDepArg = (s) => typeof s === 'string' && s.length > 0 && !s.startsWith('-') && !/[\x00-\x1f\x7f-\x9f]/.test(s);
@@ -10110,7 +10306,8 @@ function beadsApp() {
       const fromId = String(fromIdRaw || '').trim();
       const toId = String(toIdRaw || '').trim();
       if (!fromId || !toId) return;
-      await this.initForceGraph();
+      const ready = await this.initForceGraph();
+      if (!ready) return;
       this.evaluateGraphCheckDepRemoval(fromId, toId);
     },
 
@@ -10439,6 +10636,142 @@ function beadsApp() {
   };
 }
 
+/**
+ * Escape a cell for RFC-4180 CSV with spreadsheet formula-injection neutralization (CWE-1236).
+ */
+function escapeCsvCell(val) {
+  if (val === null || val === undefined) return '';
+  let s = String(val);
+  if (/^[\t\r\n]|^\s*[=+\-@]/.test(s)) {
+    s = "'" + s;
+  }
+  if (/[",\r\n]/.test(s)) {
+    return '"' + s.replace(/"/g, '""') + '"';
+  }
+  return s;
+}
+
+/**
+ * Escape a cell for GitHub-flavored Markdown tables.
+ */
+function escapeMdTableCell(val) {
+  if (val === null || val === undefined) return '';
+  return String(val).replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').trim();
+}
+
+/**
+ * Pure serializer for client-side filtered issue exports (CSV / JSON / Markdown).
+ */
+function formatFilteredIssuesExport(rows, format = 'csv', opts = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  const fmt = String(format || 'csv').toLowerCase();
+  const includeRepo = Boolean(opts.includeRepo);
+  const parseRowLabels = (raw) => {
+    if (Array.isArray(raw)) return raw.map(String);
+    if (!raw || typeof raw !== 'string') return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch {
+      return [];
+    }
+  };
+  const toNumOrEmpty = (v) => (v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : '');
+  const normalized = list.map((r) => {
+    const labels = parseRowLabels(r?.labels);
+    const notReady = Boolean(Number(r?.is_not_ready));
+    const claimable = opts.claimsBlocked
+      ? false
+      : (r?.is_claimable !== undefined
+        ? Boolean(Number(r.is_claimable))
+        : (!notReady && Boolean(Number(r?.is_actionable))));
+    const obj = {
+      id: String(r?.id || ''),
+      title: String(r?.title || ''),
+      status: String(r?.status || ''),
+      priority: toNumOrEmpty(r?.priority),
+      issue_type: String(r?.issue_type || ''),
+      assignee: String(r?.assignee || ''),
+      labels,
+      blocks_count: Number(r?.blocks_count || 0),
+      blocked_by_count: Number(r?.blocked_by_count || 0),
+      is_claimable: claimable,
+      is_not_ready: notReady,
+      risk_score: toNumOrEmpty(r?.risk_score),
+      eta_days: toNumOrEmpty(r?.eta_days),
+      due_date: String(r?.due_date || ''),
+      updated_at: String(r?.updated_at || ''),
+    };
+    if (includeRepo) {
+      obj.source_repo = String(r?.source_repo || '');
+    }
+    return obj;
+  });
+
+  if (fmt === 'json') {
+    const payload = {
+      exported_at: new Date().toISOString(),
+      total: normalized.length,
+      sort: opts.sort || 'priority',
+      search: opts.search || '',
+      filters: opts.filters || {},
+      issues: normalized,
+    };
+    return {
+      content: JSON.stringify(payload, null, 2) + '\n',
+      mime: 'application/json;charset=utf-8',
+      filename: 'beads-issues.json',
+      count: normalized.length,
+    };
+  }
+
+  if (fmt === 'markdown' || fmt === 'md') {
+    const headers = includeRepo
+      ? ['ID', 'Repo', 'Priority', 'Status', 'Type', 'Title', 'Labels', 'Assignee', 'Readiness']
+      : ['ID', 'Priority', 'Status', 'Type', 'Title', 'Labels', 'Assignee', 'Readiness'];
+    const lines = [
+      `# Beads Issues Export (${normalized.length} issue${normalized.length === 1 ? '' : 's'})`,
+      '',
+      `| ${headers.join(' | ')} |`,
+      `| ${headers.map(() => '---').join(' | ')} |`,
+    ];
+    for (const item of normalized) {
+      const readinessLabel = item.is_not_ready
+        ? 'not-ready'
+        : (item.is_claimable ? 'claimable' : (item.blocked_by_count > 0 ? 'blocked' : item.status));
+      const cells = includeRepo
+        ? [item.id, item.source_repo, item.priority === '' ? '' : `P${item.priority}`, item.status, item.issue_type, item.title, item.labels.join(', '), item.assignee, readinessLabel]
+        : [item.id, item.priority === '' ? '' : `P${item.priority}`, item.status, item.issue_type, item.title, item.labels.join(', '), item.assignee, readinessLabel];
+      lines.push(`| ${cells.map(escapeMdTableCell).join(' | ')} |`);
+    }
+    return {
+      content: lines.join('\n') + '\n',
+      mime: 'text/markdown;charset=utf-8',
+      filename: 'beads-issues.md',
+      count: normalized.length,
+    };
+  }
+
+  // Default: CSV
+  const cols = includeRepo
+    ? ['id', 'source_repo', 'title', 'status', 'priority', 'issue_type', 'assignee', 'labels', 'blocks_count', 'blocked_by_count', 'is_claimable', 'is_not_ready', 'risk_score', 'eta_days', 'due_date', 'updated_at']
+    : ['id', 'title', 'status', 'priority', 'issue_type', 'assignee', 'labels', 'blocks_count', 'blocked_by_count', 'is_claimable', 'is_not_ready', 'risk_score', 'eta_days', 'due_date', 'updated_at'];
+  const csvLines = [cols.join(',')];
+  for (const item of normalized) {
+    const row = cols.map((c) => {
+      if (c === 'labels') return escapeCsvCell(item.labels.join('; '));
+      return escapeCsvCell(item[c]);
+    });
+    csvLines.push(row.join(','));
+  }
+  return {
+    content: csvLines.join('\r\n') + '\r\n',
+    mime: 'text/csv;charset=utf-8',
+    filename: 'beads-issues.csv',
+    count: normalized.length,
+  };
+}
+
 // Export for use in graph integration
 window.beadsViewer = {
   // Database
@@ -10470,6 +10803,8 @@ window.beadsViewer = {
   createDefaultFilters,
   filtersToURL,
   filtersFromURL,
+  escapeCsvCell,
+  formatFilteredIssuesExport,
   syncFiltersToURL,
   parseRoute,
   routeHashFromPathname,

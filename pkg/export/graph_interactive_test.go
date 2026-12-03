@@ -1537,4 +1537,70 @@ func TestPass37AndWave41_StandaloneCycleBreaksAndGuards(t *testing.T) {
 			t.Fatalf("B37-P1-2 historical export leaked alert action_command: %+v", al)
 		}
 	}
+
+	// W42-1 & B39-P1-3: Explicit is_claimable:false on non-claimable nodes, suggestions payload gating,
+	// and rendered HTML includes Hygiene tab + readiness/structural #filter-status options.
+	suggs := []analysis.Suggestion{
+		{
+			Type:          analysis.SuggestionCycleWarning,
+			TargetBead:    "A",
+			Summary:       "Break cycle A -> B",
+			Reason:        "Cycle blocks progress",
+			Confidence:    0.9,
+			ActionCommand: "br dep remove A B",
+		},
+	}
+	livePath := filepath.Join(t.TempDir(), "w42-live.html")
+	liveW42 := extractGraphJSON(t, InteractiveGraphOptions{
+		Issues:        issues,
+		Stats:         &stats,
+		Triage:        &triage,
+		Suggestions:   suggs,
+		ExportedAt:    now,
+		Title:         "W42 Live",
+		Path:          livePath,
+		RobotEnvelope: map[string]json.RawMessage{"source_authority": json.RawMessage(`{"state":"authoritative_sqlite","claim_safe":true}`)},
+	})
+	liveHTMLBytes, err := os.ReadFile(livePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveHTML := string(liveHTMLBytes)
+	for _, want := range []string{`data-tab="hygiene"`, `value="claimable"`, `value="not_ready"`, `value="high_risk"`, `value="articulation"`, `value="in_cycle"`} {
+		if !strings.Contains(liveHTML, want) {
+			t.Fatalf("W42-1 standalone HTML missing %q", want)
+		}
+	}
+	nodesRaw, _ := liveW42["nodes"].([]any)
+	foundExplicitFalse := false
+	for _, nr := range nodesRaw {
+		nm, _ := nr.(map[string]any)
+		if val, exists := nm["is_claimable"]; exists && val == false {
+			foundExplicitFalse = true
+		}
+	}
+	if !foundExplicitFalse {
+		t.Fatalf("B39-P1-3 expected explicit is_claimable:false on blocked cycle nodes, got %+v", nodesRaw)
+	}
+	liveSuggs, _ := liveW42["suggestions"].([]any)
+	if len(liveSuggs) != 1 || liveSuggs[0].(map[string]any)["action_command"] != "br dep remove A B" {
+		t.Fatalf("W42-1 expected live standalone suggestions with action_command, got %+v", liveSuggs)
+	}
+	unprovenW42 := extractGraphJSON(t, InteractiveGraphOptions{
+		Issues:        issues,
+		Stats:         &stats,
+		Triage:        &triage,
+		Suggestions:   suggs,
+		ExportedAt:    now,
+		Title:         "W42 Unproven",
+		Path:          filepath.Join(t.TempDir(), "w42-unproven.html"),
+		RobotEnvelope: map[string]json.RawMessage{"source_authority": json.RawMessage(`{"state":"provisional_jsonl","claim_safe":false}`)},
+	})
+	unprovenSuggs, _ := unprovenW42["suggestions"].([]any)
+	if len(unprovenSuggs) != 1 {
+		t.Fatalf("W42-1 expected unproven standalone suggestions present, got %+v", unprovenSuggs)
+	}
+	if cmd, _ := unprovenSuggs[0].(map[string]any)["action_command"].(string); cmd != "" {
+		t.Fatalf("W42-1 unproven standalone suggestions must strip mutating action_command, got %q", cmd)
+	}
 }

@@ -56,7 +56,8 @@
 | **list** | `'` | Recipe picker |
 |  | `U` | Self-update check |
 | **list,detail,board,graph,insights,tree,actionable,flow,history,sprint** | `V` | Cass sessions |
-| **list,sprint** | `W` | Toggle issue in batch What-If |
+| **list,detail,sprint** | `W` | Toggle issue in batch What-If |
+| **detail** | `B` | Jump to root blocker |
 | **list,detail** | `\` | Toggle split view |
 |  | `tab` | Switch split pane focus |
 |  | `<` | Narrow list pane |
@@ -134,16 +135,16 @@
 |  | `tab` | Toggle focus |
 |  | `t` | Toggle timeline pane |
 |  | `f` | Toggle file tree |
-|  | `J` | Detail scroll down |
-|  | `K` | Detail scroll up |
-|  | `y` | Copy commit SHA |
+|  | `J` | Detail scroll down / next hotspot bead |
+|  | `K` | Detail scroll up / prev hotspot bead |
+|  | `y` | Copy commit SHA / hotspot path |
 |  | `+` | Confirm commit correlation |
 |  | `-` | Reject commit correlation |
 |  | `x` | Ignore commit correlation |
 |  | `O` | Toggle orphan commits audit |
 |  | `H` | Toggle code hotspots & co-change view |
 |  | `W` | Toggle causality & wait analysis |
-|  | `o` | Open in browser |
+|  | `o` | Open commit in browser / hotspot bead |
 |  | `h` | Close history view |
 | **flow** | `g` | Go to top |
 |  | `tab` | Switch matrix/list panel |

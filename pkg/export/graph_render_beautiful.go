@@ -35,7 +35,8 @@ func buildCustomFilterOptionsHTML(graphDataJSON string) (string, string) {
 		return "", ""
 	}
 	builtinStatuses := map[string]bool{
-		"": true, "all": true, "actionable": true,
+		"": true, "all": true, "actionable": true, "claimable": true, "not_ready": true,
+		"high_risk": true, "articulation": true, "in_cycle": true,
 		"open": true, "in_progress": true, "blocked": true, "closed": true,
 	}
 	builtinTypes := map[string]bool{
@@ -706,9 +707,14 @@ func generateUltimateHTMLWithTime(title, dataHash, graphDataJSON string, nodeCou
                 </select>
             </div>
             <div class="toolbar-group">
-                <select id="filter-status" title="Filter nodes by status or readiness. Shows only beads matching the selected filter.">
+                <select id="filter-status" title="Filter nodes by status, readiness, or structural signal. Shows only beads matching the selected filter.">
                     <option value="all">All Status</option>
+                    <option value="claimable">Claimable</option>
                     <option value="actionable">Actionable</option>
+                    <option value="not_ready">Not Ready</option>
+                    <option value="high_risk">High Risk (≥50%%)</option>
+                    <option value="articulation">Cut Points</option>
+                    <option value="in_cycle">In Cycle</option>
                     <option value="open">Open</option>
                     <option value="in_progress">In Progress</option>
                     <option value="blocked">Blocked</option>
@@ -936,6 +942,7 @@ func generateUltimateHTMLWithTime(title, dataHash, graphDataJSON string, nodeCou
                     <button type="button" class="triage-tab-btn" data-tab="alerts" style="padding:0.2rem 0.45rem;font-size:0.7rem">Alerts</button>
                     <button type="button" class="triage-tab-btn" data-tab="high_risk" style="padding:0.2rem 0.45rem;font-size:0.7rem">High Risk</button>
                     <button type="button" class="triage-tab-btn" data-tab="structural" style="padding:0.2rem 0.45rem;font-size:0.7rem">Structural</button>
+                    <button type="button" class="triage-tab-btn" data-tab="hygiene" style="padding:0.2rem 0.45rem;font-size:0.7rem">Hygiene</button>
                 </div>
                 <div id="triage-cross-repo-summary" style="display:none;margin-bottom:0.5rem;padding:0.4rem 0.5rem;border-radius:6px;background:rgba(99,102,241,0.14);border:1px solid rgba(129,140,248,0.35);font-size:0.7rem;color:#c7d2fe;line-height:1.35"></div>
                 <div id="triage-list"></div>
@@ -2967,9 +2974,12 @@ function getStandaloneIssueActions(nodeOrId, issueStatus) {
     if (!issueId) return null;
     const isHistorical = Boolean(DATA.as_of || DATA.as_of_commit);
     if (isHistorical) return null;
-    let found = (nodeObj && nodeObj.actions && typeof nodeObj.actions === 'object') ? nodeObj.actions : null;
-    let matchedRec = null;
-    if (!found && DATA.triage) {
+    const hasShell = (a) => Boolean(a && typeof a === 'object' && ((a.claim && typeof a.claim.shell === 'string' && a.claim.shell.trim()) || (a.show && typeof a.show.shell === 'string' && a.show.shell.trim())));
+    let found = (nodeObj && hasShell(nodeObj.actions)) ? nodeObj.actions : null;
+    let poolNotReady = false;
+    let poolNotClaimable = false;
+    let poolStatus = '';
+    if (DATA.triage) {
         const t = DATA.triage;
         const pools = [
             Array.isArray(t.recommendations) ? t.recommendations : [],
@@ -2981,13 +2991,16 @@ function getStandaloneIssueActions(nodeOrId, issueStatus) {
         if (Array.isArray(t.recommendations_by_label)) {
             t.recommendations_by_label.forEach(g => { if (g && Array.isArray(g.recommendations)) pools.push(g.recommendations); });
         }
-        for (let p = 0; p < pools.length && !found; p++) {
+        for (let p = 0; p < pools.length; p++) {
             for (let i = 0; i < pools[p].length; i++) {
                 const rec = pools[p][i];
-                if (rec && rec.id === issueId && rec.actions) {
-                    found = rec.actions;
-                    matchedRec = rec;
-                    break;
+                if (rec && rec.id === issueId) {
+                    if (rec.not_ready) poolNotReady = true;
+                    if (rec.claimable === false) poolNotClaimable = true;
+                    if (!poolStatus && rec.status) poolStatus = rec.status;
+                    if (!found && hasShell(rec.actions)) {
+                        found = rec.actions;
+                    }
                 }
             }
         }
@@ -2995,10 +3008,10 @@ function getStandaloneIssueActions(nodeOrId, issueStatus) {
     if (!found) return null;
     const isWorkspace = DATA.source_kind === 'workspace';
     const hasRoute = (shell, actionObj) => !isWorkspace || Boolean(actionObj && typeof actionObj.working_directory === 'string' && actionObj.working_directory.trim()) || /^cd\s+--\s+/.test(shell);
-    const effectiveStatus = issueStatus || (nodeObj && nodeObj.status) || '';
+    const effectiveStatus = issueStatus || (nodeObj && nodeObj.status) || poolStatus || '';
     const statusOkForClaim = (!effectiveStatus || isActiveNodeStatus(effectiveStatus)) &&
-        !(nodeObj && (nodeObj.not_ready || nodeObj.is_claimable === false)) &&
-        !(matchedRec && (matchedRec.not_ready || matchedRec.claimable === false));
+        !(nodeObj && (nodeObj.not_ready || nodeObj.is_claimable === false || nodeObj.is_actionable === false)) &&
+        !poolNotReady && !poolNotClaimable;
     const allowMut = statusOkForClaim && !isStandaloneMutationBlocked();
     const rawClaim = allowMut && found.claim && typeof found.claim.shell === 'string' ? found.claim.shell.trim() : '';
     const claimShell = rawClaim && hasRoute(rawClaim, found.claim) ? rawClaim : '';
@@ -3348,18 +3361,44 @@ function resolveStandaloneDepRemovalCommand(fromId, toId, fromNode, toNode, isCr
         }
     }
     if (isWorkspace) {
+        const extractWD = (a) => {
+            if (!a || typeof a !== 'object') return '';
+            const cands = [a.working_directory, a.claim && a.claim.working_directory, a.show && a.show.working_directory];
+            for (let i = 0; i < cands.length; i++) {
+                if (typeof cands[i] === 'string' && cands[i].trim()) return cands[i].trim();
+            }
+            return '';
+        };
+        const hasRouteMeta = (a) => {
+            if (!a || typeof a !== 'object') return false;
+            const wd = extractWD(a);
+            const tr = typeof a.tracker === 'string' ? a.tracker.trim().toLowerCase() : '';
+            const lid = typeof a.local_id === 'string' ? a.local_id.trim() : '';
+            return Boolean(wd && (tr === 'br' || tr === 'bd') && lid);
+        };
         const findRawActions = (id, nodeObj) => {
-            if (nodeObj && nodeObj.actions && typeof nodeObj.actions === 'object') return nodeObj.actions;
-            const recs = DATA.triage && Array.isArray(DATA.triage.recommendations) ? DATA.triage.recommendations : [];
-            for (let i = 0; i < recs.length; i++) {
-                if (recs[i] && recs[i].id === id && recs[i].actions && typeof recs[i].actions === 'object') return recs[i].actions;
+            if (nodeObj && hasRouteMeta(nodeObj.actions)) return nodeObj.actions;
+            const pools = [];
+            if (DATA.triage) {
+                if (Array.isArray(DATA.triage.recommendations)) pools.push(DATA.triage.recommendations);
+                if (Array.isArray(DATA.triage.recommendations_by_track)) {
+                    DATA.triage.recommendations_by_track.forEach(g => { if (g && Array.isArray(g.recommendations)) pools.push(g.recommendations); });
+                }
+                if (Array.isArray(DATA.triage.recommendations_by_label)) {
+                    DATA.triage.recommendations_by_label.forEach(g => { if (g && Array.isArray(g.recommendations)) pools.push(g.recommendations); });
+                }
+            }
+            for (let p = 0; p < pools.length; p++) {
+                for (let i = 0; i < pools[p].length; i++) {
+                    if (pools[p][i] && pools[p][i].id === id && hasRouteMeta(pools[p][i].actions)) return pools[p][i].actions;
+                }
             }
             return null;
         };
         const fromAct = findRawActions(fromId, fromNode);
         const toAct = findRawActions(toId, toNode);
-        const fromWD = fromAct && typeof fromAct.working_directory === 'string' ? fromAct.working_directory.trim() : '';
-        const toWD = toAct && typeof toAct.working_directory === 'string' ? toAct.working_directory.trim() : '';
+        const fromWD = extractWD(fromAct);
+        const toWD = extractWD(toAct);
         const fromTracker = fromAct && typeof fromAct.tracker === 'string' ? fromAct.tracker.trim().toLowerCase() : '';
         const toTracker = toAct && typeof toAct.tracker === 'string' ? toAct.tracker.trim().toLowerCase() : '';
         const fromLocal = fromAct && typeof fromAct.local_id === 'string' ? fromAct.local_id.trim() : '';
@@ -3452,7 +3491,11 @@ function closeCycleInspector() {
     const previewBtn = document.getElementById('btn-cycle-preview-cut');
     if (previewBtn) previewBtn.style.display = 'none';
     const copyBtn = document.getElementById('btn-cycle-copy-cut');
-    if (copyBtn) copyBtn.style.display = 'none';
+    if (copyBtn) {
+        copyBtn.style.display = 'none';
+        delete copyBtn.dataset.cmd;
+        copyBtn.title = 'Copy verified cycle-break command';
+    }
     const btn = document.getElementById('btn-cycles');
     if (btn) btn.classList.remove('active');
 }
@@ -3508,8 +3551,8 @@ function showCycleInspector(idx, step = 1) {
     });
     const breakSug = matchingBreaks[0] || null;
     activeCycleBreakEdge = breakSug;
-    const breakFromNode = breakSug && breakSug.from ? graphNodeById.get(breakSug.from) : null;
-    const breakToNode = breakSug && breakSug.to ? graphNodeById.get(breakSug.to) : null;
+    const breakFromNode = breakSug && breakSug.from ? (nodeById[breakSug.from] || graphNodeById.get(breakSug.from) || null) : null;
+    const breakToNode = breakSug && breakSug.to ? (nodeById[breakSug.to] || graphNodeById.get(breakSug.to) || null) : null;
     const breakFromRepo = String(breakFromNode && breakFromNode.source_repo || '').trim();
     const breakToRepo = String(breakToNode && breakToNode.source_repo || '').trim();
     const breakCrossRepo = Boolean(breakFromRepo && breakToRepo && breakFromRepo.toLowerCase() !== breakToRepo.toLowerCase());
@@ -3527,8 +3570,10 @@ function showCycleInspector(idx, step = 1) {
         copyCutBtn.style.display = activeCycleBreakCommand ? 'inline-block' : 'none';
         if (activeCycleBreakCommand) {
             copyCutBtn.dataset.cmd = activeCycleBreakCommand;
+            copyCutBtn.title = 'Copy command: ' + activeCycleBreakCommand;
         } else {
             delete copyCutBtn.dataset.cmd;
+            copyCutBtn.title = 'Copy verified cycle-break command';
         }
     }
     if (banner && textEl) {
@@ -3793,6 +3838,10 @@ if (repoSelect) repoSelect.onchange = e => { repoFilter = e.target.value || 'all
 
 function applyFilters() {
     const q = (searchQuery || document.getElementById('search-input').value || '').trim().toLowerCase();
+    const cycleNodeIdSet = new Set();
+    if (statusFilter === 'in_cycle' && Array.isArray(DATA.cycles)) {
+        DATA.cycles.forEach(c => { if (Array.isArray(c)) c.forEach(id => { if (id) cycleNodeIdSet.add(id); }); });
+    }
     currentVisibilityFilter = n => {
         const matchSearch = !q ||
             n.id.toLowerCase().includes(q) ||
@@ -3809,8 +3858,18 @@ function applyFilters() {
         if (!matchSearch) return false;
 
         if (statusFilter && statusFilter !== 'all') {
-            if (statusFilter === 'actionable') {
+            if (statusFilter === 'claimable') {
+                if (isStandaloneMutationBlocked() || !isActiveNodeStatus(n.status) || n.is_claimable !== true) return false;
+            } else if (statusFilter === 'actionable') {
                 if (!isNodeActionable(n)) return false;
+            } else if (statusFilter === 'not_ready') {
+                if (!isActiveNodeStatus(n.status) || !n.not_ready) return false;
+            } else if (statusFilter === 'high_risk') {
+                if (!isActiveNodeStatus(n.status) || (Number(n.risk_score) || 0) < 0.5) return false;
+            } else if (statusFilter === 'articulation') {
+                if (!isActiveNodeStatus(n.status) || !n.is_articulation) return false;
+            } else if (statusFilter === 'in_cycle') {
+                if (!isActiveNodeStatus(n.status) || !cycleNodeIdSet.has(n.id)) return false;
             } else if (statusFilter === 'blocked') {
                 if (!isNodeBlocked(n)) return false;
             } else if (n.status !== statusFilter) {
@@ -3965,8 +4024,73 @@ document.getElementById('btn-heatmap').onclick = () => {
     Graph.nodeColor(computeNodeColor);
 };
 
-// Triage panel (supports Top Recommendations, Quick Wins, Blockers to Clear, and Alerts)
+// Triage panel (supports Top Recommendations, Quick Wins, Blockers, Alerts, High Risk, Structural, and Hygiene — W42-1)
 let activeTriageTab = 'recommendations';
+function getStandaloneAlertCommand(al) {
+    if (!al || typeof al !== 'object' || DATA.as_of || DATA.as_of_commit) return '';
+    const raw = typeof al.action_command === 'string' ? al.action_command.trim() : '';
+    if (!raw) return '';
+    const isWorkspace = DATA.source_kind === 'workspace';
+    const hasRoute = !isWorkspace || Boolean(al.action && typeof al.action.working_directory === 'string' && al.action.working_directory.trim()) || /^cd\s+--\s+/.test(raw);
+    if (!hasRoute) return '';
+    const t = String(al.type || '').toLowerCase();
+    if (t === 'stale_issue' || t === 'abandoned_claim') return raw;
+    return isStandaloneMutationBlocked() ? '' : raw;
+}
+function getStandaloneSuggestionCommand(sug) {
+    if (!sug || typeof sug !== 'object' || isStandaloneMutationBlocked()) return '';
+    const raw = typeof sug.action_command === 'string' ? sug.action_command.trim() : '';
+    if (!raw) return '';
+    const isWorkspace = DATA.source_kind === 'workspace';
+    const hasRoute = !isWorkspace || Boolean(sug.action && typeof sug.action.working_directory === 'string' && sug.action.working_directory.trim()) || /^cd\s+--\s+/.test(raw);
+    return hasRoute ? raw : '';
+}
+function isStandaloneNodeNotReady(id, itemObj) {
+    const n = id ? nodeById[id] : null;
+    if (n && !isActiveNodeStatus(n.status)) return false;
+    return Boolean((itemObj && itemObj.not_ready) || (n && n.not_ready));
+}
+function appendTriageActionControls(itemEl, opts) {
+    if (!itemEl || !opts) return;
+    const controls = [];
+    const makeBtn = (label, cmd, attrName, toastMsg, colorStyle) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.setAttribute(attrName, '');
+        b.dataset.cmd = cmd;
+        b.textContent = label;
+        b.title = 'Copy command: ' + cmd;
+        b.setAttribute('aria-label', toastMsg);
+        b.style.cssText = 'padding:0.12rem 0.4rem;font-size:0.65rem;font-family:monospace;border-radius:4px;cursor:pointer;border:1px solid;margin-top:0.25rem;' + colorStyle;
+        b.onclick = (e) => {
+            e.stopPropagation();
+            copyContextField(cmd, toastMsg);
+        };
+        return b;
+    };
+    if (opts.notReady) {
+        const nr = document.createElement('span');
+        nr.setAttribute('data-standalone-triage-not-ready', '');
+        nr.textContent = '[not-ready]';
+        nr.style.cssText = 'display:inline-block;padding:0.1rem 0.35rem;font-size:0.62rem;font-family:monospace;border-radius:4px;background:rgba(148,163,184,0.2);color:#cbd5e1;border:1px solid rgba(148,163,184,0.35);margin-top:0.25rem;';
+        controls.push(nr);
+    }
+    if (opts.claimCmd) {
+        controls.push(makeBtn('📋 Claim', opts.claimCmd, 'data-standalone-triage-claim-cmd', 'Claim command copied', 'background:rgba(16,185,129,0.18);color:#6ee7b7;border-color:rgba(16,185,129,0.45);'));
+    }
+    if (opts.prioCmd) {
+        controls.push(makeBtn('📋 Fix Prio', opts.prioCmd, 'data-standalone-triage-prio-cmd', 'Priority command copied', 'background:rgba(245,158,11,0.18);color:#fcd34d;border-color:rgba(245,158,11,0.45);'));
+    }
+    if (opts.cmd) {
+        controls.push(makeBtn('📋 Copy cmd', opts.cmd, opts.cmdAttr || 'data-standalone-triage-copy-cmd', opts.cmdToast || 'Command copied', 'background:rgba(16,185,129,0.18);color:#6ee7b7;border-color:rgba(16,185,129,0.45);'));
+    }
+    if (controls.length > 0) {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;flex-wrap:wrap;gap:0.3rem;align-items:center;margin-top:0.15rem;';
+        controls.forEach(c => row.appendChild(c));
+        itemEl.appendChild(row);
+    }
+}
 function renderTriageTab(tab) {
     activeTriageTab = tab || 'recommendations';
     document.querySelectorAll('.triage-tab-btn').forEach(b => {
@@ -3975,39 +4099,56 @@ function renderTriageTab(tab) {
     const list = document.getElementById('triage-list');
     if (!list) return;
     const t = DATA.triage || {};
+    const postActions = [];
     let html = '';
     if (activeTriageTab === 'recommendations') {
         const items = (t.recommendations || []).slice(0, 8);
-        html = items.length ? items.map(r => {
+        html = items.length ? items.map((r, idx) => {
             const score = (r.score != null && isFinite(r.score)) ? r.score.toFixed(2) : '-';
             const reason = (r.reasons && r.reasons.length > 0) ? r.reasons[0] : '';
-            return '<div class="triage-item" data-id="' + escapeHTML(r.id || '') + '">' +
+            const nObj = r.id ? nodeById[r.id] : null;
+            const acts = r.id ? getStandaloneIssueActions(nObj || r.id, r.status) : null;
+            const prioCmd = nObj ? getStandalonePriorityActionCommand(nObj) : '';
+            postActions.push({ idx, notReady: isStandaloneNodeNotReady(r.id, r), claimCmd: acts ? acts.claimShell : '', prioCmd });
+            return '<div class="triage-item" data-triage-idx="' + idx + '" data-id="' + escapeHTML(r.id || '') + '">' +
                 '<div class="triage-item-header"><span class="triage-item-id">' + escapeHTML(r.id || '-') + '</span><span class="triage-item-score">' + escapeHTML(score) + '</span></div>' +
                 '<div class="triage-item-title">' + escapeHTML(r.title || '') + '</div>' +
                 '<div class="triage-item-reason">' + escapeHTML(reason) + '</div></div>';
         }).join('') : '<div class="triage-item-reason">No recommendations</div>';
     } else if (activeTriageTab === 'quick_wins') {
         const items = (t.quick_wins || []).slice(0, 8);
-        html = items.length ? items.map(w => {
+        html = items.length ? items.map((w, idx) => {
             const score = (w.score != null && isFinite(w.score)) ? w.score.toFixed(2) : '-';
-            return '<div class="triage-item" data-id="' + escapeHTML(w.id || '') + '">' +
+            const nObj = w.id ? nodeById[w.id] : null;
+            const isNR = isStandaloneNodeNotReady(w.id, w);
+            const acts = w.id ? getStandaloneIssueActions(nObj || w.id, nObj ? nObj.status : '') : null;
+            const claimCmd = (!isNR && w.claimable !== false && w.actionable !== false && acts) ? acts.claimShell : '';
+            postActions.push({ idx, notReady: isNR, claimCmd });
+            return '<div class="triage-item" data-triage-idx="' + idx + '" data-id="' + escapeHTML(w.id || '') + '">' +
                 '<div class="triage-item-header"><span class="triage-item-id">⚡ ' + escapeHTML(w.id || '-') + '</span><span class="triage-item-score">' + escapeHTML(score) + '</span></div>' +
                 '<div class="triage-item-title">' + escapeHTML(w.title || '') + '</div>' +
                 '<div class="triage-item-reason">' + escapeHTML(w.reason || '') + '</div></div>';
         }).join('') : '<div class="triage-item-reason">No quick wins</div>';
     } else if (activeTriageTab === 'blockers') {
         const items = (t.blockers_to_clear || []).slice(0, 8);
-        html = items.length ? items.map(b => {
-            return '<div class="triage-item" data-id="' + escapeHTML(b.id || '') + '">' +
+        html = items.length ? items.map((b, idx) => {
+            const nObj = b.id ? nodeById[b.id] : null;
+            const isNR = isStandaloneNodeNotReady(b.id, b);
+            const acts = b.id ? getStandaloneIssueActions(nObj || b.id, nObj ? nObj.status : '') : null;
+            const claimCmd = (!isNR && b.claimable !== false && b.actionable !== false && acts) ? acts.claimShell : '';
+            postActions.push({ idx, notReady: isNR, claimCmd });
+            return '<div class="triage-item" data-triage-idx="' + idx + '" data-id="' + escapeHTML(b.id || '') + '">' +
                 '<div class="triage-item-header"><span class="triage-item-id">🔓 ' + escapeHTML(b.id || '-') + '</span><span class="triage-item-score">+' + escapeHTML(b.unblocks_count ?? 0) + '</span></div>' +
                 '<div class="triage-item-title">' + escapeHTML(b.title || '') + '</div>' +
                 '<div class="triage-item-reason">' + (b.actionable ? 'Actionable now' : 'Blocked upstream') + '</div></div>';
         }).join('') : '<div class="triage-item-reason">No blockers to clear</div>';
     } else if (activeTriageTab === 'alerts') {
         const items = (t.alerts || []).slice(0, 15);
-        html = items.length ? items.map(a => {
+        html = items.length ? items.map((a, idx) => {
             const id = a.issue_id || (Array.isArray(a.issue_ids) && a.issue_ids[0]) || '';
-            return '<div class="triage-item" data-id="' + escapeHTML(id) + '">' +
+            const cmd = getStandaloneAlertCommand(a);
+            if (cmd) postActions.push({ idx, cmd, cmdAttr: 'data-standalone-alert-copy-cmd', cmdToast: 'Alert command copied' });
+            return '<div class="triage-item" data-triage-idx="' + idx + '" data-id="' + escapeHTML(id) + '">' +
                 '<div class="triage-item-header"><span class="triage-item-id">' + escapeHTML((a.type || 'alert').toUpperCase()) + '</span><span class="triage-item-score">' + escapeHTML(a.severity || 'warning') + '</span></div>' +
                 '<div class="triage-item-title">' + escapeHTML(a.message || '') + '</div>' +
                 (id ? '<div class="triage-item-reason">Bead: ' + escapeHTML(id) + '</div>' : '') + '</div>';
@@ -4017,9 +4158,12 @@ function renderTriageTab(tab) {
             .filter(n => isActiveNodeStatus(n.status) && (Number(n.risk_score) || 0) >= 0.5)
             .sort((a, b) => ((Number(b.risk_score) || 0) - (Number(a.risk_score) || 0)) || String(a.id).localeCompare(String(b.id)))
             .slice(0, 12);
-        html = items.length ? items.map(n => {
+        html = items.length ? items.map((n, idx) => {
             const pct = Math.round((Number(n.risk_score) || 0) * 100) + '%%';
-            return '<div class="triage-item" data-id="' + escapeHTML(n.id || '') + '">' +
+            const acts = getStandaloneIssueActions(n, n.status);
+            const prioCmd = getStandalonePriorityActionCommand(n);
+            postActions.push({ idx, notReady: isStandaloneNodeNotReady(n.id, n), claimCmd: acts ? acts.claimShell : '', prioCmd });
+            return '<div class="triage-item" data-triage-idx="' + idx + '" data-id="' + escapeHTML(n.id || '') + '">' +
                 '<div class="triage-item-header"><span class="triage-item-id">⚠ ' + escapeHTML(n.id || '-') + '</span><span class="triage-item-score" style="color:#f87171">' + escapeHTML(pct) + '</span></div>' +
                 '<div class="triage-item-title">' + escapeHTML(n.title || '') + '</div>' +
                 '<div class="triage-item-reason">' + escapeHTML(n.risk_explanation || 'Elevated operational risk') + '</div></div>';
@@ -4030,12 +4174,19 @@ function renderTriageTab(tab) {
         const pCuts = Array.isArray(adv.parallel_cut?.suggestions) ? adv.parallel_cut.suggestions.slice(0, 5) : [];
         const kPaths = Array.isArray(adv.k_paths?.paths) ? adv.k_paths.paths.slice(0, 5) : [];
         const parts = [];
+        let structIdx = 0;
         if (topK.length > 0) {
             parts.push('<div class="triage-item-reason" style="font-weight:700;color:#c7d2fe;margin:0.2rem 0 0.35rem">🔓 Top-K Unlock Sequence (+' + escapeHTML(adv.top_k_set?.total_gain ?? 0) + ')</div>');
             topK.forEach((it, idx) => {
                 const unb = Array.isArray(it.unblocks) ? it.unblocks : [];
                 const hlIds = [it.id, ...unb].filter(Boolean);
-                parts.push('<div class="triage-item structural-item" data-id="' + escapeHTML(it.id || '') + '" data-path="' + escapeHTML(JSON.stringify(hlIds)) + '">' +
+                const nObj = it.id ? nodeById[it.id] : null;
+                const isNR = isStandaloneNodeNotReady(it.id, it);
+                const acts = it.id ? getStandaloneIssueActions(nObj || it.id, nObj ? nObj.status : '') : null;
+                const claimCmd = (!isNR && it.claimable !== false && it.actionable !== false && acts) ? acts.claimShell : '';
+                const myIdx = structIdx++;
+                postActions.push({ idx: myIdx, notReady: isNR, claimCmd });
+                parts.push('<div class="triage-item structural-item" data-triage-idx="' + myIdx + '" data-id="' + escapeHTML(it.id || '') + '" data-path="' + escapeHTML(JSON.stringify(hlIds)) + '">' +
                     '<div class="triage-item-header"><span class="triage-item-id">#' + (idx + 1) + ' ' + escapeHTML(it.id || '-') + '</span><span class="triage-item-score">+' + escapeHTML(it.marginal_gain ?? 0) + '</span></div>' +
                     '<div class="triage-item-title">' + escapeHTML(it.title || '') + '</div>' +
                     (unb.length ? '<div class="triage-item-reason">Unblocks: ' + escapeHTML(unb.slice(0, 4).join(', ')) + (unb.length > 4 ? (' +' + (unb.length - 4)) : '') + '</div>' : '') + '</div>');
@@ -4044,7 +4195,13 @@ function renderTriageTab(tab) {
         if (pCuts.length > 0) {
             parts.push('<div class="triage-item-reason" style="font-weight:700;color:#a7f3d0;margin:0.5rem 0 0.35rem">⚡ Parallelism Unlockers</div>');
             pCuts.forEach(pc => {
-                parts.push('<div class="triage-item" data-id="' + escapeHTML(pc.id || '') + '">' +
+                const nObj = pc.id ? nodeById[pc.id] : null;
+                const isNR = isStandaloneNodeNotReady(pc.id, pc);
+                const acts = pc.id ? getStandaloneIssueActions(nObj || pc.id, nObj ? nObj.status : '') : null;
+                const claimCmd = (!isNR && pc.claimable !== false && pc.actionable !== false && acts) ? acts.claimShell : '';
+                const myIdx = structIdx++;
+                postActions.push({ idx: myIdx, notReady: isNR, claimCmd });
+                parts.push('<div class="triage-item" data-triage-idx="' + myIdx + '" data-id="' + escapeHTML(pc.id || '') + '">' +
                     '<div class="triage-item-header"><span class="triage-item-id">' + escapeHTML(pc.id || '-') + '</span><span class="triage-item-score">Δ‖ +' + escapeHTML(pc.parallel_gain ?? 0) + '</span></div>' +
                     '<div class="triage-item-title">' + escapeHTML(pc.title || '') + '</div></div>');
             });
@@ -4059,8 +4216,24 @@ function renderTriageTab(tab) {
             });
         }
         html = parts.length ? parts.join('') : '<div class="triage-item-reason">No structural unlock insights available</div>';
+    } else if (activeTriageTab === 'hygiene') {
+        const items = Array.isArray(DATA.suggestions) ? DATA.suggestions.slice(0, 15) : [];
+        html = items.length ? items.map((s, idx) => {
+            const pct = (s.confidence != null && isFinite(s.confidence)) ? (Math.round(Number(s.confidence) * 100) + '%%') : '';
+            const cmd = getStandaloneSuggestionCommand(s);
+            if (cmd) postActions.push({ idx, cmd, cmdAttr: 'data-standalone-hygiene-copy-cmd', cmdToast: 'Hygiene command copied' });
+            const beadPair = s.related_bead ? (s.target_bead + ' ↔ ' + s.related_bead) : (s.target_bead || '');
+            return '<div class="triage-item" data-triage-idx="' + idx + '" data-id="' + escapeHTML(s.target_bead || '') + '">' +
+                '<div class="triage-item-header"><span class="triage-item-id">💡 ' + escapeHTML(s.type || 'suggestion') + '</span><span class="triage-item-score">' + escapeHTML(pct) + '</span></div>' +
+                '<div class="triage-item-title">' + escapeHTML(s.summary || '') + '</div>' +
+                (beadPair ? '<div class="triage-item-reason">' + escapeHTML(beadPair) + (s.reason ? (' · ' + escapeHTML(s.reason)) : '') + '</div>' : '') + '</div>';
+        }).join('') : '<div class="triage-item-reason">No hygiene suggestions</div>';
     }
     list.innerHTML = html;
+    postActions.forEach(pa => {
+        const el = list.querySelector('.triage-item[data-triage-idx="' + pa.idx + '"]');
+        if (el) appendTriageActionControls(el, pa);
+    });
     list.querySelectorAll('.triage-item').forEach(item => {
         item.onclick = () => {
             const rawPath = item.dataset.path;
@@ -4108,16 +4281,71 @@ document.getElementById('btn-triage').onclick = () => {
         const highRiskCount = DATA.nodes.filter(n => isActiveNodeStatus(n.status) && (Number(n.risk_score) || 0) >= 0.5).length;
         const highRiskTabBtn = document.querySelector('.triage-tab-btn[data-tab="high_risk"]');
         if (highRiskTabBtn) highRiskTabBtn.textContent = highRiskCount > 0 ? ('High Risk (' + highRiskCount + ')') : 'High Risk';
+        const hygieneCount = Array.isArray(DATA.suggestions) ? DATA.suggestions.length : 0;
+        const hygieneTabBtn = document.querySelector('.triage-tab-btn[data-tab="hygiene"]');
+        if (hygieneTabBtn) hygieneTabBtn.textContent = hygieneCount > 0 ? ('Hygiene (' + hygieneCount + ')') : 'Hygiene';
         const crBox = document.getElementById('triage-cross-repo-summary');
         const crf = DATA.triage?.project_health?.cross_repo_flow;
         if (crBox && crf && Number(crf.total_cross_repo_deps) > 0) {
+            crBox.textContent = '';
+            const hdr = document.createElement('div');
             const bRepos = Array.isArray(crf.bottleneck_repos) ? crf.bottleneck_repos.slice(0, 3) : [];
-            const bnPart = bRepos.length ? (' · Bottlenecks: ' + bRepos.map(r => '<strong>' + escapeHTML(r) + '</strong>').join(', ')) : '';
-            crBox.innerHTML = '🔀 <strong>' + escapeHTML(crf.total_cross_repo_deps) + '</strong> cross-repo edge' + (crf.total_cross_repo_deps === 1 ? '' : 's') + bnPart;
+            hdr.textContent = '🔀 ' + crf.total_cross_repo_deps + ' cross-repo edge' + (crf.total_cross_repo_deps === 1 ? '' : 's') + (bRepos.length ? (' · Bottlenecks: ' + bRepos.join(', ')) : '');
+            crBox.appendChild(hdr);
+            const hbs = Array.isArray(crf.top_handoff_blockers) ? crf.top_handoff_blockers.slice(0, 3) : [];
+            if (hbs.length > 0) {
+                const wrap = document.createElement('div');
+                wrap.style.cssText = 'display:flex;flex-wrap:wrap;gap:0.3rem;margin-top:0.35rem;';
+                hbs.forEach(hb => {
+                    const chip = document.createElement('span');
+                    chip.style.cssText = 'display:inline-flex;align-items:center;gap:0.25rem;padding:0.12rem 0.35rem;border-radius:4px;background:rgba(15,23,42,0.55);border:1px solid rgba(129,140,248,0.35);';
+                    const jumpBtn = document.createElement('button');
+                    jumpBtn.type = 'button';
+                    jumpBtn.textContent = hb.issue_id + ' (' + hb.source_repo + '→' + (hb.blocked_repos || []).join(',') + ')';
+                    jumpBtn.style.cssText = 'background:none;border:none;color:#e0e7ff;font-family:monospace;font-size:0.65rem;cursor:pointer;padding:0;';
+                    jumpBtn.onclick = () => focusVisibleGraphNode(hb.issue_id);
+                    chip.appendChild(jumpBtn);
+                    const isNR = isStandaloneNodeNotReady(hb.issue_id, hb);
+                    if (isNR) {
+                        const nr = document.createElement('span');
+                        nr.setAttribute('data-standalone-cross-repo-not-ready', '');
+                        nr.textContent = '[not-ready]';
+                        nr.style.cssText = 'font-size:0.6rem;font-family:monospace;color:#cbd5e1;';
+                        chip.appendChild(nr);
+                    }
+                    const nObj = nodeById[hb.issue_id] || null;
+                    const nodeAllowsClaim = !nObj || (isActiveNodeStatus(nObj.status) && nObj.is_claimable !== false && nObj.is_actionable !== false);
+                    const acts = getStandaloneIssueActions(nObj || hb.issue_id, nObj ? nObj.status : '');
+                    let claimShell = (!isNR && hb.claimable !== false && nodeAllowsClaim && acts) ? acts.claimShell : '';
+                    if (!claimShell && !isNR && hb.claimable === true && nodeAllowsClaim && !isStandaloneMutationBlocked() && hb.actions && hb.actions.claim && typeof hb.actions.claim.shell === 'string' && hb.actions.claim.shell.trim()) {
+                        const rawC = hb.actions.claim.shell.trim();
+                        const isWs = DATA.source_kind === 'workspace';
+                        if (!isWs || Boolean(hb.actions.claim.working_directory && String(hb.actions.claim.working_directory).trim()) || /^cd\s+--\s+/.test(rawC)) {
+                            claimShell = rawC;
+                        }
+                    }
+                    if (claimShell) {
+                        const cb = document.createElement('button');
+                        cb.type = 'button';
+                        cb.setAttribute('data-standalone-cross-repo-claim-cmd', '');
+                        cb.dataset.cmd = claimShell;
+                        cb.textContent = '📋 Claim';
+                        cb.title = 'Copy command: ' + claimShell;
+                        cb.style.cssText = 'padding:0.08rem 0.3rem;font-size:0.62rem;font-family:monospace;border-radius:3px;cursor:pointer;background:rgba(16,185,129,0.22);color:#6ee7b7;border:1px solid rgba(16,185,129,0.45);';
+                        cb.onclick = (e) => {
+                            e.stopPropagation();
+                            copyContextField(claimShell, 'Claim command copied');
+                        };
+                        chip.appendChild(cb);
+                    }
+                    wrap.appendChild(chip);
+                });
+                crBox.appendChild(wrap);
+            }
             crBox.style.display = 'block';
         } else if (crBox) {
             crBox.style.display = 'none';
-            crBox.innerHTML = '';
+            crBox.textContent = '';
         }
         renderTriageTab(activeTriageTab);
     }

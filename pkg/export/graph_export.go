@@ -29,7 +29,8 @@ type GraphExportConfig struct {
 	DataHash           string                // Hash of input data for provenance
 	Readiness          *model.ReadinessIndex // Optional full-source readiness index (falls back to issues when nil)
 	ReferenceNow       time.Time             // Optional reference instant for deterministic readiness/actionable flags
-	SuppressActionable bool                  // Omit per-node actionable readiness flags when source authority is provisional
+	SuppressActionable bool                  // Omit per-node actionable/claimable readiness flags when source authority is provisional
+	Historical         bool                  // True for historical --as-of snapshots (suppresses live actions and claimability)
 }
 
 // GraphExportResult contains the exported graph and metadata.
@@ -59,19 +60,23 @@ type AdjacencyGraph struct {
 
 // AdjacencyNode represents a node in the adjacency graph.
 type AdjacencyNode struct {
-	ID             string   `json:"id"`
-	Title          string   `json:"title"`
-	Status         string   `json:"status"`
-	Priority       int      `json:"priority"`
-	Labels         []string `json:"labels,omitempty"`
-	SourceRepo     string   `json:"source_repo,omitempty"`
-	PageRank       float64  `json:"pagerank,omitempty"`
-	Betweenness    float64  `json:"betweenness,omitempty"`
-	CriticalPath   float64  `json:"critical_path,omitempty"`
-	Slack          *float64 `json:"slack,omitempty"`
-	CoreNumber     int      `json:"kcore,omitempty"`
-	IsArticulation bool     `json:"is_articulation,omitempty"`
-	Actionable     *bool    `json:"actionable,omitempty"`
+	ID             string              `json:"id"`
+	Title          string              `json:"title"`
+	Status         string              `json:"status"`
+	Priority       int                 `json:"priority"`
+	Labels         []string            `json:"labels,omitempty"`
+	SourceRepo     string              `json:"source_repo,omitempty"`
+	PageRank       float64             `json:"pagerank,omitempty"`
+	Betweenness    float64             `json:"betweenness,omitempty"`
+	CriticalPath   float64             `json:"critical_path,omitempty"`
+	Slack          *float64            `json:"slack,omitempty"`
+	CoreNumber     int                 `json:"kcore,omitempty"`
+	IsArticulation bool                `json:"is_articulation,omitempty"`
+	InCycle        bool                `json:"in_cycle,omitempty"`
+	Actionable     *bool               `json:"actionable,omitempty"`
+	Claimable      *bool               `json:"claimable,omitempty"`
+	NotReady       bool                `json:"not_ready,omitempty"`
+	Actions        *model.IssueActions `json:"actions,omitempty"`
 }
 
 // AdjacencyEdge represents an edge in the adjacency graph.
@@ -169,7 +174,7 @@ func ExportGraph(issues []model.Issue, stats *analysis.GraphStats, config GraphE
 		if refNow.IsZero() {
 			refNow = time.Now()
 		}
-		adjacency := generateAdjacency(filteredIssues, issueIDs, stats, readiness, refNow, config.SuppressActionable)
+		adjacency := generateAdjacency(filteredIssues, issueIDs, stats, readiness, refNow, config.SuppressActionable, config.Historical)
 		result.Adjacency = adjacency
 		result.Explanation = GraphExplanation{
 			What:      "Dependency graph as JSON adjacency list",
@@ -444,17 +449,26 @@ func generateMermaid(issues []model.Issue, issueIDs map[string]bool) string {
 
 // generateAdjacency creates a JSON adjacency list representation enriched with
 // active-subgraph structural metrics and readiness state.
-func generateAdjacency(issues []model.Issue, issueIDs map[string]bool, stats *analysis.GraphStats, readiness *model.ReadinessIndex, refNow time.Time, suppressActionable bool) *AdjacencyGraph {
+func generateAdjacency(issues []model.Issue, issueIDs map[string]bool, stats *analysis.GraphStats, readiness *model.ReadinessIndex, refNow time.Time, suppressActionable bool, historical bool) *AdjacencyGraph {
 	var pageRank, betweenness, criticalPath, slack map[string]float64
 	var coreNumber map[string]int
 	var artSet map[string]bool
+	var cycleSet map[string]bool
 	hasCycles := false
 	if stats != nil {
 		pageRank = stats.PageRank()
 		betweenness = stats.ActiveBetweenness()
 		criticalPath = stats.ActiveCriticalPathScore()
-		hasCycles = len(stats.Cycles()) > 0
-		if !hasCycles {
+		cycles := stats.Cycles()
+		hasCycles = len(cycles) > 0
+		if hasCycles {
+			cycleSet = make(map[string]bool)
+			for _, cyc := range cycles {
+				for _, id := range cyc {
+					cycleSet[id] = true
+				}
+			}
+		} else {
 			slack = stats.ActiveSlack()
 		}
 		coreNumber = stats.ActiveCoreNumber()
@@ -465,6 +479,7 @@ func generateAdjacency(issues []model.Issue, issueIDs map[string]bool, stats *an
 			}
 		}
 	}
+	effectiveSuppress := suppressActionable || historical
 
 	// Sort issues for deterministic output
 	sortedIssues := make([]model.Issue, len(issues))
@@ -515,10 +530,30 @@ func generateAdjacency(issues []model.Issue, issueIDs map[string]bool, stats *an
 			if artSet != nil && artSet[i.ID] {
 				node.IsArticulation = true
 			}
+			if cycleSet != nil && cycleSet[i.ID] {
+				node.InCycle = true
+			}
 		}
-		if readiness != nil && !suppressActionable {
-			act := readiness.Ready(i.ID, refNow)
-			node.Actionable = &act
+		if readiness != nil {
+			if active && !i.IsTemplate && !i.Pinned && i.Status != model.StatusPinned && !i.Ephemeral && readiness.IsNotReady(i.ID) {
+				node.NotReady = true
+			}
+			if !effectiveSuppress {
+				act := readiness.Ready(i.ID, refNow)
+				node.Actionable = &act
+				claimable := active && readiness.Claimable(i.ID, refNow)
+				node.Claimable = &claimable
+			}
+		}
+		if !historical && i.Origin != nil {
+			claimAllowed := !effectiveSuppress && node.Claimable != nil && *node.Claimable
+			acts := i.Actions(claimAllowed)
+			if effectiveSuppress {
+				acts.Claim = nil
+			}
+			if acts.Claim != nil || acts.Show != nil {
+				node.Actions = &acts
+			}
 		}
 		nodes = append(nodes, node)
 	}

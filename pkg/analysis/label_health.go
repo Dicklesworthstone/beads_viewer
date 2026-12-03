@@ -3598,7 +3598,7 @@ func ComputeCrossRepoFlow(issues []model.Issue, candidateIDs map[string]bool) *C
 	totalCross := 0
 
 	for _, blocked := range issueMap {
-		if isClosedLikeStatus(blocked.Status) {
+		if isClosedLikeStatus(blocked.Status) || isWithheldIssue(&blocked) {
 			continue
 		}
 		toRepo := normalizeCrossRepoKey(blocked.SourceRepo)
@@ -3610,7 +3610,7 @@ func ComputeCrossRepoFlow(issues []model.Issue, candidateIDs map[string]bool) *C
 				continue
 			}
 			blocker, ok := issueMap[dep.DependsOnID]
-			if !ok || isClosedLikeStatus(blocker.Status) {
+			if !ok || isClosedLikeStatus(blocker.Status) || isWithheldIssue(&blocker) {
 				continue
 			}
 			fromRepo := normalizeCrossRepoKey(blocker.SourceRepo)

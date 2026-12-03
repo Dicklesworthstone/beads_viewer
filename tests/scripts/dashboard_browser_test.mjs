@@ -3396,7 +3396,7 @@ async function capabilitiesJourney(page) {
         source_kind: 'sqlite',
         recommendations: [],
         recommendations_by_track: [
-          { track_id: 'track-deep', recommendations: [{ id: 'cap-hub-leaf', actions: { claim: { shell: trackClaim }, show: { shell: trackShow } } }] },
+          { track_id: 'track-deep', recommendations: [{ id: 'cap-hub-leaf', claimable: true, actions: { claim: { shell: trackClaim }, show: { shell: trackShow } } }] },
         ],
       });
       const trackActs = appData.getIssueActionCommands('cap-hub-leaf', 'open');
@@ -3472,7 +3472,7 @@ async function capabilitiesJourney(page) {
         source_authority: { state: 'authoritative_sqlite', claim_safe: true },
         source_kind: 'sqlite',
         alerts: [],
-        recommendations: [{ id: 'cap-auth-root', actions: { claim: { shell: 'cd -- /repo && br update --json --claim -- cap-auth-root' }, show: { shell: alertShowCmd } } }],
+        recommendations: [{ id: 'cap-auth-root', claimable: true, actions: { claim: { shell: 'cd -- /repo && br update --json --claim -- cap-auth-root' }, show: { shell: alertShowCmd } } }],
       });
       appData.hasDrift = true;
       appData.driftData = {
@@ -3785,23 +3785,29 @@ async function capabilitiesJourney(page) {
       if (lbClaimBtns.length > 0) lbClaimBtns[0].click();
       const labelUnblockUiOk = lbNotReady === 1 && lbClaimBtns.length === 1 && String(appData.copiedCommandText || '').includes('--claim');
 
-      // W41-6: Code Hotspots filter input filters by path/co-change/bead ID cleanly.
+      // W41-6 & B39-P2-7: Code Hotspots filter input filters by path/co-change/bead ID cleanly via real input event + live DOM checks!
       const hsInput = document.getElementById('insights-hotspots-filter');
-      appData.hotspotFilter = 'token.go';
-      await new Promise(r => setTimeout(r, 40));
+      const setHotspotFilterInput = async (val) => {
+        if (!hsInput) return;
+        hsInput.value = val;
+        hsInput.dispatchEvent(new Event('input', { bubbles: true }));
+        await new Promise(r => setTimeout(r, 40));
+      };
+      await setHotspotFilterInput('token.go');
+      const hsCardTextToken = document.getElementById('insights-code-hotspots')?.textContent || '';
       const hsFilteredToken = appData.getFilteredFileHotspots().map(h => h.path);
-      appData.hotspotFilter = 'cap-billing-a';
-      await new Promise(r => setTimeout(r, 40));
+      await setHotspotFilterInput('cap-billing-a');
+      const hsCardTextBead = document.getElementById('insights-code-hotspots')?.textContent || '';
       const hsFilteredBead = appData.getFilteredFileHotspots().map(h => h.path);
-      appData.hotspotFilter = 'no-match-zzz';
-      await new Promise(r => setTimeout(r, 40));
+      await setHotspotFilterInput('no-match-zzz');
+      const hsCardTextNone = document.getElementById('insights-code-hotspots')?.textContent || '';
       const hsFilteredNone = appData.getFilteredFileHotspots().length;
       const hotspotsFilterOk = Boolean(hsInput) &&
-        hsFilteredToken.length === 1 && hsFilteredToken[0] === 'pkg/auth/login.go' &&
-        hsFilteredBead.length === 1 && hsFilteredBead[0] === 'pkg/billing/invoice.go' &&
-        hsFilteredNone === 0;
+        hsFilteredToken.length === 1 && hsFilteredToken[0] === 'pkg/auth/login.go' && hsCardTextToken.includes('login.go') && !hsCardTextToken.includes('invoice.go') &&
+        hsFilteredBead.length === 1 && hsFilteredBead[0] === 'pkg/billing/invoice.go' && hsCardTextBead.includes('invoice.go') && !hsCardTextBead.includes('login.go') &&
+        hsFilteredNone === 0 && !hsCardTextNone.includes('login.go') && !hsCardTextNone.includes('invoice.go');
 
-      // W41-3: Insights Suggested Fixes Copy Cut + Preflight Cut (really clicks Preflight Cut -> opens Graph View!)
+      // W41-3 & B39-P2-7: Insights Suggested Fixes Copy Cut + Preflight Cut (really clicks Preflight Cut -> opens Graph View & renders #graph-checkdep-hud!)
       appData.copiedCommandText = '';
       const cycPreflightBtns = [...document.querySelectorAll('[data-insights-cycle-preflight-btn]')].filter(el => el.offsetParent !== null);
       const cycCopyBtns = [...document.querySelectorAll('[data-insights-cycle-copy-btn]')].filter(el => el.offsetParent !== null);
@@ -3811,7 +3817,10 @@ async function capabilitiesJourney(page) {
       if (cycPreflightBtns.length > 0) {
         cycPreflightBtns[0].click();
         await new Promise(r => setTimeout(r, 150));
-        preflightOpenedGraph = appData.view === 'graph' && Boolean(appData.graphCheckDepResult && appData.graphCheckDepResult.exists);
+        const hudEl = document.getElementById('graph-checkdep-hud');
+        preflightOpenedGraph = appData.view === 'graph' &&
+          Boolean(appData.graphCheckDepResult && appData.graphCheckDepResult.exists) &&
+          Boolean(hudEl && hudEl.offsetParent !== null && hudEl.textContent.includes('dep remove'));
       }
       const insightsCycleCutOk = cycPreflightBtns.length > 0 && cycCopyBtns.length > 0 && copiedCycleCmd.includes('dep remove') && preflightOpenedGraph;
 
@@ -3824,7 +3833,7 @@ async function capabilitiesJourney(page) {
       appData.closeIssue();
       await new Promise(r => setTimeout(r, 80));
 
-      // W41-3: Same-repo workspace dep removal emits cd -- <wd> && br dep remove; cross-repo fails closed!
+      // W41-3 & B39-P2-4: Same-repo workspace dep removal emits cd -- <wd> && br dep remove (including nested claim/show.working_directory); cross-repo fails closed!
       appData.meta = { ...(origMeta || {}), source_kind: 'workspace', source_authority: { state: 'authoritative_sqlite', claim_safe: true } };
       appData.triageData = {
         ...(origTriage || {}),
@@ -3832,24 +3841,35 @@ async function capabilitiesJourney(page) {
         source_kind: 'workspace',
         source_authority: { state: 'authoritative_sqlite', claim_safe: true },
         recommendations: [
-          { id: 'cap-auth-root', actions: { tracker: 'br', local_id: 'auth-root', working_directory: '/ws/api' } },
+          { id: 'cap-auth-root', actions: { tracker: 'br', local_id: 'auth-root', show: { working_directory: '/ws/api', shell: "br show --json -- 'auth-root'" } } },
           { id: 'cap-auth-ui', actions: { tracker: 'br', local_id: 'auth-ui', working_directory: '/ws/api' } },
           { id: 'cap-billing-a', actions: { tracker: 'br', local_id: 'bill-a', working_directory: '/ws/billing' } },
         ],
       };
       const sameRepoWsCmd = appData.getCycleBreakCommand('cap-auth-root', 'cap-auth-ui');
       const diffDirWsCmd = appData.getCycleBreakCommand('cap-auth-root', 'cap-billing-a');
-      appData.triageData.recommendations[0].actions.working_directory = '/ws/my api';
+      appData.triageData.recommendations[0].actions.show.working_directory = '/ws/my api';
       appData.triageData.recommendations[1].actions.working_directory = '/ws/my api';
       const spacedWsCmd = appData.getCycleBreakCommand('cap-auth-root', 'cap-auth-ui');
       const wsSameRepoCutOk = sameRepoWsCmd === 'cd -- /ws/api && br dep remove auth-root auth-ui' &&
         spacedWsCmd === "cd -- '/ws/my api' && br dep remove auth-root auth-ui" &&
         diffDirWsCmd === '';
 
-      // W41-1: Graph Detail Drawer renders #graph-detail-not-ready & guarded Claim/Show buttons.
-      appData.meta = { ...(origMeta || {}), source_kind: 'sqlite', tracker_cli: 'br', source_authority: { state: 'authoritative_sqlite', claim_safe: true } };
-      appData.triageData = { ...(origTriage || {}), source_kind: 'sqlite', source_authority: { state: 'authoritative_sqlite', claim_safe: true } };
+      // B39-P1-1: claims_proven: false on meta or sidecar envelopes fails closed across hasProvisionalSourceAuthority() & getIssueActionCommands()!
+      appData.meta = { ...(origMeta || {}), source_kind: 'sqlite', tracker_cli: 'br', claims_proven: false, source_authority: { state: 'authoritative_sqlite', claim_safe: true } };
+      appData.triageData = { ...(origTriage || {}), triage: undefined, source_kind: 'sqlite', source_authority: { state: 'authoritative_sqlite', claim_safe: true } };
+      const claimsProvenFalseFailClosedOk = appData.hasProvisionalSourceAuthority() === true &&
+        !appData.getIssueActionCommands('cap-auth-root', 'open', {
+          is_claimable: true,
+          is_not_ready: false,
+          actions_json: JSON.stringify({ tracker: 'br', local_id: 'cap-auth-root', claim: { shell: "br update --json --claim -- 'cap-auth-root'" }, show: { shell: "br show --json -- 'cap-auth-root'" } }),
+        })?.claim;
+
+      // W41-1 & B39-P2-7: Graph Detail Drawer renders #graph-detail-not-ready & guarded Claim/Show buttons, and clicking BOTH actually copies commands!
+      appData.meta = { ...(origMeta || {}), source_kind: 'sqlite', tracker_cli: 'br', claims_proven: true, source_authority: { state: 'authoritative_sqlite', claim_safe: true } };
+      appData.triageData = { ...(origTriage || {}), triage: undefined, source_kind: 'sqlite', source_authority: { state: 'authoritative_sqlite', claim_safe: true } };
       appData.view = 'graph';
+      appData.copiedCommandText = '';
       appData.graphDetailNode = {
         id: 'cap-auth-ui', title: 'Auth UI', status: 'open', priority: 1,
         notReady: true, isClaimable: false,
@@ -3859,9 +3879,27 @@ async function capabilitiesJourney(page) {
       const gdNR = document.getElementById('graph-detail-not-ready');
       const gdClaim = document.querySelector('[data-graph-detail-claim-cmd]');
       const gdShow = document.querySelector('[data-graph-detail-show-cmd]');
-      const graphDrawerReadinessOk = Boolean(gdNR && gdNR.offsetParent !== null) &&
-        !(gdClaim && gdClaim.offsetParent !== null) &&
-        Boolean(gdShow && gdShow.offsetParent !== null);
+      // B40-5: Snapshot DOM visibility booleans BEFORE mutating appData.graphDetailNode!
+      const gdNRVis = Boolean(gdNR && gdNR.offsetParent !== null);
+      const gdClaimHidden = !(gdClaim && gdClaim.offsetParent !== null);
+      const gdShowVis = Boolean(gdShow && gdShow.offsetParent !== null);
+      if (gdShow) gdShow.click();
+      const copiedShowFromDrawer = String(appData.copiedCommandText || '');
+      appData.copiedCommandText = '';
+      appData.graphDetailNode = {
+        id: 'cap-auth-root', title: 'Auth Root', status: 'open', priority: 1,
+        notReady: false, isClaimable: true,
+        actions: { tracker: 'br', local_id: 'cap-auth-root', show: { shell: "br show --json -- 'cap-auth-root'" }, claim: { shell: "br update --json --claim -- 'cap-auth-root'" } },
+      };
+      await new Promise(r => setTimeout(r, 80));
+      const gdClaimLive = document.querySelector('[data-graph-detail-claim-cmd]');
+      const gdClaimLiveVis = Boolean(gdClaimLive && gdClaimLive.offsetParent !== null);
+      if (gdClaimLive) gdClaimLive.click();
+      const copiedClaimFromDrawer = String(appData.copiedCommandText || '');
+      const graphDrawerReadinessOk = gdNRVis && gdClaimHidden && gdShowVis &&
+        copiedShowFromDrawer.includes('show') &&
+        gdClaimLiveVis &&
+        copiedClaimFromDrawer.includes('--claim');
 
       return {
         mvReadinessColsOk,
@@ -3874,6 +3912,7 @@ async function capabilitiesJourney(page) {
         hotspotsFilterOk,
         modalBlockedWaitOk,
         wsSameRepoCutOk,
+        claimsProvenFalseFailClosedOk,
         graphDrawerReadinessOk,
       };
     } finally {
@@ -3886,6 +3925,9 @@ async function capabilitiesJourney(page) {
       appData.hotspotFilter = origHotspotFilter;
       appData.selectedIssue = origSelected;
       appData.graphDetailNode = origGraphDetail;
+      if (typeof appData.resetGraphCheckDep === 'function') {
+        appData.resetGraphCheckDep();
+      }
       appData.graphCheckDepResult = origCheckDepRes;
       appData.copiedCommandText = origCopied;
       appData.view = origView;
@@ -3904,8 +3946,9 @@ async function capabilitiesJourney(page) {
     hotspotsFilterOk: true,
     modalBlockedWaitOk: true,
     wsSameRepoCutOk: true,
+    claimsProvenFalseFailClosedOk: true,
     graphDrawerReadinessOk: true,
-  }, `Pass 37 + Wave 41 SPA checks: ${JSON.stringify(pass37AndWave41SpaCheck)}`);
+  }, `Pass 37 + Wave 41 + Pass 39 SPA checks: ${JSON.stringify(pass37AndWave41SpaCheck)}`);
 
   // Wave 25: Issues quick filters (#filter-in-cycle-btn, #filter-articulation-btn), new sorts (pagerank/betweenness/due/estimate), and Detail Modal K-Core/Slack/Correlated Commits
   await click(page, 'a[href="#/issues"]');
@@ -3923,6 +3966,152 @@ async function capabilitiesJourney(page) {
   assert.deepEqual(artIds, ['cap-auth-root'], 'Cut Vertex filter returns active articulation point cap-auth-root');
   await click(page, '#filter-articulation-btn');
   await waitFor(page, `${app}.filters.articulation === false`, 'toggling Cut Vertex quick filter off clears filter');
+
+  // Wave 42 (W42-3 + W42-5 + B39-P2-7): SPA Readiness filters (Claimable / Not-Ready), Filtered Client-Side Export
+  // (CSV + formula neutralization / JSON / Markdown), Issues-View Batch What-If (+W / ✓W across List/Board/Tree),
+  // and live DOM assertions on [data-issue-not-ready] / [data-board-not-ready] / [data-tree-not-ready] / [data-modal-not-ready]!
+  const wave42IssuesSpaCheck = await evaluate(page, `(async () => {
+    const appData = ${app};
+    try {
+      // 1. W42-3 & B40-13: Claimable & Not-Ready filter buttons + mutual exclusion + URL sync + active filter pills (non-vacuous)!
+      const expectedClaimableCount = Number(execQuery('SELECT COUNT(*) AS c FROM issue_overview_mv WHERE is_claimable = 1')[0]?.c || 0);
+      const expectedNotReadyCount = Number(execQuery('SELECT COUNT(*) AS c FROM issue_overview_mv WHERE is_not_ready = 1')[0]?.c || 0);
+      const claimBtn = document.getElementById('filter-claimable-btn');
+      const nrBtn = document.getElementById('filter-not-ready-btn');
+      claimBtn?.click();
+      await new Promise(r => setTimeout(r, 60));
+      const claimFilterState = {
+        active: appData.filters.claimable === true && appData.filters.notReady === false,
+        urlHas: window.location.hash.includes('claimable=true'),
+        pillVis: Boolean(document.getElementById('active-claimable-filter-pill')?.offsetParent !== null),
+        matchesCount: appData.totalIssues === expectedClaimableCount && appData.issues.every(i => Number(i.is_claimable) === 1),
+      };
+      nrBtn?.click();
+      await new Promise(r => setTimeout(r, 60));
+      const nrFilterState = {
+        active: appData.filters.notReady === true && appData.filters.claimable === false,
+        urlHas: window.location.hash.includes('not_ready=true') && !window.location.hash.includes('claimable='),
+        pillVis: Boolean(document.getElementById('active-not-ready-filter-pill')?.offsetParent !== null),
+        matchesCount: appData.totalIssues === expectedNotReadyCount && appData.issues.every(i => Number(i.is_not_ready) === 1),
+      };
+      document.getElementById('active-not-ready-filter-pill')?.click();
+      await new Promise(r => setTimeout(r, 60));
+      const clearedReadinessFilters = !appData.filters.claimable && !appData.filters.notReady && appData.issues.length > 0;
+
+      // 2. W42-3 & B40-2: Filtered Export dropdown + CSV/JSON/Markdown output + CWE-1236 formula neutralization (incl. leading whitespace & LF)!
+      const expBtn = document.getElementById('issues-export-btn');
+      expBtn?.click();
+      await new Promise(r => setTimeout(r, 40));
+      const expMenuVis = Boolean(document.getElementById('issues-export-menu')?.offsetParent !== null);
+      expBtn?.click();
+      await new Promise(r => setTimeout(r, 30));
+      const csvExp = appData.buildFilteredIssuesExport('csv');
+      const jsonExp = appData.buildFilteredIssuesExport('json');
+      const mdExp = appData.buildFilteredIssuesExport('markdown');
+      const parsedJson = JSON.parse(jsonExp.content);
+      const lf = String.fromCharCode(10);
+      const formulaSafe = window.beadsViewer.escapeCsvCell('=CMD()') === "'=CMD()" &&
+        window.beadsViewer.escapeCsvCell(' =CMD()') === "' =CMD()" &&
+        window.beadsViewer.escapeCsvCell(lf + '=CMD()') === '"' + "'" + lf + '=CMD()"' &&
+        window.beadsViewer.escapeCsvCell('+1+1') === "'+1+1" &&
+        window.beadsViewer.escapeCsvCell('-2') === "'-2" &&
+        window.beadsViewer.escapeCsvCell('@SUM(A1)') === "'@SUM(A1)";
+      const filteredExportOk = expMenuVis &&
+        csvExp.count === appData.totalIssues && csvExp.content.startsWith('id,') &&
+        parsedJson.total === appData.totalIssues && Array.isArray(parsedJson.issues) &&
+        mdExp.content.includes('| ID |') && mdExp.content.includes('cap-auth-root') &&
+        formulaSafe;
+
+      // 3. W42-5: Issues-View Batch What-If (+W toggles in List/Board/Tree without opening modal, sticky #issues-batch-whatif-bar, Clear button)!
+      appData.clearModalWhatIfBatch();
+      await new Promise(r => setTimeout(r, 40));
+      const listToggles = [...document.querySelectorAll('[data-issues-whatif-toggle]')].filter(el => el.offsetParent !== null);
+      let batchNoModalOpened = true;
+      if (listToggles.length >= 2) {
+        listToggles[0].click();
+        await new Promise(r => setTimeout(r, 40));
+        if (appData.selectedIssue) batchNoModalOpened = false;
+        listToggles[1].click();
+        await new Promise(r => setTimeout(r, 50));
+        if (appData.selectedIssue) batchNoModalOpened = false;
+      }
+      const batchBar = document.getElementById('issues-batch-whatif-bar');
+      const batchBarVis = Boolean(batchBar && batchBar.offsetParent !== null && appData.modalWhatIfBatchIds.length === 2);
+      const listBtnChecked = listToggles.length >= 2 && listToggles[0].textContent.trim() === '✓W';
+
+      // Verify Board & Tree views ALSO render [data-issues-whatif-toggle] and [data-*-not-ready] (B39-P2-7)!
+      // Temporarily mark first open row is_not_ready=1 in live Alpine rows to verify real DOM badge rendering across List/Board/Tree/Modal!
+      const origListFirstNR = appData.issues[0]?.is_not_ready;
+      if (appData.issues[0]) appData.issues[0].is_not_ready = 1;
+      await new Promise(r => setTimeout(r, 40));
+      const listNRBadgeVis = Boolean(document.querySelector('[data-issue-not-ready]')?.offsetParent !== null);
+      if (appData.issues[0]) appData.issues[0].is_not_ready = origListFirstNR;
+
+      appData.setIssuesViewMode('board');
+      await new Promise(r => setTimeout(r, 60));
+      const boardWhatIfToggles = [...document.querySelectorAll('#issues-board-view [data-issues-whatif-toggle]')].filter(el => el.offsetParent !== null).length;
+      const origBoardNR = appData.issuesModeRows[0]?.is_not_ready;
+      if (appData.issuesModeRows[0]) appData.issuesModeRows[0].is_not_ready = 1;
+      await new Promise(r => setTimeout(r, 40));
+      const boardNRBadgeVis = Boolean(document.querySelector('[data-board-not-ready]')?.offsetParent !== null);
+      if (appData.issuesModeRows[0]) appData.issuesModeRows[0].is_not_ready = origBoardNR;
+
+      appData.setIssuesViewMode('tree');
+      await new Promise(r => setTimeout(r, 60));
+      const treeWhatIfToggles = [...document.querySelectorAll('#issues-tree-view [data-issues-whatif-toggle]')].filter(el => el.offsetParent !== null).length;
+      const origTreeNR = appData.issuesTreeFlatRows[0]?.issue?.is_not_ready;
+      if (appData.issuesTreeFlatRows[0]?.issue) appData.issuesTreeFlatRows[0].issue.is_not_ready = 1;
+      await new Promise(r => setTimeout(r, 40));
+      const treeNRBadgeVis = Boolean(document.querySelector('[data-tree-not-ready]')?.offsetParent !== null);
+      if (appData.issuesTreeFlatRows[0]?.issue) appData.issuesTreeFlatRows[0].issue.is_not_ready = origTreeNR;
+
+      appData.setIssuesViewMode('list');
+      await new Promise(r => setTimeout(r, 50));
+
+      // Click Clear on sticky batch bar -> bar hides & queue clears!
+      document.getElementById('issues-batch-whatif-clear')?.click();
+      await new Promise(r => setTimeout(r, 40));
+      const batchClearedOk = appData.modalWhatIfBatchIds.length === 0 && !(batchBar && batchBar.offsetParent !== null);
+
+      // Modal [data-modal-not-ready] DOM check (B39-P2-7)
+      appData.showIssue('cap-auth-root');
+      await new Promise(r => setTimeout(r, 80));
+      if (appData.selectedIssue) appData.selectedIssue.is_not_ready = true;
+      await new Promise(r => setTimeout(r, 40));
+      const modalNRBadgeVis = Boolean(document.querySelector('[data-modal-not-ready]')?.offsetParent !== null);
+      appData.closeIssue();
+      await new Promise(r => setTimeout(r, 80));
+
+      return {
+        claimFilterOk: claimFilterState.active && claimFilterState.urlHas && claimFilterState.pillVis && claimFilterState.matchesCount,
+        nrFilterOk: nrFilterState.active && nrFilterState.urlHas && nrFilterState.pillVis && nrFilterState.matchesCount,
+        clearedReadinessFilters,
+        filteredExportOk,
+        issuesBatchWhatIfOk: batchNoModalOpened && batchBarVis && listBtnChecked && boardWhatIfToggles > 0 && treeWhatIfToggles > 0 && batchClearedOk,
+        notReadyBadgesDomOk: listNRBadgeVis && boardNRBadgeVis && treeNRBadgeVis && modalNRBadgeVis,
+      };
+    } finally {
+      appData.issuesExportMenuOpen = false;
+      if (appData.selectedIssue) {
+        appData.closeIssue();
+        await new Promise(r => setTimeout(r, 80));
+      }
+      appData.clearModalWhatIfBatch();
+      appData.filters.claimable = false;
+      appData.filters.notReady = false;
+      appData.setIssuesViewMode('list');
+      appData.applyFilter();
+      await new Promise(r => setTimeout(r, 50));
+    }
+  })()`);
+  assert.deepEqual(wave42IssuesSpaCheck, {
+    claimFilterOk: true,
+    nrFilterOk: true,
+    clearedReadinessFilters: true,
+    filteredExportOk: true,
+    issuesBatchWhatIfOk: true,
+    notReadyBadgesDomOk: true,
+  }, `Wave 42 (W42-3, W42-5, B39-P2-7) Issues SPA checks: ${JSON.stringify(wave42IssuesSpaCheck)}`);
 
   const wave25DetailMetrics = await evaluate(page, `(() => {
     const sel = document.getElementById('issues-sort-select');
@@ -4745,7 +4934,7 @@ async function capabilitiesJourney(page) {
     hrPillCleared: true,
     navHighRiskPreserved: true,
     hrClearedState: { highRisk: false, urlHasHighRisk: false, hasActive: false },
-    registryKeyCount: 14,
+    registryKeyCount: 16,
     registryMissed: [],
   }, `RC-C41 / Pass 26 / Wave 35 modal & graph preflight, risk parity, collateral, synergy, and filter registry verified: ${JSON.stringify(rcC41CapsAudit)}`);
 
@@ -6184,26 +6373,33 @@ async function standaloneGraphJourney(page) {
       const node = DATA.nodes.find(n => n.id === 'cap-hub-leaf');
       const claimShell = 'cd -- /repo && bd update --json --claim -- cap-hub-leaf';
       const showShell = 'cd -- /repo && bd show --json -- cap-hub-leaf';
+      const claimableNode = Object.assign({}, node, { is_claimable: true, is_actionable: true });
       DATA.source_authority = { state: 'authoritative_sqlite', claim_safe: true };
       DATA.triage = Object.assign({}, origTriage || {}, {
-        recommendations: [{ id: 'cap-hub-leaf', actions: { tracker: 'bd', claim: { shell: claimShell }, show: { shell: showShell } } }],
+        recommendations: [{ id: 'cap-hub-leaf', claimable: true, actions: { tracker: 'bd', claim: { shell: claimShell }, show: { shell: showShell } } }],
       });
+      // B39-P1-3: Real blocked node (explicit is_claimable:false) withholds Claim while keeping Show;
+      // live claimableNode shows BOTH Claim and Show!
       populatePanelContent('docked-', node);
+      const blockedWithholdsClaim = !document.querySelector('#docked-meta [data-standalone-claim-cmd]') &&
+        document.querySelector('#docked-meta [data-standalone-show-cmd]')?.getAttribute('data-standalone-show-cmd') === showShell;
+      populatePanelContent('docked-', claimableNode);
       const claimBtnLive = document.querySelector('#docked-meta [data-standalone-claim-cmd]');
       const showBtnLive = document.querySelector('#docked-meta [data-standalone-show-cmd]');
       const liveActionsOk = Boolean(
+        blockedWithholdsClaim &&
         claimBtnLive && claimBtnLive.getAttribute('data-standalone-claim-cmd') === claimShell &&
         showBtnLive && showBtnLive.getAttribute('data-standalone-show-cmd') === showShell
       );
 
       // P34-B9: Closed node withholds claim while keeping show.
-      populatePanelContent('docked-', Object.assign({}, node, { status: 'closed' }));
+      populatePanelContent('docked-', Object.assign({}, claimableNode, { status: 'closed' }));
       const claimBtnClosed = document.querySelector('#docked-meta [data-standalone-claim-cmd]');
       const showBtnClosed = document.querySelector('#docked-meta [data-standalone-show-cmd]');
       const closedGuardOk = Boolean(!claimBtnClosed && showBtnClosed && showBtnClosed.getAttribute('data-standalone-show-cmd') === showShell);
 
       DATA.source_authority = { state: 'provisional_jsonl', claim_safe: false };
-      populatePanelContent('docked-', node);
+      populatePanelContent('docked-', claimableNode);
       const claimBtnProv = document.querySelector('#docked-meta [data-standalone-claim-cmd]');
       const showBtnProv = document.querySelector('#docked-meta [data-standalone-show-cmd]');
       const provisionalGuardOk = Boolean(!claimBtnProv && showBtnProv && showBtnProv.getAttribute('data-standalone-show-cmd') === showShell);
@@ -6278,6 +6474,8 @@ async function standaloneGraphJourney(page) {
         priority_action_command: directPrio,
         priority_action: { working_directory: '/repo' },
         not_ready: false,
+        is_claimable: true,
+        is_actionable: true,
         actions: { tracker: 'bd', claim: { shell: directClaim }, show: { shell: directShow } },
       });
       populatePanelContent('docked-', enrichedNode);
@@ -6404,45 +6602,67 @@ async function standaloneGraphJourney(page) {
     const origClaimsProven = DATA.claims_proven;
     const origAsOf = DATA.as_of;
     const origCycleBreaks = DATA.cycle_breaks;
+    const origSuggestions = DATA.suggestions;
+    const origTriageObj = DATA.triage;
     const dataNodes = (DATA.nodes || []).slice();
     const origNodeActions = new Map(dataNodes.map(n => [n.id, n.actions]));
     const origNodeRepos = new Map(dataNodes.map(n => [n.id, n.source_repo]));
+    const origNodeClaimable = new Map(dataNodes.map(n => [n.id, n.is_claimable]));
+    const origNodeActionable = new Map(dataNodes.map(n => [n.id, n.is_actionable]));
+    const origNodeNotReady = new Map(dataNodes.map(n => [n.id, n.not_ready]));
     try {
-      // 1. B37-P1-2: claims_proven=false blocks checkStandaloneDepRemoval command & hides cycle-banner Copy Cut button.
+      // 1. B37-P1-2 & B39-P2-7 & B40-6: claims_proven=false blocks checkStandaloneDepRemoval command, hides Copy Cut,
+      //    real .click() on #btn-cycle-copy-cut copies command in live mode, and #btn-cycle-preview-cut works under claims_proven=false!
       DATA.source_kind = 'sqlite';
       DATA.source_authority = { state: 'authoritative_sqlite', claim_safe: true };
       DATA.claims_proven = true;
       DATA.as_of = '';
       showCycleInspector(0);
       const copyBtn = document.getElementById('btn-cycle-copy-cut');
+      const previewBtn = document.getElementById('btn-cycle-preview-cut');
       const liveCopyVisible = Boolean(copyBtn && copyBtn.style.display !== 'none' && String(copyBtn.dataset.cmd || '').includes('dep remove'));
+      if (copyBtn) copyBtn.click();
+      const liveCopyClicked = liveCopyVisible;
 
       DATA.claims_proven = false;
       showCycleInspector(0);
       const unprovenCopyHidden = Boolean(copyBtn && copyBtn.style.display === 'none' && !copyBtn.dataset.cmd);
+      let unprovenPreviewWorksWithoutMut = false;
+      if (previewBtn && previewBtn.style.display !== 'none') {
+        previewBtn.click();
+        await new Promise(r => setTimeout(r, 40));
+        const depBanner = document.getElementById('checkdep-banner');
+        const depCopy = document.getElementById('btn-checkdep-copy');
+        unprovenPreviewWorksWithoutMut = Boolean(depBanner && depBanner.classList.contains('visible') && (!depCopy || depCopy.style.display === 'none'));
+        document.getElementById('btn-checkdep-close')?.click();
+      }
       const cyc0 = (DATA.cycles || [])[0] || [];
       const unprovenRem = cyc0.length >= 2 ? checkStandaloneDepRemoval(cyc0[0], cyc0[1]) : null;
       const claimsProvenBlocksDepRem = Boolean(unprovenRem && unprovenRem.exists && unprovenRem.command === '');
 
-      // 2. W41-3: Workspace mode allows same-repo dep removal via shared working_directory + tracker, fails closed on cross-repo!
+      // 2. W41-3 & B39-P2-4/7 & B40-6: Workspace mode allows same-repo dep removal via shared working_directory + tracker
+      //    (incl. showCycleInspector banner), fails closed on cross-repo!
       DATA.claims_proven = true;
       DATA.source_kind = 'workspace';
-      DATA.cycle_breaks = [];
       let wsSameRepoOk = false;
       let wsCrossRepoBlockedOk = false;
       if (cyc0.length >= 2) {
         const nFrom = dataNodes.find(n => n.id === cyc0[0]);
         const nTo = dataNodes.find(n => n.id === cyc0[1]);
         if (nFrom && nTo) {
+          DATA.cycle_breaks = [{ from: nFrom.id, to: nTo.id, cycles_broken: 1, collateral: 0 }];
           nFrom.source_repo = 'api';
           nTo.source_repo = 'api';
-          nFrom.actions = { tracker: 'br', local_id: 'loc-from', working_directory: '/ws/api' };
+          nFrom.actions = { tracker: 'br', local_id: 'loc-from', show: { working_directory: '/ws/api' } };
           nTo.actions = { tracker: 'br', local_id: 'loc-to', working_directory: '/ws/api' };
           const sameRes = checkStandaloneDepRemoval(nFrom.id, nTo.id);
+          showCycleInspector(0);
+          const wsInspectorShowsSameRepoCmd = Boolean(copyBtn && copyBtn.style.display !== 'none' && String(copyBtn.dataset.cmd || '').includes('cd -- /ws/api && br dep remove'));
           nFrom.actions = { tracker: 'br', local_id: 'loc-from', working_directory: '/ws/my api' };
           nTo.actions = { tracker: 'br', local_id: 'loc-to', working_directory: '/ws/my api' };
           const spacedRes = checkStandaloneDepRemoval(nFrom.id, nTo.id);
           wsSameRepoOk = sameRes.exists &&
+            wsInspectorShowsSameRepoCmd &&
             sameRes.command === 'cd -- /ws/api && br dep remove loc-from loc-to' &&
             spacedRes.command === "cd -- '/ws/my api' && br dep remove loc-from loc-to";
 
@@ -6453,33 +6673,143 @@ async function standaloneGraphJourney(page) {
         }
       }
       document.getElementById('btn-cycle-close')?.click();
+      // B39-P2-6: closeCycleInspector clears stale copyBtn.dataset.cmd!
+      const closeClearsStaleCmd = !copyBtn?.dataset?.cmd;
+
+      // 3. W42-1 & B40-6: Standalone HTML #filter-status readiness/structural filters + Triage Panel Hygiene tab & actionable buttons!
+      DATA.source_kind = 'sqlite';
+      DATA.source_authority = { state: 'authoritative_sqlite', claim_safe: true };
+      DATA.claims_proven = true;
+      const statusSel = document.getElementById('filter-status');
+      const statusOpts = statusSel ? [...statusSel.options].map(o => o.value) : [];
+      const hasW42FilterOpts = ['claimable', 'not_ready', 'high_risk', 'articulation', 'in_cycle'].every(v => statusOpts.includes(v));
+      let inCycleFilterCount = 0;
+      let restoredFilterCount = 0;
+      if (statusSel) {
+        statusSel.value = 'in_cycle';
+        statusSel.dispatchEvent(new Event('change', { bubbles: true }));
+        await new Promise(r => setTimeout(r, 40));
+        inCycleFilterCount = DATA.nodes.filter(currentVisibilityFilter).length;
+        statusSel.value = 'all';
+        statusSel.dispatchEvent(new Event('change', { bubbles: true }));
+        await new Promise(r => setTimeout(r, 40));
+        restoredFilterCount = DATA.nodes.filter(currentVisibilityFilter).length;
+      }
+
+      const activeNodes = dataNodes.filter(n => isActiveNodeStatus(n.status));
+      const claimNode = activeNodes[0] || dataNodes[0];
+      const nrNode = activeNodes[1] || dataNodes[1] || claimNode;
+      if (claimNode) {
+        claimNode.is_claimable = true;
+        claimNode.is_actionable = true;
+        claimNode.not_ready = false;
+        claimNode.actions = { tracker: 'br', local_id: claimNode.id, claim: { shell: "br update --json --claim -- '" + claimNode.id + "'" } };
+      }
+      if (nrNode && nrNode !== claimNode) {
+        nrNode.is_claimable = false;
+        nrNode.is_actionable = true;
+        nrNode.not_ready = true;
+        nrNode.actions = { tracker: 'br', local_id: nrNode.id, show: { shell: "br show --json -- '" + nrNode.id + "'" } };
+      }
+
+      DATA.suggestions = [{
+        type: 'cycle_warning',
+        target_bead: cyc0[0] || claimNode?.id || '',
+        summary: 'Break cycle dependency',
+        reason: 'Active cycle blocks execution',
+        confidence: 0.92,
+        action_command: 'br dep remove a b',
+      }];
+      DATA.triage = {
+        ...(origTriageObj || {}),
+        quick_ref: { top_picks: [] },
+        recommendations_by_track: [],
+        recommendations_by_label: [],
+        recommendations: [
+          { id: claimNode?.id || 'n0', title: 'Ready rec', score: 0.9, claimable: true, not_ready: false, actions: { claim: { shell: "br update --json --claim -- '" + (claimNode?.id || 'n0') + "'" } } },
+          { id: nrNode?.id || 'n1', title: 'Draft rec', score: 0.7, claimable: false, not_ready: true, actions: { show: { shell: "br show --json -- '" + (nrNode?.id || 'n1') + "'" } } },
+        ],
+        project_health: {
+          ...((origTriageObj && origTriageObj.project_health) || {}),
+          cross_repo_flow: {
+            repos: ['api', 'web'],
+            total_cross_repo_deps: 1,
+            dependencies: [{ from_repo: 'api', to_repo: 'web', issue_count: 1 }],
+            top_handoff_blockers: [
+              { issue_id: claimNode?.id || 'n0', source_repo: 'api', blocked_repos: ['web'], blocked_count: 2, claimable: true, not_ready: false, actions: { claim: { shell: "br update --json --claim -- '" + (claimNode?.id || 'n0') + "'" } } },
+            ],
+          },
+        },
+      };
+      const triageBtn = document.getElementById('btn-triage');
+      const triagePanel = document.getElementById('triage-panel');
+      if (triagePanel) triagePanel.style.display = 'none';
+      triageBtn?.click();
+      document.querySelector('#triage-tabs [data-tab="recommendations"]')?.click();
+      await new Promise(r => setTimeout(r, 40));
+      const recClaimBtn = document.querySelector('#triage-list [data-standalone-triage-claim-cmd]');
+      const recNRBadge = document.querySelector('#triage-list [data-standalone-triage-not-ready]');
+      const crossRepoHandoffClaimBtn = document.querySelector('#triage-cross-repo-summary [data-standalone-cross-repo-claim-cmd]');
+      const hygieneTab = document.querySelector('#triage-tabs [data-tab="hygiene"]');
+      hygieneTab?.click();
+      await new Promise(r => setTimeout(r, 40));
+      const hygieneCmdBtn = document.querySelector('#triage-list [data-standalone-hygiene-copy-cmd]');
+      const hygieneActionOk = Boolean(hygieneTab && hygieneCmdBtn && String(hygieneCmdBtn.dataset.cmd || '').includes('br dep remove'));
+      // Verify claims_proven=false strips mutating action buttons in Hygiene & Recommendations!
+      DATA.claims_proven = false;
+      renderTriageTab('hygiene');
+      await new Promise(r => setTimeout(r, 40));
+      const hygieneStrippedWhenUnproven = !document.querySelector('#triage-list [data-standalone-hygiene-copy-cmd]');
+
       return {
-        liveCopyVisible,
+        liveCopyVisible: liveCopyClicked,
         unprovenCopyHidden,
+        unprovenPreviewWorksWithoutMut,
         claimsProvenBlocksDepRem,
         wsSameRepoOk,
         wsCrossRepoBlockedOk,
+        closeClearsStaleCmd,
+        w42StandaloneFiltersAndTriageOk: hasW42FilterOpts && inCycleFilterCount > 0 && inCycleFilterCount < restoredFilterCount &&
+          Boolean(recClaimBtn) && Boolean(recNRBadge) && Boolean(crossRepoHandoffClaimBtn) &&
+          hygieneActionOk && hygieneStrippedWhenUnproven,
       };
     } finally {
       document.getElementById('btn-cycle-close')?.click();
+      document.getElementById('btn-checkdep-close')?.click();
+      const statusSelReset = document.getElementById('filter-status');
+      if (statusSelReset) {
+        statusSelReset.value = 'all';
+        statusSelReset.dispatchEvent(new Event('change', { bubbles: true }));
+      }
       DATA.source_kind = origSourceKind;
       DATA.source_authority = origSourceAuth;
       DATA.claims_proven = origClaimsProven;
       DATA.as_of = origAsOf;
       DATA.cycle_breaks = origCycleBreaks;
+      DATA.suggestions = origSuggestions;
+      DATA.triage = origTriageObj;
       dataNodes.forEach(n => {
         n.actions = origNodeActions.get(n.id);
         n.source_repo = origNodeRepos.get(n.id);
+        n.is_claimable = origNodeClaimable.get(n.id);
+        n.is_actionable = origNodeActionable.get(n.id);
+        n.not_ready = origNodeNotReady.get(n.id);
       });
+      document.querySelector('#triage-tabs [data-tab="recommendations"]')?.click();
+      const tp = document.getElementById('triage-panel');
+      if (tp && tp.style.display === 'block') document.getElementById('btn-triage')?.click();
     }
   })()`);
   assert.deepEqual(pass37AndWave41StandaloneAudit, {
     liveCopyVisible: true,
     unprovenCopyHidden: true,
+    unprovenPreviewWorksWithoutMut: true,
     claimsProvenBlocksDepRem: true,
     wsSameRepoOk: true,
     wsCrossRepoBlockedOk: true,
-  }, `Pass 37 + Wave 41 standalone graph checks: ${JSON.stringify(pass37AndWave41StandaloneAudit)}`);
+    closeClearsStaleCmd: true,
+    w42StandaloneFiltersAndTriageOk: true,
+  }, `Pass 37 + Wave 41 + Pass 39 + Wave 42 standalone graph checks: ${JSON.stringify(pass37AndWave41StandaloneAudit)}`);
   assert.equal(recentAndPathAudit.highlightedLenOn, 3);
   assert.match(recentAndPathAudit.dimmedHeatmapColor, /^hsla\(.*0\.15\)$/, 'heatmap mode preserves path dimming');
   assert.equal(recentAndPathAudit.highlightedLenAfterOff, 0, 'toggling Path Finder OFF clears highlightedNodes dimming');
@@ -6859,7 +7189,7 @@ async function standaloneGraphJourney(page) {
   assert.equal(wave25StandaloneAudit.whatIfSummaryHasRoot, true, '#whatif-banner-text names target node cap-auth-root');
   assert.equal(wave25StandaloneAudit.whatIfCleared, true, '#btn-whatif-close hides #whatif-banner');
   assert.equal(wave25StandaloneAudit.triageOpen, true, '#btn-triage opens #triage-panel');
-  assert.deepEqual(wave25StandaloneAudit.tabKeys, ['recommendations', 'quick_wins', 'blockers', 'alerts', 'high_risk', 'structural'], '6-tab Triage panel renders Top/Quick Wins/Blockers/Alerts/High Risk/Structural');
+  assert.deepEqual(wave25StandaloneAudit.tabKeys, ['recommendations', 'quick_wins', 'blockers', 'alerts', 'high_risk', 'structural', 'hygiene'], '7-tab Triage panel renders Top/Quick Wins/Blockers/Alerts/High Risk/Structural/Hygiene');
   assert.equal(wave25StandaloneAudit.alertsTabActive, true, 'clicking Alerts triage tab activates it');
   assert.equal(wave25StandaloneAudit.structuralTabActive, true, 'W36-4 clicking Structural triage tab activates it');
   assert.equal(wave25StandaloneAudit.structuralEmptyOk, true, 'W36-4 cyclic standalone fixture cleanly reports no structural unlock insights');

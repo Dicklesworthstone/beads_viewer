@@ -546,6 +546,47 @@ func (r *ReadinessIndex) WithNotReadyLabels(labels []string) *ReadinessIndex {
 	return &cp
 }
 
+// AddNotReadyLabels returns a concurrency-safe shallow copy of r whose not-ready
+// mask unions any existing not-ready marks on r with issues carrying labels
+// (case-insensitive, trimmed), never clobbering pre-existing labels (A40-8).
+func (r *ReadinessIndex) AddNotReadyLabels(labels []string) *ReadinessIndex {
+	if r == nil {
+		return nil
+	}
+	normSet := make(map[string]struct{}, len(labels))
+	for _, raw := range labels {
+		if n := strings.ToLower(strings.TrimSpace(raw)); n != "" {
+			normSet[n] = struct{}{}
+		}
+	}
+	if len(normSet) == 0 {
+		return r
+	}
+	mask := make([]bool, len(r.issues))
+	anyMarked := false
+	for i := range r.issues {
+		if i < len(r.notReady) && r.notReady[i] {
+			mask[i] = true
+			anyMarked = true
+			continue
+		}
+		for _, lbl := range r.issues[i].Labels {
+			if _, hit := normSet[strings.ToLower(strings.TrimSpace(lbl))]; hit {
+				mask[i] = true
+				anyMarked = true
+				break
+			}
+		}
+	}
+	cp := *r
+	if anyMarked {
+		cp.notReady = mask
+	} else {
+		cp.notReady = nil
+	}
+	return &cp
+}
+
 func (r *ReadinessIndex) isNotReadyAt(idx int) bool {
 	return idx >= 0 && idx < len(r.notReady) && r.notReady[idx]
 }

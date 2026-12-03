@@ -4126,9 +4126,7 @@ func main() {
 					Weights:           exportFeedbackWeights,
 				}, exportNow)
 				triage.Meta.HistoryStatus = triageHistoryStatus
-				if !exportContext.claimsProven() {
-					suppressUnprovenTriageClaims(&triage)
-				}
+				gateTriageForContext(&triage, exportContext)
 				exportContext.ForceFullAnalysis = *forceFullAnalysis
 				fullAnalyzer, fullStats := resolveExportFullGraphStats(exportContext, exportIssues, analyzer, stats, *forceFullAnalysis)
 				var pagesDriftResult *drift.Result
@@ -4722,9 +4720,7 @@ func main() {
 					Weights:           graphFeedbackWeights,
 				}
 				triage := analysis.ComputeTriageWithOptionsAndTime(robotDispatchContext.GraphIssues(), triageOpts, graphExportNow)
-				if !robotDispatchContext.claimsProven() {
-					suppressUnprovenTriageClaims(&triage)
-				}
+				gateTriageForContext(&triage, robotDispatchContext)
 				if robotDispatchContext.ActiveRecipe == nil && robotDispatchContext.CandidateIDs == nil {
 					attachDriftAlertsToTriage(&triage, robotDispatchContext, analyzer, &stats, exportIssues, *forceFullAnalysis)
 				} else {
@@ -4734,6 +4730,31 @@ func main() {
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Error encoding graph source authority: %v\n", err)
 					exitCLI(1)
+				}
+
+				// W42-1: Compute scoped hygiene suggestions for standalone interactive graph HTML.
+				var graphSuggestions []analysis.Suggestion
+				if len(exportIssues) > 0 {
+					visGraphIDs := make(map[string]bool, len(exportIssues))
+					for _, iss := range exportIssues {
+						visGraphIDs[iss.ID] = true
+					}
+					sugCfg := analysis.DefaultSuggestAllConfig()
+					sugCfg.MinConfidence = 0.6
+					sugCfg.MaxSuggestions = 20
+					sugCfg.CandidateIDs = visGraphIDs
+					if sugSet := analysis.GenerateAllSuggestionsAt(robotDispatchContext.GraphIssues(), sugCfg, dataHash, graphExportNow); len(sugSet.Suggestions) > 0 {
+						stripSug := !robotDispatchContext.claimsProven() || robotDispatchContext.AsOf != "" || robotDispatchContext.AsOfCommit != ""
+						for _, sug := range sugSet.Suggestions {
+							if !visGraphIDs[sug.TargetBead] || (sug.RelatedBead != "" && !visGraphIDs[sug.RelatedBead]) {
+								continue
+							}
+							if stripSug {
+								sug = sug.WithAction(nil)
+							}
+							graphSuggestions = append(graphSuggestions, sug)
+						}
+					}
 				}
 
 				opts := export.InteractiveGraphOptions{
@@ -4747,6 +4768,7 @@ func main() {
 					IncludeInactive:   *robotIncludeInactive,
 					ForceFullAnalysis: *forceFullAnalysis,
 					Triage:            &triage,
+					Suggestions:       graphSuggestions,
 					History:           historyReport,
 					Diff:              graphDiff,
 					DiffSince:         *diffSince,
@@ -5048,9 +5070,7 @@ func main() {
 				Weights:           scriptFeedbackWeights,
 			}, scriptNow)
 			triage.Meta.HistoryStatus = scriptHistoryStatus
-			if !robotDispatchContext.claimsProven() {
-				suppressUnprovenTriageClaims(&triage)
-			}
+			gateTriageForContext(&triage, robotDispatchContext)
 
 			// Determine script limit
 			limit := *scriptLimit
@@ -5197,9 +5217,7 @@ func main() {
 				Weights:           briefFeedbackWeights,
 			}, briefNow)
 			triage.Meta.HistoryStatus = briefHistoryStatus
-			if !robotDispatchContext.claimsProven() {
-				suppressUnprovenTriageClaims(&triage)
-			}
+			gateTriageForContext(&triage, robotDispatchContext)
 			briefDriftResult := attachDriftAlertsToTriage(&triage, robotDispatchContext, nil, nil, robotDispatchContext.GraphIssues(), *forceFullAnalysis)
 
 			// Marshal triage to JSON for the export function
@@ -5331,9 +5349,7 @@ func main() {
 				Weights:           agentFeedbackWeights,
 			}, agentBriefNow)
 			triage.Meta.HistoryStatus = agentHistoryStatus
-			if !robotDispatchContext.claimsProven() {
-				suppressUnprovenTriageClaims(&triage)
-			}
+			gateTriageForContext(&triage, robotDispatchContext)
 			agentExportCtx := robotDispatchContext
 			agentExportCtx.ForceFullAnalysis = *forceFullAnalysis
 			agentAn := agentExportCtx.GraphAnalyzer()
@@ -8727,9 +8743,7 @@ func runPagesWizard(beadsPath string, dispatchCtx RobotContext, activeRecipe *re
 		Weights:           wizardFeedbackWeights,
 	}, wizardNow)
 	triage.Meta.HistoryStatus = wizardHistoryStatus
-	if !exportContext.claimsProven() {
-		suppressUnprovenTriageClaims(&triage)
-	}
+	gateTriageForContext(&triage, exportContext)
 	wizardFullAnalyzer, wizardFullStats := resolveExportFullGraphStats(driftCtx, exportIssues, analyzer, stats, forceFullAnalysis)
 	var wizardDriftResult *drift.Result
 	if !config.IncludeClosed || driftCtx.ActiveRecipe != nil || driftCtx.CandidateIDs != nil {
@@ -10026,6 +10040,62 @@ type TimeTravelOrphan struct {
 	ConfirmCommand     string `json:"confirm_command,omitempty"`
 }
 
+// computeBlockedCycleTime computes explicit blocked-status wait duration and transition
+// count in git parent->child event order (resilient to zero timestamps and empty After.Status).
+func computeBlockedCycleTime(events []correlation.BeadEvent, currentStatus string, relNow time.Time) (blockedHours *float64, blockedTransitions int) {
+	if len(events) == 0 {
+		return nil, 0
+	}
+	var blockedSince *time.Time
+	inBlocked := false
+	var totalBlocked time.Duration
+	measuredIntervals := 0
+	for _, ev := range events {
+		afterStatus := ""
+		if ev.After != nil {
+			afterStatus = strings.ToLower(strings.TrimSpace(ev.After.Status))
+		}
+		if afterStatus == "" {
+			switch ev.EventType {
+			case correlation.EventClosed, correlation.EventDeleted:
+				afterStatus = "closed"
+			case correlation.EventClaimed:
+				afterStatus = "in_progress"
+			case correlation.EventReopened:
+				afterStatus = "open"
+			}
+		}
+		if afterStatus == "blocked" {
+			if !inBlocked {
+				inBlocked = true
+				blockedTransitions++
+			}
+			if blockedSince == nil && !ev.Timestamp.IsZero() {
+				ts := ev.Timestamp
+				blockedSince = &ts
+			}
+		} else if afterStatus != "" && inBlocked {
+			if blockedSince != nil && !ev.Timestamp.IsZero() && ev.Timestamp.After(*blockedSince) {
+				totalBlocked += ev.Timestamp.Sub(*blockedSince)
+				measuredIntervals++
+			}
+			inBlocked = false
+			blockedSince = nil
+		}
+	}
+	if inBlocked && blockedSince != nil && strings.EqualFold(strings.TrimSpace(currentStatus), "blocked") && relNow.After(*blockedSince) {
+		totalBlocked += relNow.Sub(*blockedSince)
+		measuredIntervals++
+	}
+	if blockedTransitions > 0 || totalBlocked > 0 {
+		if totalBlocked > 0 || measuredIntervals > 0 {
+			h := math.Round(totalBlocked.Hours()*100) / 100
+			blockedHours = &h
+		}
+	}
+	return blockedHours, blockedTransitions
+}
+
 // TimeTravelCycleTime holds per-bead lead/cycle-time durations in hours for history.json (W38-6, W41-6).
 type TimeTravelCycleTime struct {
 	CreateToClaimHours *float64 `json:"create_to_claim_hours,omitempty"`
@@ -10895,55 +10965,12 @@ func generateHistoryForExportContext(ctx RobotContext) (*TimeTravelHistory, erro
 					hasCT = true
 				}
 			}
-			// W41-6 / A38-P2-12: Compute explicit blocked-status wait duration & transition count in O(events)
-			// preserving git parent->child commit order (resilient to commit clock skew and zero timestamps).
-			if len(history.Events) > 0 {
-				var blockedSince *time.Time
-				var totalBlocked time.Duration
-				blockedTransitions := 0
-				measuredIntervals := 0
-				for _, ev := range history.Events {
-					afterStatus := ""
-					if ev.After != nil {
-						afterStatus = strings.ToLower(strings.TrimSpace(ev.After.Status))
-					} else {
-						switch ev.EventType {
-						case correlation.EventClosed, correlation.EventDeleted:
-							afterStatus = "closed"
-						case correlation.EventClaimed:
-							afterStatus = "in_progress"
-						case correlation.EventReopened:
-							afterStatus = "open"
-						}
-					}
-					if afterStatus == "blocked" {
-						if blockedSince == nil {
-							blockedTransitions++
-							if !ev.Timestamp.IsZero() {
-								ts := ev.Timestamp
-								blockedSince = &ts
-							}
-						}
-					} else if afterStatus != "" && blockedSince != nil {
-						if !ev.Timestamp.IsZero() && ev.Timestamp.After(*blockedSince) {
-							totalBlocked += ev.Timestamp.Sub(*blockedSince)
-							measuredIntervals++
-						}
-						blockedSince = nil
-					}
-				}
-				if blockedSince != nil && strings.EqualFold(strings.TrimSpace(history.Status), "blocked") && relNow.After(*blockedSince) {
-					totalBlocked += relNow.Sub(*blockedSince)
-					measuredIntervals++
-				}
-				if blockedTransitions > 0 || totalBlocked > 0 {
-					if totalBlocked > 0 || measuredIntervals > 0 {
-						h := math.Round(totalBlocked.Hours()*100) / 100
-						ct.BlockedHours = &h
-					}
-					ct.BlockedTransitions = blockedTransitions
-					hasCT = true
-				}
+			// W41-6 / A38-P2-12 / A39-P1-4: Compute explicit blocked-status wait duration & transition count in O(events)
+			// preserving git parent->child commit order (resilient to commit clock skew, zero timestamps, and empty After.Status).
+			if bh, bt := computeBlockedCycleTime(history.Events, history.Status, relNow); bt > 0 || bh != nil {
+				ct.BlockedHours = bh
+				ct.BlockedTransitions = bt
+				hasCT = true
 			}
 			if hasCT {
 				cycleTime = &ct
@@ -11578,7 +11605,7 @@ func robotCommandDocs() map[string]robotCommandDoc {
 		},
 		"robot-diff": {
 			Flag: "--robot-diff", Description: "Changes since a historical point (commit, branch, tag, or date).",
-			Params:      []string{"--diff-since <ref>"},
+			Params:      []string{"--diff-since <ref>", "--robot-not-ready-labels <csv>"},
 			NeedsIssues: true,
 			NeedsGit:    true,
 		},
@@ -11644,7 +11671,7 @@ func robotCommandDocs() map[string]robotCommandDoc {
 		},
 		"robot-graph": {
 			Flag: "--robot-graph", Description: "Dependency graph export in JSON, DOT, or Mermaid format.",
-			Params:      []string{"--graph-format json|dot|mermaid", "--graph-root <id>", "--graph-depth <n>"},
+			Params:      []string{"--graph-format json|dot|mermaid", "--graph-root <id>", "--graph-depth <n>", "--robot-not-ready-labels <csv>"},
 			NeedsIssues: true,
 		},
 		"robot-metrics": {
@@ -11724,7 +11751,7 @@ func robotCommandDocs() map[string]robotCommandDoc {
 		"robot-impact-network": {
 			Flag: "--robot-impact-network [<id>|all]", Description: "Impact network graph (full or subnetwork for a bead).",
 			KeyFields:   []string{"network.nodes", "network.edges", "stats.total_nodes", "top_clusters", "top_connected"},
-			Params:      []string{"--network-depth 1-3"},
+			Params:      []string{"--network-depth 1-3", "--robot-not-ready-labels <csv>"},
 			NeedsIssues: true,
 			NeedsGit:    true,
 		},
@@ -11732,6 +11759,7 @@ func robotCommandDocs() map[string]robotCommandDoc {
 			Flag:        "--robot-causality <id>",
 			Description: "Causal chain analysis for a bead.",
 			KeyFields:   []string{"chain.bead_id", "chain.events", "insights.summary", "insights.critical_path", "insights.recommendations"},
+			Params:      []string{"--robot-not-ready-labels <csv>"},
 			NeedsIssues: true,
 			NeedsGit:    true,
 		},
@@ -12326,6 +12354,7 @@ func generateRobotSchemas() RobotSchemas {
 								"counts":          map[string]interface{}{"type": "object"},
 								"graph":           map[string]interface{}{"type": "object"},
 								"velocity":        map[string]interface{}{"type": "object"},
+								"staleness":       map[string]interface{}{"type": "object"},
 								"cross_repo_flow": crossRepoFlowSchema(),
 							},
 						},
@@ -12380,9 +12409,13 @@ func generateRobotSchemas() RobotSchemas {
 					"properties": map[string]interface{}{
 						"id":         map[string]interface{}{"type": "string"},
 						"title":      map[string]interface{}{"type": "string"},
+						"type":       map[string]interface{}{"type": "string"},
 						"status":     map[string]interface{}{"type": "string"},
+						"priority":   map[string]interface{}{"type": "integer"},
 						"assignee":   map[string]interface{}{"type": "string"},
 						"score":      map[string]interface{}{"type": "number"},
+						"claimable":  map[string]interface{}{"type": "boolean"},
+						"not_ready":  map[string]interface{}{"type": "boolean"},
 						"unblocks":   map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
 						"blocked_by": map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
 						"actions":    issueActionsSchema(),
@@ -12690,7 +12723,11 @@ func generateRobotSchemas() RobotSchemas {
 									"slack":           map[string]interface{}{"type": "number"},
 									"kcore":           map[string]interface{}{"type": "integer"},
 									"is_articulation": map[string]interface{}{"type": "boolean"},
+									"in_cycle":        map[string]interface{}{"type": "boolean"},
 									"actionable":      map[string]interface{}{"type": "boolean"},
+									"claimable":       map[string]interface{}{"type": "boolean"},
+									"not_ready":       map[string]interface{}{"type": "boolean"},
+									"actions":         issueActionsSchema(),
 								},
 								"required": []string{"id", "title", "status", "priority"},
 							},
@@ -12727,11 +12764,37 @@ func generateRobotSchemas() RobotSchemas {
 						"closed_issues":   map[string]interface{}{"type": "array"},
 						"removed_issues":  map[string]interface{}{"type": "array"},
 						"reopened_issues": map[string]interface{}{"type": "array"},
-						"modified_issues": map[string]interface{}{"type": "array"},
+						"modified_issues": map[string]interface{}{
+							"type": "array",
+							"items": map[string]interface{}{
+								"type": "object",
+								"properties": map[string]interface{}{
+									"issue_id":  map[string]interface{}{"type": "string"},
+									"title":     map[string]interface{}{"type": "string"},
+									"status":    map[string]interface{}{"type": "string"},
+									"claimable": map[string]interface{}{"type": "boolean"},
+									"not_ready": map[string]interface{}{"type": "boolean"},
+									"actions":   issueActionsSchema(),
+									"changes":   map[string]interface{}{"type": "array"},
+								},
+							},
+						},
 						"new_cycles":      map[string]interface{}{"type": "array"},
 						"resolved_cycles": map[string]interface{}{"type": "array"},
 						"metric_deltas":   map[string]interface{}{"type": "object"},
 						"summary":         map[string]interface{}{"type": "object"},
+						"issue_actions": map[string]interface{}{
+							"type": "object",
+							"additionalProperties": map[string]interface{}{
+								"type": "object",
+								"properties": map[string]interface{}{
+									"status":    map[string]interface{}{"type": "string"},
+									"claimable": map[string]interface{}{"type": "boolean"},
+									"not_ready": map[string]interface{}{"type": "boolean"},
+									"actions":   issueActionsSchema(),
+								},
+							},
+						},
 					},
 				},
 			},
@@ -13328,6 +13391,7 @@ func crossRepoFlowSchema() map[string]interface{} {
 		"properties": map[string]interface{}{
 			"repos":                 map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
 			"total_cross_repo_deps": map[string]interface{}{"type": "integer"},
+			"bottleneck_repos":      map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
 			"dependencies": map[string]interface{}{
 				"type": "array",
 				"items": map[string]interface{}{
@@ -13337,6 +13401,7 @@ func crossRepoFlowSchema() map[string]interface{} {
 						"to_repo":     map[string]interface{}{"type": "string"},
 						"issue_count": map[string]interface{}{"type": "integer"},
 						"issue_ids":   map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
+						"blocker_ids": map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
 					},
 				},
 			},
@@ -13350,6 +13415,7 @@ func crossRepoFlowSchema() map[string]interface{} {
 						"source_repo":   map[string]interface{}{"type": "string"},
 						"blocked_repos": map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
 						"blocked_count": map[string]interface{}{"type": "integer"},
+						"blocked_ids":   map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
 						"claimable":     map[string]interface{}{"type": "boolean"},
 						"not_ready":     map[string]interface{}{"type": "boolean"},
 						"actions":       issueActionsSchema(),
@@ -13956,7 +14022,6 @@ func robotProbableBeadSchema() map[string]interface{} {
 			"confidence":      map[string]interface{}{"type": "integer"},
 			"reasons":         map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
 			"confirm_command": map[string]interface{}{"type": "string"},
-			"reject_command":  map[string]interface{}{"type": "string"},
 		},
 	}
 }
@@ -13992,15 +14057,17 @@ func robotCommitOutputSchema() map[string]interface{} {
 		"related_beads": robotNullableArraySchema(map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
-				"bead_id":     map[string]interface{}{"type": "string"},
-				"bead_title":  map[string]interface{}{"type": "string"},
-				"bead_status": map[string]interface{}{"type": "string"},
-				"claimable":   map[string]interface{}{"type": "boolean"},
-				"not_ready":   map[string]interface{}{"type": "boolean"},
-				"actions":     issueActionsSchema(),
-				"method":      map[string]interface{}{"type": "string"},
-				"confidence":  map[string]interface{}{"type": "number"},
-				"reason":      map[string]interface{}{"type": "string"},
+				"bead_id":        map[string]interface{}{"type": "string"},
+				"bead_title":     map[string]interface{}{"type": "string"},
+				"bead_status":    map[string]interface{}{"type": "string"},
+				"claimable":      map[string]interface{}{"type": "boolean"},
+				"not_ready":      map[string]interface{}{"type": "boolean"},
+				"actions":        issueActionsSchema(),
+				"method":         map[string]interface{}{"type": "string"},
+				"confidence":     map[string]interface{}{"type": "number"},
+				"reason":         map[string]interface{}{"type": "string"},
+				"reject_command": map[string]interface{}{"type": "string"},
+				"ignore_command": map[string]interface{}{"type": "string"},
 			},
 			"required": []string{"bead_id", "bead_title", "bead_status", "method", "confidence", "reason"},
 		}),
@@ -14293,6 +14360,9 @@ func robotNetworkNodeSchema() map[string]interface{} {
 			"title":         map[string]interface{}{"type": "string"},
 			"status":        map[string]interface{}{"type": "string"},
 			"priority":      map[string]interface{}{"type": "integer"},
+			"claimable":     map[string]interface{}{"type": "boolean"},
+			"not_ready":     map[string]interface{}{"type": "boolean"},
+			"actions":       issueActionsSchema(),
 			"last_activity": map[string]interface{}{"type": "string", "format": "date-time"},
 			"degree":        map[string]interface{}{"type": "integer"},
 			"cluster_id":    map[string]interface{}{"type": "integer"},
@@ -14357,6 +14427,9 @@ func robotCausalChainSchema() map[string]interface{} {
 			"bead_id":         map[string]interface{}{"type": "string"},
 			"title":           map[string]interface{}{"type": "string"},
 			"status":          map[string]interface{}{"type": "string"},
+			"claimable":       map[string]interface{}{"type": "boolean"},
+			"not_ready":       map[string]interface{}{"type": "boolean"},
+			"actions":         issueActionsSchema(),
 			"events":          map[string]interface{}{"type": "array", "items": robotCausalEventSchema()},
 			"edge_count":      map[string]interface{}{"type": "integer"},
 			"start_time":      map[string]interface{}{"type": "string", "format": "date-time"},
@@ -14502,10 +14575,12 @@ func robotFileHotspotSchema() map[string]interface{} {
 	return map[string]interface{}{
 		"type": "object",
 		"properties": map[string]interface{}{
-			"file_path":    map[string]interface{}{"type": "string"},
-			"total_beads":  map[string]interface{}{"type": "integer"},
-			"open_beads":   map[string]interface{}{"type": "integer"},
-			"closed_beads": map[string]interface{}{"type": "integer"},
+			"file_path":     map[string]interface{}{"type": "string"},
+			"total_beads":   map[string]interface{}{"type": "integer"},
+			"open_beads":    map[string]interface{}{"type": "integer"},
+			"closed_beads":  map[string]interface{}{"type": "integer"},
+			"open_bead_ids": robotNullableArraySchema(map[string]interface{}{"type": "string"}),
+			"co_changed":    robotNullableArraySchema(map[string]interface{}{"type": "string"}),
 		},
 	}
 }
@@ -14744,9 +14819,9 @@ func cliModifierFlagRules(isNonTUICLIInvocation bool) []modifierFlagRule {
 		}},
 		{modifier: "robot-not-ready-labels", requires: []string{
 			"robot-triage", "robot-triage-by-track", "robot-triage-by-label", "robot-next", "robot-plan",
-			"robot-insights", "robot-label-flow", "robot-forecast", "robot-burndown",
+			"robot-insights", "robot-label-flow", "robot-forecast", "robot-burndown", "robot-graph", "robot-diff", "diff-since",
 			"robot-alerts", "robot-drift", "check-drift", "robot-blocker-chain", "robot-whatif", "robot-sprint-show", "robot-capacity",
-			"robot-commit", "robot-file-beads", "robot-impact", "robot-related",
+			"robot-commit", "robot-file-beads", "robot-impact", "robot-related", "robot-impact-network", "robot-causality",
 			"search", "robot-search",
 			"emit-script", "priority-brief", "agent-brief", "export", "export-md", "export-pages", "pages", "export-graph",
 		}},

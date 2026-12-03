@@ -1032,6 +1032,9 @@ func (e *SQLiteExporter) insertMeta(db *sql.DB) error {
 	if raw, ok := e.Config.RobotEnvelope["source_authority"]; ok && len(raw) > 0 && string(raw) != "null" {
 		meta["source_authority"] = string(raw)
 	}
+	if _, claimsProven := e.exportActionGates(); !claimsProven {
+		meta["claims_proven"] = "false"
+	}
 	if resolvedIDs := e.readiness.ResolvedIDs(); len(resolvedIDs) > 0 {
 		resolved, err := json.Marshal(resolvedIDs)
 		if err != nil {
@@ -1105,13 +1108,20 @@ func (e *SQLiteExporter) writeRobotOutputs(bundle *Bundle, dataDir string) error
 			zeroMetricStatusElapsed(&triageOut.Status)
 		}
 		var triagePayload any = &triageOut
-		if e.Config.Feedback != nil {
+		if e.Config.Feedback != nil || !claimsProven {
+			var claimsProvenPtr *bool
+			if !claimsProven {
+				f := false
+				claimsProvenPtr = &f
+			}
 			triagePayload = struct {
 				analysis.TriageResult
-				Feedback *analysis.FeedbackJSON `json:"feedback,omitempty"`
+				Feedback     *analysis.FeedbackJSON `json:"feedback,omitempty"`
+				ClaimsProven *bool                  `json:"claims_proven,omitempty"`
 			}{
 				TriageResult: triageOut,
 				Feedback:     e.Config.Feedback,
+				ClaimsProven: claimsProvenPtr,
 			}
 		}
 		if err := e.writeRobotJSON(bundle, filepath.Join(dataDir, "triage.json"), triagePayload); err != nil {
@@ -1125,6 +1135,12 @@ func (e *SQLiteExporter) writeRobotOutputs(bundle *Bundle, dataDir string) error
 	}
 
 	// Write export metadata
+	_, metaClaimsProven := e.exportActionGates()
+	var metaClaimsProvenPtr *bool
+	if !metaClaimsProven {
+		f := false
+		metaClaimsProvenPtr = &f
+	}
 	meta := ExportMeta{
 		Version:        "1.0.0",
 		GeneratedAt:    e.exportTimestamp(),
@@ -1141,6 +1157,7 @@ func (e *SQLiteExporter) writeRobotOutputs(bundle *Bundle, dataDir string) error
 		HasDiff:        e.Config.HasDiff,
 		HasDrift:       e.Config.HasDrift,
 		TrackerCLI:     resolveExportTrackerCLIPtrs(e.Issues),
+		ClaimsProven:   metaClaimsProvenPtr,
 	}
 	if err := e.writeRobotJSON(bundle, filepath.Join(dataDir, "meta.json"), meta); err != nil {
 		return fmt.Errorf("write meta.json: %w", err)
@@ -1218,12 +1235,12 @@ func (e *SQLiteExporter) envelopeClaimsUnproven(triage *analysis.TriageResult) b
 		var sa struct {
 			ClaimSafe *bool `json:"claim_safe"`
 		}
-		if err := json.Unmarshal(raw, &sa); err == nil && sa.ClaimSafe != nil && !*sa.ClaimSafe {
-			return true
+		if err := json.Unmarshal(raw, &sa); err == nil && sa.ClaimSafe != nil {
+			return !*sa.ClaimSafe
 		}
 	}
 	if triage != nil && triage.Commands.ClaimTop == "" && len(triage.QuickRef.TopPicks) == 0 && len(triage.Recommendations) > 0 {
-		if !triage.Recommendations[0].Claimable && triage.Recommendations[0].Actions.UnavailableReason != "" {
+		if !triage.Recommendations[0].Claimable && triage.Recommendations[0].Actions.UnavailableReason == "source authority is incomplete or stale" {
 			return true
 		}
 	}
@@ -1310,8 +1327,8 @@ func scrubExportTriage(triage *analysis.TriageResult, historical bool) {
 			}
 			out := append([]analysis.Recommendation(nil), recs...)
 			for i := range out {
-				out[i].Actions.Show = nil
-				out[i].Actions.UnavailableReason = "historical snapshot is read-only"
+				out[i].Action = "Historical snapshot is read-only"
+				out[i].Actions = model.IssueActions{UnavailableReason: "historical snapshot is read-only"}
 			}
 			return out
 		}
@@ -1804,7 +1821,7 @@ func (e *SQLiteExporter) GetExportedIssues() []ExportIssue {
 			exp.IsActionable = readiness.Ready(issue.ID, readinessAt)
 			exp.NotReady = isActiveCounterpart(issue.ID) && !isWithheld && readiness.IsNotReady(issue.ID)
 			exp.IsClaimable = !historical && claimsProven && isActiveCounterpart(issue.ID) && !isWithheld && readiness.Claimable(issue.ID, readinessAt)
-			if !historical && issue.Origin != nil {
+			if !historical && isActiveCounterpart(issue.ID) && issue.Origin != nil {
 				acts := issue.Actions(exp.IsClaimable)
 				if !claimsProven {
 					acts.Claim = nil

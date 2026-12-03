@@ -64,7 +64,6 @@ type ProbableBead struct {
 	Confidence     int      `json:"confidence"` // 0-100
 	Reasons        []string `json:"reasons"`    // Why we think it matches
 	ConfirmCommand string   `json:"confirm_command,omitempty"`
-	RejectCommand  string   `json:"reject_command,omitempty"`
 }
 
 // OrphanSignalHit records a detected signal with details.

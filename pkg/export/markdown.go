@@ -5032,58 +5032,72 @@ func GeneratePriorityBriefFromTriageJSON(triageJSON []byte, config PriorityBrief
 		))
 	}
 
-	// Baseline Drift Summary (W33-4)
+	// Baseline Drift Summary (W33-4 / A39-P2-10)
 	if config.BaselineDrift != nil {
 		dr := config.BaselineDrift
-		sb.WriteString("## 📉 Baseline Drift\n\n")
-		status := "Clean (no drift)"
 		hasAlerts := dr.HasDrift || dr.CriticalCount+dr.WarningCount+dr.InfoCount > 0
-		if hasAlerts && dr.SkippedChecksCount > 0 {
-			status = fmt.Sprintf("Drift detected (%d check(s) skipped)", dr.SkippedChecksCount)
-		} else if hasAlerts {
-			status = "Drift detected"
-		} else if dr.SkippedChecksCount > 0 {
-			status = fmt.Sprintf("Partial (%d check(s) skipped)", dr.SkippedChecksCount)
-		}
-		commitLabel := "-"
-		if dr.BaselineCommit != "" {
-			commitLabel = "`" + escapeTableCodeSpan(dr.BaselineCommit) + "`"
-		}
-		sb.WriteString("| Baseline Commit | Status | Critical | Warning | Info |\n")
-		sb.WriteString("|-----------------|:------:|:--------:|:-------:|:----:|\n")
-		sb.WriteString(fmt.Sprintf("| %s | %s | %d | %d | %d |\n\n",
-			commitLabel, status, dr.CriticalCount, dr.WarningCount, dr.InfoCount))
-		if len(dr.SkippedCheckReasons) > 0 {
-			reasons := make([]string, 0, min(len(dr.SkippedCheckReasons), 3))
-			for i, r := range dr.SkippedCheckReasons {
-				if i >= 3 {
-					break
+		if !dr.ProactiveOnly || hasAlerts || len(dr.TopAlerts) > 0 || dr.SkippedChecksCount > 0 || len(dr.SkippedCheckReasons) > 0 {
+			if dr.ProactiveOnly {
+				sb.WriteString("## ⚠️ Proactive Alerts\n\n")
+				status := "Proactive Alerts (no baseline)"
+				if dr.SkippedChecksCount > 0 {
+					status = fmt.Sprintf("Proactive Alerts (%d check(s) skipped)", dr.SkippedChecksCount)
 				}
-				reasons = append(reasons, sanitizeInlineMarkdown(truncateString(r, 110)))
+				sb.WriteString("| Status | Critical | Warning | Info |\n")
+				sb.WriteString("|:------:|:--------:|:-------:|:----:|\n")
+				sb.WriteString(fmt.Sprintf("| %s | %d | %d | %d |\n\n",
+					status, dr.CriticalCount, dr.WarningCount, dr.InfoCount))
+			} else {
+				sb.WriteString("## 📉 Baseline Drift\n\n")
+				status := "Clean (no drift)"
+				if hasAlerts && dr.SkippedChecksCount > 0 {
+					status = fmt.Sprintf("Drift detected (%d check(s) skipped)", dr.SkippedChecksCount)
+				} else if hasAlerts {
+					status = "Drift detected"
+				} else if dr.SkippedChecksCount > 0 {
+					status = fmt.Sprintf("Partial (%d check(s) skipped)", dr.SkippedChecksCount)
+				}
+				commitLabel := "-"
+				if dr.BaselineCommit != "" {
+					commitLabel = "`" + escapeTableCodeSpan(dr.BaselineCommit) + "`"
+				}
+				sb.WriteString("| Baseline Commit | Status | Critical | Warning | Info |\n")
+				sb.WriteString("|-----------------|:------:|:--------:|:-------:|:----:|\n")
+				sb.WriteString(fmt.Sprintf("| %s | %s | %d | %d | %d |\n\n",
+					commitLabel, status, dr.CriticalCount, dr.WarningCount, dr.InfoCount))
 			}
-			sb.WriteString(fmt.Sprintf("*Skipped checks (%d):* %s\n\n", dr.SkippedChecksCount, strings.Join(reasons, "; ")))
-		}
-		if len(dr.TopAlerts) > 0 {
-			limit := min(len(dr.TopAlerts), 5)
-			for i := 0; i < limit; i++ {
-				al := dr.TopAlerts[i]
-				target := ""
-				if al.IssueID != "" {
-					target = fmt.Sprintf(" (`%s`)", sanitizeInlineCodeSpan(al.IssueID))
+			if len(dr.SkippedCheckReasons) > 0 {
+				reasons := make([]string, 0, min(len(dr.SkippedCheckReasons), 3))
+				for i, r := range dr.SkippedCheckReasons {
+					if i >= 3 {
+						break
+					}
+					reasons = append(reasons, sanitizeInlineMarkdown(truncateString(r, 110)))
 				}
-				cmdSuffix := ""
-				if strings.TrimSpace(al.ActionCommand) != "" {
-					cmdSuffix = " — " + formatInlineCodeSpan(al.ActionCommand)
-				}
-				sb.WriteString(fmt.Sprintf("- **%s** `%s`%s: %s%s\n",
-					sanitizeInlineMarkdown(strings.ToUpper(al.Severity)),
-					sanitizeInlineCodeSpan(al.Type),
-					target,
-					sanitizeInlineMarkdown(truncateString(al.Message, 110)),
-					cmdSuffix,
-				))
+				sb.WriteString(fmt.Sprintf("*Skipped checks (%d):* %s\n\n", dr.SkippedChecksCount, strings.Join(reasons, "; ")))
 			}
-			sb.WriteString("\n")
+			if len(dr.TopAlerts) > 0 {
+				limit := min(len(dr.TopAlerts), 5)
+				for i := 0; i < limit; i++ {
+					al := dr.TopAlerts[i]
+					target := ""
+					if al.IssueID != "" {
+						target = fmt.Sprintf(" (`%s`)", sanitizeInlineCodeSpan(al.IssueID))
+					}
+					cmdSuffix := ""
+					if strings.TrimSpace(al.ActionCommand) != "" {
+						cmdSuffix = " — " + formatInlineCodeSpan(al.ActionCommand)
+					}
+					sb.WriteString(fmt.Sprintf("- **%s** `%s`%s: %s%s\n",
+						sanitizeInlineMarkdown(strings.ToUpper(al.Severity)),
+						sanitizeInlineCodeSpan(al.Type),
+						target,
+						sanitizeInlineMarkdown(truncateString(al.Message, 110)),
+						cmdSuffix,
+					))
+				}
+				sb.WriteString("\n")
+			}
 		}
 	}
 

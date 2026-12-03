@@ -46,6 +46,7 @@ type InteractiveGraphOptions struct {
 	IncludeInactive   bool                       // Honor --robot-include-inactive for priority hints
 	ForceFullAnalysis bool                       // Honor --force-full-analysis when computing auxiliary ETA stats
 	Triage            *analysis.TriageResult     // Full triage output for display
+	Suggestions       []analysis.Suggestion      // Optional scoped hygiene suggestions (W42-1)
 	History           *correlation.HistoryReport // Git history correlation data
 	Diff              *analysis.SnapshotDiff     // Optional historical diff overlay (--diff-since, W32-3)
 	DiffSince         string                     // Optional historical ref label passed to --diff-since
@@ -82,7 +83,7 @@ type graphNode struct {
 	CreatedBy        string              `json:"created_by,omitempty"`
 	CloseReason      string              `json:"close_reason,omitempty"`
 	IsActionable     bool                `json:"is_actionable"`
-	IsClaimable      bool                `json:"is_claimable,omitempty"`
+	IsClaimable      bool                `json:"is_claimable"`
 	NotReady         bool                `json:"not_ready,omitempty"`
 	DependencyState  string              `json:"dependency_state"`
 	BlockerCount     int                 `json:"blocker_count"`
@@ -1129,6 +1130,18 @@ func GenerateInteractiveGraphHTML(opts InteractiveGraphOptions) (string, error) 
 		} else {
 			graphData["triage"] = opts.Triage
 		}
+	}
+
+	// Add hygiene suggestions if available (authority- & history-gated, W42-1)
+	if len(opts.Suggestions) > 0 {
+		sugs := make([]analysis.Suggestion, 0, len(opts.Suggestions))
+		for _, sug := range opts.Suggestions {
+			if isHistoricalExport || !claimsProven {
+				sug = sug.WithAction(nil)
+			}
+			sugs = append(sugs, sug)
+		}
+		graphData["suggestions"] = sugs
 	}
 
 	// Add history stats if available

@@ -97,6 +97,7 @@ type ExportMeta struct {
 	HasDiff        bool      `json:"has_diff,omitempty"`
 	HasDrift       bool      `json:"has_drift,omitempty"`
 	TrackerCLI     string    `json:"tracker_cli,omitempty"`
+	ClaimsProven   *bool     `json:"claims_proven,omitempty"`
 }
 
 // SQLiteExportConfig configures the SQLite export process.

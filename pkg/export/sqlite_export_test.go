@@ -2078,6 +2078,9 @@ func TestWave41_1_SQLiteReadinessAndCompactActions(t *testing.T) {
 	if liveMV["BLK-1"].isClaimable != 0 || liveMV["TPL-1"].isNotReady != 0 || liveMV["CL-1"].isNotReady != 0 {
 		t.Fatalf("W41-1 live BLK/TPL/CL mv mismatch: blk=%+v tpl=%+v cl=%+v", liveMV["BLK-1"], liveMV["TPL-1"], liveMV["CL-1"])
 	}
+	if liveMV["CL-1"].actionsJSON != "" || liveExp["CL-1"].Actions != nil {
+		t.Fatalf("A39-P1-3 closed CL-1 must omit actions in both MV and GetExportedIssues: mv=%q exp=%+v", liveMV["CL-1"].actionsJSON, liveExp["CL-1"].Actions)
+	}
 	if liveMV["EPH-1"].isNotReady != 0 || liveMV["EPH-1"].isClaimable != 0 || liveMV["EPH-1"].etaDays.Valid || liveMV["EPH-1"].riskScore != 0 {
 		t.Fatalf("A38-P1-5 Ephemeral EPH-1 must have null ETA, zero risk, not_ready=0, claimable=0 in MV: %+v", liveMV["EPH-1"])
 	}
@@ -2114,5 +2117,108 @@ func TestWave41_1_SQLiteReadinessAndCompactActions(t *testing.T) {
 	}
 	if strings.Contains(histPH, `"claimable":true`) || strings.Contains(histPH, `"actions":{`) {
 		t.Fatalf("A38-P1-1 historical project_health.json leaked claimable/actions:\n%s", histPH)
+	}
+}
+
+func TestPass39ClaimsProvenPersistenceAndZeroClaimableHealthyRepo(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	originFor := func(id string) *model.IssueOrigin {
+		return &model.IssueOrigin{
+			Tracker: "br", Database: "/repo/.beads/beads.db", Executable: "/usr/local/bin/br",
+			WorkingDirectory: "/repo", TrackerDirectory: "/repo/.beads", LocalID: id, SupportsClaim: true,
+		}
+	}
+	// Healthy repo where all open issues are not-ready (0 claimable beads, yet source_authority.claim_safe == true!).
+	allNotReady := []model.Issue{
+		{ID: "NR-A", Title: "Draft A", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeTask, Labels: []string{"wip"}, CreatedAt: now, UpdatedAt: now, Origin: originFor("NR-A")},
+		{ID: "NR-B", Title: "Draft B", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeTask, Labels: []string{"wip"}, CreatedAt: now, UpdatedAt: now, Origin: originFor("NR-B")},
+	}
+	nrPtrs := []*model.Issue{&allNotReady[0], &allNotReady[1]}
+	nrReadiness := model.NewReadinessIndex(allNotReady).WithNotReadyLabels([]string{"wip"})
+	nrAn := analysis.NewAnalyzer(allNotReady)
+	nrAn.SetNow(now)
+	nrStats := nrAn.Analyze()
+	nrTriage := analysis.ComputeTriageFromAnalyzer(nrAn, &nrStats, allNotReady, analysis.TriageOptions{
+		Readiness:      nrReadiness,
+		NotReadyLabels: []string{"wip"},
+		WaitForPhase2:  true,
+	}, now)
+	healthyDir := t.TempDir()
+	expHealthy := NewSQLiteExporter(nrPtrs, nil, &nrStats, &nrTriage)
+	expHealthy.Config.Readiness = nrReadiness
+	expHealthy.Config.ReadinessAt = now
+	expHealthy.Config.RobotEnvelope = map[string]json.RawMessage{
+		"source_authority": json.RawMessage(`{"state":"authoritative_sqlite","claim_safe":true}`),
+	}
+	if err := expHealthy.Export(healthyDir); err != nil {
+		t.Fatalf("Export healthy zero-claimable repo: %v", err)
+	}
+	healthyMetaBytes, err := os.ReadFile(filepath.Join(healthyDir, "data", "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthyTriageBytes, err := os.ReadFile(filepath.Join(healthyDir, "data", "triage.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var healthyMeta map[string]any
+	if err := json.Unmarshal(healthyMetaBytes, &healthyMeta); err != nil {
+		t.Fatal(err)
+	}
+	if val, exists := healthyMeta["claims_proven"]; exists && val == false {
+		t.Fatalf("A39-P1-2 healthy zero-claimable repo must NOT falsely mark claims_proven=false in meta.json: %s", string(healthyMetaBytes))
+	}
+	if strings.Contains(string(healthyTriageBytes), `"claims_proven":false`) || strings.Contains(string(healthyTriageBytes), "source authority is incomplete or stale") {
+		t.Fatalf("A39-P1-2 healthy zero-claimable repo must NOT falsely scrub triage.json as unproven:\n%s", string(healthyTriageBytes))
+	}
+
+	// Provisional repo (claim_safe: false) MUST persist claims_proven=false into SQLite export_meta, data/meta.json, and data/triage.json.
+	provIssues := []model.Issue{
+		{ID: "OPEN-1", Title: "Open", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeTask, CreatedAt: now, UpdatedAt: now, Origin: originFor("OPEN-1")},
+	}
+	provPtrs := []*model.Issue{&provIssues[0]}
+	provAn := analysis.NewAnalyzer(provIssues)
+	provAn.SetNow(now)
+	provStats := provAn.Analyze()
+	provTriage := analysis.ComputeTriageFromAnalyzer(provAn, &provStats, provIssues, analysis.TriageOptions{WaitForPhase2: true}, now)
+	provDir := t.TempDir()
+	expProv := NewSQLiteExporter(provPtrs, nil, &provStats, &provTriage)
+	expProv.Config.Readiness = model.NewReadinessIndex(provIssues)
+	expProv.Config.ReadinessAt = now
+	expProv.Config.RobotEnvelope = map[string]json.RawMessage{
+		"source_authority": json.RawMessage(`{"state":"provisional_jsonl","claim_safe":false}`),
+	}
+	if err := expProv.Export(provDir); err != nil {
+		t.Fatalf("Export provisional repo: %v", err)
+	}
+	provMetaBytes, err := os.ReadFile(filepath.Join(provDir, "data", "meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	provTriageBytes, err := os.ReadFile(filepath.Join(provDir, "data", "triage.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var provMeta, provTriageMap map[string]any
+	if err := json.Unmarshal(provMetaBytes, &provMeta); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(provTriageBytes, &provTriageMap); err != nil {
+		t.Fatal(err)
+	}
+	if provMeta["claims_proven"] != false || provTriageMap["claims_proven"] != false {
+		t.Fatalf("B39-P1-1 provisional repo must persist claims_proven=false:\nmeta=%s\ntriage=%s", string(provMetaBytes), string(provTriageBytes))
+	}
+	db, err := sql.Open("sqlite", filepath.Join(provDir, "beads.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var cpVal string
+	if err := db.QueryRow(`SELECT value FROM export_meta WHERE key = 'claims_proven'`).Scan(&cpVal); err != nil {
+		t.Fatalf("B39-P1-1 missing claims_proven row in export_meta: %v", err)
+	}
+	if cpVal != "false" {
+		t.Fatalf("B39-P1-1 expected export_meta claims_proven='false', got %q", cpVal)
 	}
 }

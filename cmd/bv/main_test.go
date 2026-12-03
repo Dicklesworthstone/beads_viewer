@@ -15009,13 +15009,16 @@ func TestPass37AndWave41_CLIReadinessActionsAndExports(t *testing.T) {
 		t.Fatalf("W41-2 --robot-burndown missing verified actions on at_risk:\n%s", bdOut)
 	}
 
-	// 5. W41-2: Correlation commands (--robot-orphans, --robot-commit, --robot-file-beads, --robot-impact, --robot-related).
+	// 5. W41-2 & A39-P1-1 & W42-2: Correlation commands (--robot-orphans, --robot-commit, --robot-file-beads, --robot-impact, --robot-related, --robot-file-hotspots, --robot-impact-network, --robot-causality).
 	orphOut, orphErr, err := runCommandWithTimeout(t, repo, exe, "--robot-orphans", "--orphans-min-score", "1")
 	if err != nil {
 		t.Fatalf("W41-2 --robot-orphans failed: %v\n%s", err, orphErr)
 	}
-	if !strings.Contains(orphOut, `"confirm_command":"bv --robot-confirm-correlation`) || !strings.Contains(orphOut, `"reject_command":"bv --robot-reject-correlation`) {
-		t.Fatalf("W41-2 --robot-orphans missing confirm/reject commands:\n%s", orphOut)
+	if !strings.Contains(orphOut, `"confirm_command":"bv --robot-confirm-correlation`) {
+		t.Fatalf("W41-2 --robot-orphans missing confirm_command:\n%s", orphOut)
+	}
+	if strings.Contains(orphOut, `"reject_command"`) {
+		t.Fatalf("A39-P1-1 unlinked --robot-orphans must NOT emit reject_command (fails closed on unlinked commits):\n%s", orphOut)
 	}
 	orphHist, orphHErr, err := runCommandWithTimeout(t, repo, exe, "--robot-orphans", "--orphans-min-score", "1", "--as-of", "HEAD")
 	if err != nil {
@@ -15028,16 +15031,19 @@ func TestPass37AndWave41_CLIReadinessActionsAndExports(t *testing.T) {
 	if err != nil {
 		t.Fatalf("W41-2 --robot-commit (linked) failed: %v\n%s", err, clErr)
 	}
-	if !strings.Contains(commitLinked, `"actions":{`) || !strings.Contains(commitLinked, `--claim`) {
-		t.Fatalf("W41-2 --robot-commit (linked) missing verified actions:\n%s", commitLinked)
+	if !strings.Contains(commitLinked, `"actions":{`) || !strings.Contains(commitLinked, `--claim`) ||
+		!strings.Contains(commitLinked, `"reject_command":"bv --robot-reject-correlation`) ||
+		!strings.Contains(commitLinked, `"ignore_command":"bv --robot-ignore-correlation`) {
+		t.Fatalf("W41-2/W42-2 --robot-commit (linked) missing verified actions or reject/ignore commands:\n%s", commitLinked)
 	}
 	commitOrphan, coErr, err := runCommandWithTimeout(t, repo, exe, "--robot-commit", orphanSHA)
 	if err != nil {
 		t.Fatalf("W41-2 --robot-commit (orphan) failed: %v\n%s", err, coErr)
 	}
-	if !strings.Contains(commitOrphan, `"orphan_candidates":[{`) || !strings.Contains(commitOrphan, `"confirm_command":"bv --robot-confirm-correlation`) {
-		t.Fatalf("W41-2 --robot-commit (orphan) expected orphan_candidates with confirm_command:\n%s", commitOrphan)
+	if !strings.Contains(commitOrphan, `"orphan_candidates":[{`) || !strings.Contains(commitOrphan, `"confirm_command":"bv --robot-confirm-correlation`) || strings.Contains(commitOrphan, `"reject_command"`) {
+		t.Fatalf("W41-2/A39-P1-1 --robot-commit (orphan) expected orphan_candidates with confirm_command and no reject_command:\n%s", commitOrphan)
 	}
+	// W42-2: Verify linked ignore_command & orphan confirm_command ACTUALLY execute cleanly (run in a copy or ignore/confirm check after read-only queries below).
 	fbOut, fbErr, err := runCommandWithTimeout(t, repo, exe, "--robot-file-beads", "auth.go", "--robot-not-ready-labels", "wip")
 	if err != nil {
 		t.Fatalf("W41-2 --robot-file-beads failed: %v\n%s", err, fbErr)
@@ -15059,8 +15065,69 @@ func TestPass37AndWave41_CLIReadinessActionsAndExports(t *testing.T) {
 	if !strings.Contains(relOut, `"actions":{`) || !strings.Contains(relOut, `--claim`) {
 		t.Fatalf("W41-2 --robot-related missing verified actions:\n%s", relOut)
 	}
-	// A38-P2-15: Historical --as-of HEAD negative checks across all enriched W41-2 commands!
+
+	// W42-2: Remaining robot CLI parity (--robot-triage --brief, --robot-file-hotspots, --robot-graph, --robot-impact-network, --robot-causality, --robot-diff) + W42-1 --export-graph suggestions!
+	briefTriOut, briefTriErr, err := runCommandWithTimeout(t, repo, exe, "--robot-triage", "--brief", "--robot-not-ready-labels", "wip")
+	if err != nil {
+		t.Fatalf("W42-2 --robot-triage --brief failed: %v\n%s", err, briefTriErr)
+	}
+	if !strings.Contains(briefTriOut, `"claimable":true`) || !strings.Contains(briefTriOut, `"priority":`) || !strings.Contains(briefTriOut, `"type":`) {
+		t.Fatalf("W42-2 --robot-triage --brief missing priority/type/claimable fields:\n%s", briefTriOut)
+	}
+	hsOut, hsErr, err := runCommandWithTimeout(t, repo, exe, "--robot-file-hotspots")
+	if err != nil {
+		t.Fatalf("W42-2 --robot-file-hotspots failed: %v\n%s", err, hsErr)
+	}
+	if !strings.Contains(hsOut, `"open_bead_ids":["`) {
+		t.Fatalf("W42-2 --robot-file-hotspots missing open_bead_ids:\n%s", hsOut)
+	}
+	rgOut, rgErr, err := runCommandWithTimeout(t, repo, exe, "--robot-graph", "--robot-not-ready-labels", "wip")
+	if err != nil {
+		t.Fatalf("W42-2 --robot-graph failed: %v\n%s", err, rgErr)
+	}
+	if !strings.Contains(rgOut, `"claimable":true`) || !strings.Contains(rgOut, `"not_ready":true`) || !strings.Contains(rgOut, `"actions":{`) {
+		t.Fatalf("W42-2 --robot-graph missing claimable/not_ready/actions:\n%s", rgOut)
+	}
+	netOut, netErr, err := runCommandWithTimeout(t, repo, exe, "--robot-impact-network", "all", "--robot-not-ready-labels", "wip")
+	if err != nil {
+		t.Fatalf("W42-2 --robot-impact-network failed: %v\n%s", err, netErr)
+	}
+	if !strings.Contains(netOut, `"actions":{`) || !strings.Contains(netOut, `--claim`) {
+		t.Fatalf("W42-2 --robot-impact-network missing verified actions:\n%s", netOut)
+	}
+	causOut, causErr, err := runCommandWithTimeout(t, repo, exe, "--robot-causality", "READY-1", "--robot-not-ready-labels", "wip")
+	if err != nil {
+		t.Fatalf("W42-2 --robot-causality failed: %v\n%s", err, causErr)
+	}
+	if !strings.Contains(causOut, `"claimable":true`) || !strings.Contains(causOut, `"actions":{`) || !strings.Contains(causOut, `--claim`) {
+		t.Fatalf("W42-2 --robot-causality missing claimable/actions:\n%s", causOut)
+	}
+	diffOut, diffErr, err := runCommandWithTimeout(t, repo, exe, "--robot-diff", "--diff-since", linkedSHA, "--robot-not-ready-labels", "wip")
+	if err != nil {
+		t.Fatalf("W42-2 --robot-diff failed: %v\n%s", err, diffErr)
+	}
+	if !strings.Contains(diffOut, `"issue_actions":{`) || !strings.Contains(diffOut, `"actions":{`) {
+		t.Fatalf("W42-2 --robot-diff missing issue_actions/actions:\n%s", diffOut)
+	}
+	egPath := filepath.Join(t.TempDir(), "graph-w42.html")
+	if _, egErr, err := runCommandWithTimeout(t, repo, exe, "--export-graph", egPath, "--robot-not-ready-labels", "wip"); err != nil {
+		t.Fatalf("W42-1 --export-graph failed: %v\n%s", err, egErr)
+	}
+	egBytes, err := os.ReadFile(egPath)
+	if err != nil {
+		t.Fatalf("read exported graph HTML: %v", err)
+	}
+	egHTML := string(egBytes)
+	if !strings.Contains(egHTML, `data-tab="hygiene"`) || !strings.Contains(egHTML, `"is_claimable":false`) || !strings.Contains(egHTML, `value="not_ready"`) {
+		t.Fatalf("W42-1/B39-P1-3 --export-graph missing hygiene tab, explicit is_claimable:false, or not_ready filter")
+	}
+
+	// A38-P2-15 & W42-2 & A40-5: Historical --as-of HEAD negative checks across all enriched commands!
 	for _, hCase := range [][]string{
+		{"--robot-triage", "--as-of", "HEAD"},
+		{"--robot-triage", "--brief", "--as-of", "HEAD"},
+		{"--robot-next", "--as-of", "HEAD"},
+		{"--robot-graph", "--as-of", "HEAD"},
 		{"--robot-insights", "--as-of", "HEAD"},
 		{"--robot-label-flow", "--as-of", "HEAD"},
 		{"--robot-burndown", "sp-w41", "--as-of", "HEAD"},
@@ -15068,13 +15135,22 @@ func TestPass37AndWave41_CLIReadinessActionsAndExports(t *testing.T) {
 		{"--robot-file-beads", "auth.go", "--as-of", "HEAD"},
 		{"--robot-impact", "auth.go", "--as-of", "HEAD"},
 		{"--robot-related", "DEP-1", "--as-of", "HEAD"},
+		{"--robot-impact-network", "all", "--as-of", "HEAD"},
+		{"--robot-causality", "READY-1", "--as-of", "HEAD"},
+		{"--robot-diff", "--diff-since", linkedSHA, "--as-of", "HEAD"},
 	} {
 		hOut, hErr, err := runCommandWithTimeout(t, repo, exe, hCase...)
 		if err != nil {
-			t.Fatalf("A38-P2-15 historical %v failed: %v\n%s", hCase, err, hErr)
+			t.Fatalf("A38-P2-15/W42-2 historical %v failed: %v\n%s", hCase, err, hErr)
 		}
-		if strings.Contains(hOut, `"claimable":true`) || strings.Contains(hOut, `"actions":{`) || strings.Contains(hOut, `"confirm_command"`) {
-			t.Fatalf("A38-P2-15 historical %v leaked claimable/actions/confirm_command:\n%s", hCase, hOut)
+		isTriageCmd := len(hCase) > 0 && hCase[0] == "--robot-triage"
+		leakedActions := strings.Contains(hOut, `"claim":{`) || strings.Contains(hOut, `"show":{`) ||
+			(!isTriageCmd && strings.Contains(hOut, `"actions":{`))
+		if strings.Contains(hOut, `"claimable":true`) || leakedActions || strings.Contains(hOut, `"confirm_command"`) || strings.Contains(hOut, `"reject_command"`) || strings.Contains(hOut, `"ignore_command"`) {
+			t.Fatalf("A38-P2-15/W42-2 historical %v leaked claimable/actions/correlation commands:\n%s", hCase, hOut)
+		}
+		if isTriageCmd && !strings.Contains(hOut, `"historical snapshot is read-only"`) {
+			t.Fatalf("A39-P2-8 historical %v expected explicit historical snapshot is read-only unavailable_reason:\n%s", hCase, hOut)
 		}
 	}
 
@@ -15141,22 +15217,43 @@ func TestPass37AndWave41_CLIReadinessActionsAndExports(t *testing.T) {
 		want string
 	}{
 		{cmd: "robot-triage", want: `"top_handoff_blockers"`},
+		{cmd: "robot-triage", want: `"staleness"`},
+		{cmd: "robot-triage", want: `"bottleneck_repos"`},
 		{cmd: "robot-triage", want: `"not_ready"`},
 		{cmd: "robot-forecast", want: `"actions"`},
+		{cmd: "robot-graph", want: `"in_cycle"`},
+		{cmd: "robot-graph", want: `"claimable"`},
+		{cmd: "robot-diff", want: `"issue_actions"`},
 		{cmd: "robot-insights", want: `"top_handoff_blockers"`},
 		{cmd: "robot-insights", want: `"not_ready"`},
 		{cmd: "robot-label-flow", want: `"claimable"`},
 		{cmd: "robot-burndown", want: `"actions"`},
 		{cmd: "robot-orphans", want: `"confirm_command"`},
-		{cmd: "robot-commit", want: `"actions"`},
+		{cmd: "robot-commit", want: `"reject_command"`},
+		{cmd: "robot-commit", want: `"ignore_command"`},
+		{cmd: "robot-file-hotspots", want: `"open_bead_ids"`},
+		{cmd: "robot-file-hotspots", want: `"co_changed"`},
 		{cmd: "robot-file-beads", want: `"actions"`},
 		{cmd: "robot-impact", want: `"actions"`},
 		{cmd: "robot-related", want: `"actions"`},
+		{cmd: "robot-impact-network", want: `"actions"`},
+		{cmd: "robot-causality", want: `"actions"`},
 	} {
 		scOut, scErr, err := runCommandWithTimeout(t, repo, exe, "--robot-schema", "--schema-command", sc.cmd)
 		if err != nil || !strings.Contains(scOut, sc.want) {
-			t.Fatalf("W41-2 schema %s missing %q: err=%v stderr=%s", sc.cmd, sc.want, err, scErr)
+			t.Fatalf("W41-2/W42-2 schema %s missing %q: err=%v stderr=%s", sc.cmd, sc.want, err, scErr)
 		}
+		if sc.cmd == "robot-orphans" && strings.Contains(scOut, `"reject_command"`) {
+			t.Fatalf("A39-P1-1 robot-orphans schema must not advertise reject_command:\n%s", scOut)
+		}
+	}
+
+	// 8b. A39-P1-1 & W42-2: Execute emitted orphan confirm_command AND linked commit ignore_command live!
+	if _, cfErr, err := runCommandWithTimeout(t, repo, exe, "--robot-confirm-correlation", orphanSHA+":READY-1"); err != nil {
+		t.Fatalf("A39-P1-1 executing orphan confirm_command failed: %v\n%s", err, cfErr)
+	}
+	if _, igErr, err := runCommandWithTimeout(t, repo, exe, "--robot-ignore-correlation", linkedSHA+":READY-1"); err != nil {
+		t.Fatalf("W42-2 executing linked commit ignore_command failed: %v\n%s", err, igErr)
 	}
 
 	// 9. Provisional/partial .beads/issues.jsonl (1 corrupt line out of 11 < 10% abort threshold -> claim_safe=false
@@ -15176,5 +15273,27 @@ func TestPass37AndWave41_CLIReadinessActionsAndExports(t *testing.T) {
 	}
 	if !strings.Contains(provFC, `"claim_safe":false`) || strings.Contains(provFC, `'--claim'`) || !strings.Contains(provFC, `'show' '--json'`) {
 		t.Fatalf("W41-2 provisional --robot-forecast must withhold --claim while keeping show:\n%s", provFC)
+	}
+}
+
+func TestPass39BlockedHistoryStateMachineEdgeCases(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(2 * time.Hour)
+	t2 := t1.Add(3 * time.Hour)
+	events := []correlation.BeadEvent{
+		{EventType: correlation.EventCreated, Timestamp: t0, After: &correlation.HistoricalIssueState{Status: "open"}},
+		// Enter blocked with zero timestamp first, then a second blocked edit at t1 — must NOT double-count transitions!
+		{EventType: correlation.EventModified, Timestamp: time.Time{}, After: &correlation.HistoricalIssueState{Status: "blocked"}},
+		{EventType: correlation.EventModified, Timestamp: t1, After: &correlation.HistoricalIssueState{Status: "blocked"}},
+		// Claim at t2 using non-nil After with empty Status -> must fall back to EventType (in_progress)!
+		{EventType: correlation.EventClaimed, Timestamp: t2, After: &correlation.HistoricalIssueState{Status: ""}},
+		{EventType: correlation.EventClosed, Timestamp: t2.Add(time.Hour), After: &correlation.HistoricalIssueState{Status: "closed"}},
+	}
+	bh, bt := computeBlockedCycleTime(events, "closed", t2.Add(2*time.Hour))
+	if bt != 1 {
+		t.Fatalf("A39-P1-4 expected BlockedTransitions=1 (no double-count on zero-ts blocked edit), got %d", bt)
+	}
+	if bh == nil || *bh < 2.9 || *bh > 3.1 {
+		t.Fatalf("A39-P1-4 expected BlockedHours≈3.0h (t1->t2 via empty After.Status fallback), got %v", bh)
 	}
 }

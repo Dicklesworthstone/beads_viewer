@@ -364,7 +364,7 @@ func (m *Model) renderSprintDashboardWithFocus(keepBeadVisible bool) string {
 					metaParts = append(metaParts, fmt.Sprintf("%dm", *iss.EstimatedMinutes))
 				}
 			}
-			if !isClosed && !iss.IsTemplate && !iss.Pinned && iss.Status != model.StatusPinned {
+			if !isClosed && !iss.IsTemplate && !iss.Pinned && iss.Status != model.StatusPinned && !iss.Ephemeral {
 				if sig, ok := riskMap[iss.ID]; ok && sig.CompositeRisk >= 0.5 {
 					metaParts = append(metaParts, fmt.Sprintf("⚠%.0f%%", sig.CompositeRisk*100))
 				}

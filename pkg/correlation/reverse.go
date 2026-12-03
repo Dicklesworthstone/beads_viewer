@@ -31,15 +31,17 @@ type CommitBeadResult struct {
 
 // RelatedBead represents a bead related to a commit.
 type RelatedBead struct {
-	BeadID     string              `json:"bead_id"`
-	BeadTitle  string              `json:"bead_title"`
-	BeadStatus string              `json:"bead_status"`
-	Claimable  bool                `json:"claimable"`
-	NotReady   bool                `json:"not_ready,omitempty"`
-	Actions    *model.IssueActions `json:"actions,omitempty"`
-	Method     CorrelationMethod   `json:"method"`
-	Confidence float64             `json:"confidence"`
-	Reason     string              `json:"reason"`
+	BeadID        string              `json:"bead_id"`
+	BeadTitle     string              `json:"bead_title"`
+	BeadStatus    string              `json:"bead_status"`
+	Claimable     bool                `json:"claimable"`
+	NotReady      bool                `json:"not_ready,omitempty"`
+	Actions       *model.IssueActions `json:"actions,omitempty"`
+	Method        CorrelationMethod   `json:"method"`
+	Confidence    float64             `json:"confidence"`
+	Reason        string              `json:"reason"`
+	RejectCommand string              `json:"reject_command,omitempty"`
+	IgnoreCommand string              `json:"ignore_command,omitempty"`
 }
 
 // ReverseLookup provides reverse lookup from commits to beads.

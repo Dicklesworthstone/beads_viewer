@@ -125,15 +125,31 @@ type SnapshotDiff struct {
 
 	// Summary statistics
 	Summary DiffSummary `json:"summary"`
+
+	// IssueActions maps active/changed issue IDs (new, reopened, modified) to their
+	// live readiness state and authority-gated verified tracker commands (W42-2).
+	IssueActions map[string]DiffIssueAction `json:"issue_actions,omitempty"`
+}
+
+// DiffIssueAction carries readiness and verified tracker actions for a changed issue in a diff.
+type DiffIssueAction struct {
+	Status    string              `json:"status"`
+	Claimable bool                `json:"claimable"`
+	NotReady  bool                `json:"not_ready,omitempty"`
+	Actions   *model.IssueActions `json:"actions,omitempty"`
 }
 
 // ModifiedIssue captures what changed in an issue
 type ModifiedIssue struct {
-	IssueID  string        `json:"issue_id"`
-	Title    string        `json:"title"`
-	Changes  []FieldChange `json:"changes"`
-	OldIssue model.Issue   `json:"-"` // Full old state (not serialized to keep diff concise)
-	NewIssue model.Issue   `json:"-"` // Full new state
+	IssueID   string              `json:"issue_id"`
+	Title     string              `json:"title"`
+	Status    string              `json:"status,omitempty"`
+	Claimable bool                `json:"claimable,omitempty"`
+	NotReady  bool                `json:"not_ready,omitempty"`
+	Actions   *model.IssueActions `json:"actions,omitempty"`
+	Changes   []FieldChange       `json:"changes"`
+	OldIssue  model.Issue         `json:"-"` // Full old state (not serialized to keep diff concise)
+	NewIssue  model.Issue         `json:"-"` // Full new state
 }
 
 // FieldChange describes a single field change

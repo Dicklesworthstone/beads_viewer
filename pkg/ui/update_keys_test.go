@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/beads_viewer/pkg/analysis"
+	"github.com/Dicklesworthstone/beads_viewer/pkg/correlation"
+	"github.com/Dicklesworthstone/beads_viewer/pkg/drift"
 	"github.com/Dicklesworthstone/beads_viewer/pkg/model"
 	"github.com/Dicklesworthstone/beads_viewer/pkg/version"
 	tea "github.com/charmbracelet/bubbletea"
@@ -542,5 +544,145 @@ func TestForceRefreshDetachesStoppedBackgroundWorker(t *testing.T) {
 	}
 	if m.statusMsg != "Refresh unavailable" || !m.statusIsError {
 		t.Fatalf("stopped-worker refresh status=%q error=%v", m.statusMsg, m.statusIsError)
+	}
+}
+
+func TestWave42AndPass39TUIOperatorParity(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	issues := []model.Issue{
+		{
+			ID: "ROOT-1", Title: "Actionable root blocker", Status: model.StatusOpen, Priority: 1,
+			IssueType: model.TypeTask, CreatedAt: now.Add(-48 * time.Hour), UpdatedAt: now,
+		},
+		{
+			ID: "BLOCKED-1", Title: "Blocked downstream task", Status: model.StatusOpen, Priority: 1,
+			IssueType: model.TypeTask, CreatedAt: now.Add(-24 * time.Hour), UpdatedAt: now,
+			Dependencies: []*model.Dependency{{IssueID: "BLOCKED-1", DependsOnID: "ROOT-1", Type: model.DepBlocks}},
+		},
+		{
+			ID: "NR-1", Title: "Draft not-ready task", Status: model.StatusOpen, Priority: 2,
+			IssueType: model.TypeTask, Labels: []string{"wip"}, CreatedAt: now.Add(-24 * time.Hour), UpdatedAt: now,
+		},
+		{
+			ID: "EPH-1", Title: "Ephemeral scratch", Status: model.StatusOpen, Priority: 0,
+			IssueType: model.TypeTask, Ephemeral: true, CreatedAt: now.Add(-90 * 24 * time.Hour), UpdatedAt: now.Add(-60 * 24 * time.Hour),
+		},
+	}
+
+	m := NewModel(issues, nil, "")
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+	m = updated.(*Model)
+	press := func(key string) {
+		t.Helper()
+		updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)})
+		m = updated.(*Model)
+	}
+
+	// 1. A39-P1-5: NewModel initializes insightsPanel readiness; Ephemeral EPH-1 excluded from activeScopeRiskMap & Insights watchlist.
+	if m.insightsPanel.readiness == nil {
+		t.Fatal("A39-P1-5 expected insightsPanel readiness to be initialized")
+	}
+	if _, hasEph := m.activeScopeRiskMap()["EPH-1"]; hasEph {
+		t.Fatal("A39-P2-9 Ephemeral EPH-1 must be excluded from activeScopeRiskMap")
+	}
+
+	// 2. W42-4: focusDetail W toggles Batch What-If, and B jumps directly to actionable root blocker ROOT-1!
+	m.selectListIssueByID("BLOCKED-1")
+	m.focused = focusDetail
+	m.updateViewportContent()
+	press("W")
+	if !m.listWhatIfBatchSet["BLOCKED-1"] {
+		t.Fatalf("W42-4 pressing W in focusDetail must toggle BLOCKED-1 in Batch What-If, got set=%v", m.listWhatIfBatchSet)
+	}
+	press("B")
+	sel := m.selectedIssueForAction()
+	if sel == nil || sel.ID != "ROOT-1" {
+		t.Fatalf("W42-4 pressing B in focusDetail on BLOCKED-1 must jump to root blocker ROOT-1, got %+v (status=%q)", sel, m.statusMsg)
+	}
+
+	// 3. W42-4: Alerts & Hygiene modal (!) f filter cycles severity on Tab 0 and type on Tab 1;
+	//    dismissing last item under active severity filter must NOT auto-close modal while unfiltered alerts remain!
+	m.alerts = []drift.Alert{
+		{Type: drift.AlertStaleIssue, Severity: drift.SeverityCritical, IssueID: "ROOT-1", Message: "Crit alert"},
+		{Type: drift.AlertStaleIssue, Severity: drift.SeverityWarning, IssueID: "BLOCKED-1", Message: "Warn alert"},
+	}
+	m.suggestionsCache = []analysis.Suggestion{
+		{Type: analysis.SuggestionCycleWarning, TargetBead: "ROOT-1", Summary: "Cycle warn"},
+		{Type: analysis.SuggestionStaleCleanup, TargetBead: "BLOCKED-1", Summary: "Stale item"},
+	}
+	m.suggestionsCacheLoaded = true
+	m.suggestionsCacheGen = m.semanticDataGeneration
+	m.suggestionsCacheScope = m.etaScopeKey()
+	m.recomputeVisibleAlertCounts()
+
+	press("!")
+	if !m.showAlertsPanel || m.alertsTab != 0 {
+		t.Fatalf("expected Alerts panel open on Tab 0, show=%v tab=%d", m.showAlertsPanel, m.alertsTab)
+	}
+	press("f")
+	if m.alertsSeverityFilter != string(drift.SeverityCritical) || len(m.filteredModalAlerts()) != 1 {
+		t.Fatalf("W42-4 expected critical filter with 1 alert, filter=%q count=%d", m.alertsSeverityFilter, len(m.filteredModalAlerts()))
+	}
+	// Dismiss the only critical alert while a warning alert still exists -> modal MUST stay open!
+	press("d")
+	if !m.showAlertsPanel || len(m.filteredModalAlerts()) != 0 || len(m.activeScopedAlerts()) != 1 {
+		t.Fatalf("W42-4 dismissing last filtered alert must keep modal open while unfiltered alerts exist: show=%v filtered=%d total=%d",
+			m.showAlertsPanel, len(m.filteredModalAlerts()), len(m.activeScopedAlerts()))
+	}
+	// Cycle filter to warning -> sees the remaining warning alert!
+	press("f")
+	if m.alertsSeverityFilter != string(drift.SeverityWarning) || len(m.filteredModalAlerts()) != 1 {
+		t.Fatalf("W42-4 expected warning filter with 1 alert, filter=%q count=%d", m.alertsSeverityFilter, len(m.filteredModalAlerts()))
+	}
+	// Switch to Tab 1 (Suggestions) and cycle type filter with f -> cycle!
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = updated.(*Model)
+	if m.alertsTab != 1 {
+		t.Fatalf("expected Tab to switch to suggestions tab 1, got %d", m.alertsTab)
+	}
+	press("f")
+	if m.suggestionsTypeFilter != "cycle" || len(m.filteredModalSuggestions()) != 1 || m.filteredModalSuggestions()[0].Type != analysis.SuggestionCycleWarning {
+		t.Fatalf("W42-4 expected cycle suggestion filter, filter=%q got=%+v", m.suggestionsTypeFilter, m.filteredModalSuggestions())
+	}
+	press("q")
+
+	// 4. W42-4: History Hotspots (H) J/K open-bead selection + o jump directly to selected bead detail!
+	histReport := &correlation.HistoryReport{
+		Histories: map[string]correlation.BeadHistory{
+			"ROOT-1": {
+				BeadID: "ROOT-1", Title: "Actionable root blocker", Status: "open",
+				Commits: []correlation.CorrelatedCommit{{SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ShortSHA: "aaaaaaa", Files: []correlation.FileChange{{Path: "pkg/core.go", Action: "M"}}}},
+			},
+			"BLOCKED-1": {
+				BeadID: "BLOCKED-1", Title: "Blocked downstream task", Status: "open",
+				Commits: []correlation.CorrelatedCommit{{SHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", ShortSHA: "bbbbbbb", Files: []correlation.FileChange{{Path: "pkg/core.go", Action: "M"}}}},
+			},
+		},
+	}
+	m.historyView.SetReportAndIssues(histReport, issues)
+	m.historyReportDataGeneration = m.semanticDataGeneration
+	m.isHistoryView = true
+	m.focused = focusHistory
+	press("H")
+	if !m.historyView.IsHotspotsMode() {
+		t.Fatal("W42-4 expected H to enter Hotspots mode")
+	}
+	firstID := m.historyView.SelectedHotspotBeadID()
+	press("J")
+	secondID := m.historyView.SelectedHotspotBeadID()
+	if firstID == "" || secondID == "" || firstID == secondID {
+		t.Fatalf("W42-4 J in Hotspots mode must move selection between open beads: first=%q second=%q", firstID, secondID)
+	}
+	press("K")
+	if backID := m.historyView.SelectedHotspotBeadID(); backID != firstID {
+		t.Fatalf("W42-4 K in Hotspots mode must return to first open bead %q, got %q", firstID, backID)
+	}
+	press("J")
+	press("o")
+	if m.isHistoryView || m.focused != focusDetail {
+		t.Fatalf("W42-4 pressing o in Hotspots mode must exit History into focusDetail, isHistory=%v focus=%v", m.isHistoryView, m.focused)
+	}
+	if jumped := m.selectedIssueForAction(); jumped == nil || jumped.ID != secondID {
+		t.Fatalf("W42-4 pressing o in Hotspots mode must open selected bead %q, got %+v", secondID, jumped)
 	}
 }

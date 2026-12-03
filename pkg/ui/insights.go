@@ -2890,7 +2890,7 @@ func (m *InsightsModel) renderPriorityExtrasMD() string {
 			if rs.CompositeRisk < 0.50 {
 				continue
 			}
-			if iss := m.issueMap[id]; iss == nil || isClosedLikeStatus(iss.Status) || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned {
+			if iss := m.issueMap[id]; iss == nil || isClosedLikeStatus(iss.Status) || iss.IsTemplate || iss.Pinned || iss.Status == model.StatusPinned || iss.Ephemeral {
 				continue
 			}
 			highRisks = append(highRisks, riskRow{

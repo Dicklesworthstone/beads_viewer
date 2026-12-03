@@ -1256,7 +1256,7 @@
           </div>
 
           <!-- Active Critical Path, Structural, Risk, Diff & Repo Filter Pills -->
-          <div x-show="filters.criticalPath || filters.repo || filters.inCycle || filters.overdue || filters.articulation || filters.highRisk || (hasDiff && filters.changedOnly)" class="mt-2 flex flex-wrap items-center gap-2">
+          <div x-show="filters.criticalPath || filters.repo || filters.inCycle || filters.overdue || filters.articulation || filters.highRisk || filters.claimable || filters.notReady || (hasDiff && filters.changedOnly)" class="mt-2 flex flex-wrap items-center gap-2">
             <button x-show="filters.criticalPath" @click="clearCriticalPathFilter()"
                     class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-red-100 dark:bg-red-900/40 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 hover:bg-red-200 dark:hover:bg-red-900/60 transition-colors"
                     title="Remove Critical Path filter">
@@ -1285,6 +1285,18 @@
                     class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-red-100 dark:bg-red-900/40 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 hover:bg-red-200 dark:hover:bg-red-900/60 transition-colors"
                     title="Remove High Risk filter">
               <span>⚠ High Risk</span>
+              <span aria-hidden="true">×</span>
+            </button>
+            <button x-show="filters.claimable" id="active-claimable-filter-pill" @click="filters.claimable = false; applyFilter()"
+                    class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-200 dark:hover:bg-emerald-900/60 transition-colors"
+                    title="Remove Claimable filter">
+              <span>✓ Claimable</span>
+              <span aria-hidden="true">×</span>
+            </button>
+            <button x-show="filters.notReady" id="active-not-ready-filter-pill" @click="filters.notReady = false; applyFilter()"
+                    class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800 hover:bg-amber-200 dark:hover:bg-amber-900/60 transition-colors"
+                    title="Remove Not-Ready filter">
+              <span>⏸ Not-Ready</span>
               <span aria-hidden="true">×</span>
             </button>
             <button x-show="hasDiff && filters.changedOnly" id="active-changed-filter-pill" @click="filters.changedOnly = false; applyFilter()"
@@ -1441,6 +1453,22 @@
               <div class="col-span-2 sm:col-span-1">
                 <label class="block text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">Signals</label>
                 <div class="flex flex-wrap gap-1.5">
+                  <button id="filter-claimable-btn" type="button"
+                          @click="filters.claimable = !filters.claimable; if (filters.claimable) filters.notReady = false; applyFilter()"
+                          :aria-pressed="filters.claimable"
+                          :class="filters.claimable ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white dark:bg-gray-700 text-gray-700 dark:text-gray-300 border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-600'"
+                          class="px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors"
+                          title="Filter to claimable issues ready for immediate execution">
+                    ✓ Claimable
+                  </button>
+                  <button id="filter-not-ready-btn" type="button"
+                          @click="filters.notReady = !filters.notReady; if (filters.notReady) filters.claimable = false; applyFilter()"
+                          :aria-pressed="filters.notReady"
+                          :class="filters.notReady ? 'bg-amber-600 text-white border-amber-600' : 'bg-white dark:bg-gray-700 text-gray-700 dark:text-gray-300 border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-600'"
+                          class="px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors"
+                          title="Filter to issues excluded from claims by a not-ready label">
+                    ⏸ Not-Ready
+                  </button>
                   <button id="filter-in-cycle-btn" type="button"
                           @click="filters.inCycle = !filters.inCycle; applyFilter()"
                           :class="filters.inCycle ? 'bg-rose-600 text-white border-rose-600' : 'bg-white dark:bg-gray-700 text-gray-700 dark:text-gray-300 border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-600'"
@@ -1527,9 +1555,87 @@
                 Tree
               </button>
             </div>
+            <!-- Filtered client-side export menu (W42-3) -->
+            <div class="relative" @click.outside="issuesExportMenuOpen = false">
+              <button type="button"
+                      id="issues-export-btn"
+                      @click="issuesExportMenuOpen = !issuesExportMenuOpen"
+                      :aria-expanded="issuesExportMenuOpen"
+                      aria-haspopup="menu"
+                      :disabled="totalIssues === 0"
+                      class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs font-medium text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors">
+                <span>⬇ Export</span>
+                <span aria-hidden="true">▾</span>
+              </button>
+              <div x-show="issuesExportMenuOpen"
+                   x-cloak
+                   id="issues-export-menu"
+                   role="menu"
+                   class="absolute right-0 mt-1 w-40 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 shadow-lg py-1 z-30 text-xs">
+                <button type="button" id="issues-export-csv" role="menuitem"
+                        @click="downloadFilteredIssues('csv')"
+                        class="w-full text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200">
+                  CSV (.csv)
+                </button>
+                <button type="button" id="issues-export-json" role="menuitem"
+                        @click="downloadFilteredIssues('json')"
+                        class="w-full text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200">
+                  JSON (.json)
+                </button>
+                <button type="button" id="issues-export-md" role="menuitem"
+                        @click="downloadFilteredIssues('markdown')"
+                        class="w-full text-left px-3 py-1.5 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200">
+                  Markdown (.md)
+                </button>
+              </div>
+            </div>
             <div x-show="issuesViewMode === 'list'" class="text-xs sm:text-sm text-gray-500">
               Page <span x-text="page"></span> of <span x-text="Math.ceil(totalIssues / pageSize) || 1"></span>
             </div>
+          </div>
+        </div>
+
+        <!-- Sticky Issues-View Batch What-If Bar (W42-5) -->
+        <div id="issues-batch-whatif-bar"
+             x-show="modalWhatIfBatchIds.length > 0 && modalWhatIfBatchResult"
+             x-cloak
+             class="mb-4 rounded-xl border border-violet-200 dark:border-violet-800/70 bg-violet-50/90 dark:bg-violet-950/40 px-4 py-3 text-xs space-y-2 shadow-sm">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+              <span class="font-semibold text-violet-900 dark:text-violet-200">⚡ Batch What-If (<span x-text="modalWhatIfBatchIds.length"></span>)</span>
+              <template x-for="bid in modalWhatIfBatchIds" :key="'ibw-' + bid">
+                <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white dark:bg-gray-800 border border-violet-200 dark:border-violet-700 font-mono text-[11px] text-violet-800 dark:text-violet-200">
+                  <button type="button" @click="showIssue(bid)" class="hover:underline" x-text="bid"></button>
+                  <button type="button" @click="toggleModalWhatIfBatch(bid)" :aria-label="'Remove ' + bid + ' from Batch What-If'" class="text-violet-500 hover:text-rose-600 font-bold">×</button>
+                </span>
+              </template>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 min-w-0 max-w-full font-mono">
+              <span class="text-violet-800 dark:text-violet-200">Direct <strong x-text="'+' + (modalWhatIfBatchResult?.direct_unblocks || 0)"></strong></span>
+              <span class="text-violet-800 dark:text-violet-200">Cascade <strong x-text="'+' + (modalWhatIfBatchResult?.transitive_unblocks || 0)"></strong></span>
+              <span x-show="(modalWhatIfBatchResult?.synergy_unblocks || 0) > 0"
+                    data-batch-synergy
+                    class="px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 font-semibold"
+                    x-text="'✨ +' + (modalWhatIfBatchResult?.synergy_unblocks || 0) + ' synergy'"></span>
+              <span class="px-1.5 py-0.5 rounded bg-white/80 dark:bg-gray-800 text-violet-700 dark:text-violet-300 border border-violet-200 dark:border-violet-700"
+                    x-text="'Δ‖ ' + ((modalWhatIfBatchResult?.parallel_gain || 0) > 0 ? '+' : '') + (modalWhatIfBatchResult?.parallel_gain || 0)"></span>
+              <button type="button" id="issues-batch-whatif-clear"
+                      @click="clearModalWhatIfBatch()"
+                      class="px-2 py-0.5 rounded border border-violet-300 dark:border-violet-700 bg-white dark:bg-gray-800 text-violet-700 dark:text-violet-200 hover:bg-violet-100 dark:hover:bg-violet-900/50 font-sans font-medium">
+                Clear
+              </button>
+            </div>
+          </div>
+          <div x-show="(modalWhatIfBatchResult?.unblocked_issue_ids?.length || 0) > 0" class="flex flex-wrap items-center gap-1.5">
+            <span class="text-[11px] font-medium text-violet-700 dark:text-violet-300">Unlocks:</span>
+            <template x-for="uid in (modalWhatIfBatchResult?.unblocked_issue_ids || []).slice(0, 8)" :key="'ibw-unlock-' + uid">
+              <button type="button" @click="showIssue(uid)"
+                      class="px-1.5 py-0.5 rounded bg-white dark:bg-gray-800 border border-emerald-200 dark:border-emerald-800 font-mono text-[11px] text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-900/30"
+                      x-text="uid"></button>
+            </template>
+            <span x-show="(modalWhatIfBatchResult?.unblocked_issue_ids?.length || 0) > 8"
+                  class="text-[11px] text-violet-600 dark:text-violet-400"
+                  x-text="'+' + ((modalWhatIfBatchResult?.unblocked_issue_ids?.length || 0) - 8) + ' more'"></span>
           </div>
         </div>
 
@@ -1543,8 +1649,8 @@
                    @click="focusedIssueIndex = idx; showIssue(issue.id)"
                    role="button"
                    tabindex="0"
-                   @keydown.enter="focusedIssueIndex = idx; showIssue(issue.id)"
-                   @keydown.space.prevent="focusedIssueIndex = idx; showIssue(issue.id)"
+                   @keydown.enter.self="focusedIssueIndex = idx; showIssue(issue.id)"
+                   @keydown.space.self.prevent="focusedIssueIndex = idx; showIssue(issue.id)"
                    :aria-label="'View issue ' + issue.id + ': ' + issue.title">
                 <!-- Mobile: stacked layout, Desktop: side-by-side -->
                 <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2 sm:gap-0">
@@ -1582,6 +1688,17 @@
                       <span class="sm:hidden px-2 py-0.5 text-xs font-medium rounded-full"
                             :class="statusBadgeClass(issue.status)"
                             x-text="issue.status"></span>
+                      <button x-show="graphReady && isActiveNodeStatus(issue.status)"
+                              type="button"
+                              data-issues-whatif-toggle
+                              :data-whatif-issue="issue.id"
+                              @click.stop="toggleModalWhatIfBatch(issue.id)"
+                              :aria-pressed="isInModalWhatIfBatch(issue.id)"
+                              :aria-label="(isInModalWhatIfBatch(issue.id) ? 'Remove ' : 'Add ') + issue.id + ' in Batch What-If'"
+                              :title="isInModalWhatIfBatch(issue.id) ? 'Remove from Batch What-If queue (W)' : 'Add to Batch What-If queue (W)'"
+                              :class="isInModalWhatIfBatch(issue.id) ? 'bg-violet-600 text-white border-violet-600' : 'bg-white dark:bg-gray-700 text-violet-700 dark:text-violet-300 border-violet-200 dark:border-violet-700 hover:bg-violet-50 dark:hover:bg-violet-900/30'"
+                              class="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded border transition-colors shrink-0"
+                              x-text="isInModalWhatIfBatch(issue.id) ? '✓W' : '+W'"></button>
                     </div>
                     <h3 class="font-medium mt-1 text-sm sm:text-base" x-text="issue.title"></h3>
                     <!-- Render markdown inline (no block elements) for excerpt, with line-clamp -->
@@ -1728,13 +1845,29 @@
                 </header>
                 <div class="p-2.5 space-y-2 max-h-[68vh] overflow-y-auto">
                   <template x-for="issue in col.items" :key="'board-' + issue.id">
-                    <button type="button"
-                            @click="showIssue(issue.id)"
-                            class="w-full text-left p-3 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/60 dark:bg-gray-900/40 hover:border-beads-400 dark:hover:border-beads-500 hover:bg-white dark:hover:bg-gray-800 transition-colors">
+                    <div role="button"
+                         tabindex="0"
+                         @click="showIssue(issue.id)"
+                         @keydown.enter.self="showIssue(issue.id)"
+                         @keydown.space.self.prevent="showIssue(issue.id)"
+                         :aria-label="'View issue ' + issue.id + ': ' + issue.title"
+                         class="w-full text-left p-3 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/60 dark:bg-gray-900/40 hover:border-beads-400 dark:hover:border-beads-500 hover:bg-white dark:hover:bg-gray-800 transition-colors cursor-pointer">
                       <div class="flex items-center justify-between gap-2 mb-1">
                         <span class="text-[11px] font-mono font-semibold text-beads-600 dark:text-beads-400 truncate" x-text="issue.id"></span>
-                        <span class="px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 bg-gray-200/80 dark:bg-gray-700 text-gray-700 dark:text-gray-200"
-                              x-text="'P' + issue.priority"></span>
+                        <div class="flex items-center gap-1 shrink-0">
+                          <button x-show="graphReady && isActiveNodeStatus(issue.status)"
+                                  type="button"
+                                  data-issues-whatif-toggle
+                                  :data-whatif-issue="issue.id"
+                                  @click.stop="toggleModalWhatIfBatch(issue.id)"
+                                  :aria-pressed="isInModalWhatIfBatch(issue.id)"
+                                  :title="isInModalWhatIfBatch(issue.id) ? 'Remove from Batch What-If' : 'Add to Batch What-If'"
+                                  :class="isInModalWhatIfBatch(issue.id) ? 'bg-violet-600 text-white border-violet-600' : 'bg-white dark:bg-gray-800 text-violet-700 dark:text-violet-300 border-violet-200 dark:border-violet-700 hover:bg-violet-50 dark:hover:bg-violet-900/30'"
+                                  class="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold border transition-colors"
+                                  x-text="isInModalWhatIfBatch(issue.id) ? '✓W' : '+W'"></button>
+                          <span class="px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 bg-gray-200/80 dark:bg-gray-700 text-gray-700 dark:text-gray-200"
+                                x-text="'P' + issue.priority"></span>
+                        </div>
                       </div>
                       <div class="text-xs font-medium text-gray-900 dark:text-gray-100 line-clamp-2" x-text="issue.title"></div>
                       <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-gray-500 dark:text-gray-400">
@@ -1751,7 +1884,7 @@
                         <span x-show="formatRiskPill(issue)" :class="riskBadgeClass(issue.risk_score)" class="px-1.5 py-0.5 rounded" x-text="formatRiskPill(issue)"></span>
                         <span x-show="formatETAPillCompact(issue)" class="text-sky-600 dark:text-sky-400" x-text="formatETAPillCompact(issue)"></span>
                       </div>
-                    </button>
+                    </div>
                   </template>
                   <div x-show="col.items.length === 0" class="py-6 text-center text-xs text-gray-400 dark:text-gray-500">
                     Empty
@@ -1840,6 +1973,16 @@
                         class="px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/60"
                         :title="row.closedDescendants + ' of ' + row.totalDescendants + ' descendants closed'"
                         x-text="'[' + row.closedDescendants + '/' + row.totalDescendants + ']'"></span>
+                  <button x-show="graphReady && isActiveNodeStatus(row.issue.status)"
+                          type="button"
+                          data-issues-whatif-toggle
+                          :data-whatif-issue="row.issue.id"
+                          @click.stop="toggleModalWhatIfBatch(row.issue.id)"
+                          :aria-pressed="isInModalWhatIfBatch(row.issue.id)"
+                          :title="isInModalWhatIfBatch(row.issue.id) ? 'Remove from Batch What-If' : 'Add to Batch What-If'"
+                          :class="isInModalWhatIfBatch(row.issue.id) ? 'bg-violet-600 text-white border-violet-600' : 'bg-white dark:bg-gray-700 text-violet-700 dark:text-violet-300 border-violet-200 dark:border-violet-700 hover:bg-violet-50 dark:hover:bg-violet-900/30'"
+                          class="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold border transition-colors"
+                          x-text="isInModalWhatIfBatch(row.issue.id) ? '✓W' : '+W'"></button>
                   <span class="px-2 py-0.5 rounded bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300" x-text="row.issue.status"></span>
                 </div>
               </div>
@@ -2542,20 +2685,21 @@
               <div class="text-[11px] font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400 mb-2">Top Cross-Repo Blockers</div>
               <div class="flex flex-wrap gap-2">
                 <template x-for="hb in (getCrossRepoFlow()?.top_handoff_blockers || []).slice(0, 6)" :key="'cr-hb-' + hb.issue_id + '-' + (hb.not_ready ? 1 : 0) + '-' + (hb.claimable ? 1 : 0)">
-                  <div class="inline-flex items-center gap-1 rounded-lg bg-indigo-50 dark:bg-indigo-900/30 border border-indigo-200/70 dark:border-indigo-800/50 pr-1">
+                  <div class="inline-flex flex-wrap items-center gap-1 rounded-lg bg-indigo-50 dark:bg-indigo-900/30 border border-indigo-200/70 dark:border-indigo-800/50 pr-1 max-w-full min-w-0">
                     <button type="button"
                             @click="showIssue(hb.issue_id)"
-                            class="px-2.5 py-1 rounded-l-lg hover:bg-indigo-100 dark:hover:bg-indigo-900/50 text-xs text-left transition-colors inline-flex items-center gap-1">
-                      <span class="font-mono font-bold text-indigo-700 dark:text-indigo-300" x-text="hb.issue_id"></span>
-                      <span class="text-gray-500 dark:text-gray-400" x-text="'(' + hb.source_repo + ' → ' + (hb.blocked_repos || []).join(',') + ': ' + hb.blocked_count + ')'"></span>
-                      <span x-show="hb.not_ready" data-cross-repo-not-ready class="px-1 py-0.5 rounded bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 text-[10px] font-mono">[not-ready]</span>
+                            class="px-2.5 py-1 rounded-l-lg hover:bg-indigo-100 dark:hover:bg-indigo-900/50 text-xs text-left transition-colors inline-flex flex-wrap items-center gap-1 min-w-0 max-w-full">
+                      <span class="font-mono font-bold text-indigo-700 dark:text-indigo-300 break-all" x-text="hb.issue_id"></span>
+                      <span class="text-gray-500 dark:text-gray-400 break-words" x-text="'(' + hb.source_repo + ' → ' + (hb.blocked_repos || []).join(',') + ': ' + hb.blocked_count + ')'"></span>
+                      <span x-show="hb.not_ready" data-cross-repo-not-ready class="px-1 py-0.5 rounded bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 text-[10px] font-mono shrink-0">[not-ready]</span>
                     </button>
                     <button type="button"
                             x-show="getIssueActionCommands(hb.issue_id, null, hb)?.claim?.shell"
                             data-cross-repo-claim-cmd
                             @click.stop="copyShellCommand(getIssueActionCommands(hb.issue_id, null, hb)?.claim?.shell, 'Claim ' + hb.issue_id)"
-                            class="px-1.5 py-0.5 text-[10px] font-mono rounded bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-200 dark:hover:bg-emerald-800/60 transition-colors"
-                            title="Copy verified claim command">📋 Claim</button>
+                            :title="getIssueActionCommands(hb.issue_id, null, hb)?.claim?.shell || 'Copy verified claim command'"
+                            :aria-label="'Copy claim command for ' + hb.issue_id"
+                            class="px-1.5 py-0.5 text-[10px] font-mono rounded bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-200 dark:hover:bg-emerald-800/60 transition-colors shrink-0">📋 Claim</button>
                   </div>
                 </template>
               </div>
@@ -2699,7 +2843,7 @@
             </div>
           </div>
           <div class="p-3 sm:p-4 space-y-2">
-            <template x-for="(suggestion, idx) in (cycleInfo?.suggestions?.suggestions || []).slice(0, 5)" :key="suggestion.from + '-' + suggestion.to">
+            <template x-for="(suggestion, idx) in (cycleInfo?.suggestions?.suggestions || []).slice(0, 5)" :key="(suggestion.from_id || suggestion.from || idx) + '-' + (suggestion.to_id || suggestion.to || idx)">
               <div class="group p-3 bg-gray-50 dark:bg-gray-700/30 rounded-xl flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 hover:bg-amber-50 dark:hover:bg-amber-900/20 transition-colors">
                 <div class="flex items-center gap-2 flex-wrap sm:flex-nowrap">
                   <span class="px-2 py-1 text-xs font-mono bg-red-100 dark:bg-red-900/50 text-red-700 dark:text-red-300 rounded-lg cursor-pointer hover:bg-red-200 dark:hover:bg-red-800 transition-colors touch-btn"
@@ -2721,6 +2865,7 @@
                   <button type="button"
                           data-insights-cycle-preflight-btn
                           @click="preflightCycleBreakInGraph(suggestion.from_id || suggestion.from, suggestion.to_id || suggestion.to)"
+                          :aria-label="'Preflight removing dependency ' + (suggestion.from_id || suggestion.from) + ' to ' + (suggestion.to_id || suggestion.to)"
                           class="px-2 py-1 text-[11px] font-medium rounded-lg bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 hover:bg-amber-200 dark:hover:bg-amber-800/60 transition-colors"
                           title="Open in Graph View and preflight removing this dependency edge">
                     Preflight Cut
@@ -2729,8 +2874,9 @@
                           data-insights-cycle-copy-btn
                           x-show="getCycleBreakCommand(suggestion.from_id || suggestion.from, suggestion.to_id || suggestion.to)"
                           @click="copyShellCommand(getCycleBreakCommand(suggestion.from_id || suggestion.from, suggestion.to_id || suggestion.to), 'Cycle cut')"
-                          class="px-2 py-1 text-[11px] font-mono rounded-lg bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-200 dark:hover:bg-emerald-800/60 transition-colors"
-                          title="Copy verified cycle-break command">
+                          :title="getCycleBreakCommand(suggestion.from_id || suggestion.from, suggestion.to_id || suggestion.to) || 'Copy verified cycle-break command'"
+                          :aria-label="'Copy cycle-break command for ' + (suggestion.from_id || suggestion.from) + ' to ' + (suggestion.to_id || suggestion.to)"
+                          class="px-2 py-1 text-[11px] font-mono rounded-lg bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-200 dark:hover:bg-emerald-800/60 transition-colors">
                     📋 Copy Cut
                   </button>
                 </div>
@@ -3799,12 +3945,12 @@
                   <span class="text-[11px] text-gray-500 dark:text-gray-400">Click to inspect highest-leverage blocker</span>
                 </div>
                 <div class="flex flex-wrap gap-2">
-                  <template x-for="ub in getLabelTopUnblocks()" :key="'top-ub-' + ub.issue_id + '-' + (ub.not_ready ? 1 : 0) + '-' + (ub.claimable ? 1 : 0)">
-                    <div class="inline-flex items-center gap-1 rounded-lg bg-amber-50 dark:bg-amber-900/25 border border-amber-200 dark:border-amber-800/60 pr-1 max-w-full">
+                  <template x-for="ub in getLabelTopUnblocks()" :key="'top-ub-' + ub.issue_id + '-' + (ub.label || '') + '-' + (ub.not_ready ? 1 : 0) + '-' + (ub.claimable ? 1 : 0)">
+                    <div class="inline-flex flex-wrap items-center gap-1 rounded-lg bg-amber-50 dark:bg-amber-900/25 border border-amber-200 dark:border-amber-800/60 pr-1 max-w-full min-w-0">
                       <button type="button"
                               @click="showIssue(ub.issue_id)"
                               :title="ub.reason || ub.issue_title || ub.issue_id"
-                              class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-l-lg text-xs font-mono text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40 transition-colors max-w-full">
+                              class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-l-lg text-xs font-mono text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40 transition-colors min-w-0 overflow-hidden max-w-full">
                         <span class="font-bold shrink-0" x-text="ub.issue_id"></span>
                         <span x-show="ub.label" class="text-[10px] opacity-75 truncate" x-text="'[' + ub.label + ']'"></span>
                         <span class="px-1.5 py-0.5 rounded bg-amber-200/80 dark:bg-amber-800/70 text-[10px] font-bold shrink-0"
@@ -3815,8 +3961,9 @@
                               x-show="getIssueActionCommands(ub.issue_id, null, ub)?.claim?.shell"
                               data-label-unblock-claim-cmd
                               @click.stop="copyShellCommand(getIssueActionCommands(ub.issue_id, null, ub)?.claim?.shell, 'Claim ' + ub.issue_id)"
-                              class="px-1.5 py-0.5 text-[10px] font-mono rounded bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-200 dark:hover:bg-emerald-800/60 transition-colors shrink-0"
-                              title="Copy verified claim command">📋 Claim</button>
+                              :title="getIssueActionCommands(ub.issue_id, null, ub)?.claim?.shell || 'Copy verified claim command'"
+                              :aria-label="'Copy claim command for ' + ub.issue_id"
+                              class="px-1.5 py-0.5 text-[10px] font-mono rounded bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-200 dark:hover:bg-emerald-800/60 transition-colors shrink-0">📋 Claim</button>
                     </div>
                   </template>
                 </div>
@@ -3914,15 +4061,15 @@
                 <p class="text-xs text-orange-700/80 dark:text-orange-300/80">Files touched by multiple correlated beads — coordinate edits to avoid merge conflicts</p>
               </div>
             </div>
-            <div class="flex items-center gap-2 shrink-0">
+            <div class="flex flex-wrap items-center gap-2 w-full sm:w-auto max-w-full">
               <input id="insights-hotspots-filter"
                      type="search"
                      x-model="hotspotFilter"
                      placeholder="Filter path, co-change, or bead…"
                      aria-label="Filter code hotspots by file path or bead ID"
-                     class="w-48 sm:w-56 px-2.5 py-1 text-xs rounded-lg bg-white/90 dark:bg-gray-900/70 border border-orange-200 dark:border-orange-800/60 text-gray-800 dark:text-gray-200 placeholder-gray-400 focus:outline-none focus:ring-1 focus:ring-orange-400">
-              <span class="text-xs font-mono px-2 py-0.5 rounded-full bg-orange-100 dark:bg-orange-900/50 text-orange-800 dark:text-orange-200"
-                    x-text="(hotspotFilter.trim() ? (getFilteredFileHotspots().length + ' / ') : '') + getFileHotspots().length + ' files'"></span>
+                     class="w-full sm:w-56 min-w-0 flex-1 sm:flex-none px-2.5 py-1 text-xs rounded-lg bg-white/90 dark:bg-gray-900/70 border border-orange-200 dark:border-orange-800/60 text-gray-800 dark:text-gray-200 placeholder-gray-400 focus:outline-none focus:ring-1 focus:ring-orange-400">
+              <span class="text-xs font-mono px-2 py-0.5 rounded-full bg-orange-100 dark:bg-orange-900/50 text-orange-800 dark:text-orange-200 shrink-0"
+                    x-text="(hotspotFilter.trim() ? (getFilteredFileHotspots().length + ' / ') : '') + getAllFileHotspots().length + ' files'"></span>
             </div>
           </div>
           <div x-show="getFilteredFileHotspots().length === 0"
@@ -4940,6 +5087,7 @@
                     data-graph-detail-claim-cmd
                     @click="copyShellCommand(getIssueActionCommands(graphDetailNode?.id, graphDetailNode?.status, graphDetailNode)?.claim?.shell, 'Copied claim command for ' + graphDetailNode?.id)"
                     :title="getIssueActionCommands(graphDetailNode?.id, graphDetailNode?.status, graphDetailNode)?.claim?.shell || ''"
+                    :aria-label="'Copy claim command for ' + (graphDetailNode?.id || '')"
                     class="flex items-center gap-1 px-2.5 py-1 text-xs font-mono font-medium rounded-md bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-200 dark:hover:bg-emerald-800/60 border border-emerald-200 dark:border-emerald-700/60 transition-colors">
               📋 Claim
             </button>
@@ -4948,6 +5096,7 @@
                     data-graph-detail-show-cmd
                     @click="copyShellCommand(getIssueActionCommands(graphDetailNode?.id, graphDetailNode?.status, graphDetailNode)?.show?.shell, 'Copied show command for ' + graphDetailNode?.id)"
                     :title="getIssueActionCommands(graphDetailNode?.id, graphDetailNode?.status, graphDetailNode)?.show?.shell || ''"
+                    :aria-label="'Copy show command for ' + (graphDetailNode?.id || '')"
                     class="flex items-center gap-1 px-2.5 py-1 text-xs font-mono font-medium rounded-md bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-600 border border-slate-200 dark:border-slate-600 transition-colors">
               📋 Show
             </button>
@@ -5373,7 +5522,7 @@
                         @click="copyShellCommand(graphCheckDepResult.command)"
                         :title="graphCheckDepResult.command"
                         class="px-1.5 py-0.5 rounded bg-emerald-600 text-white hover:bg-emerald-700 text-[10px] font-mono"
-                        x-text="'Copy ' + getTrackerCLI() + ' dep remove'"></button>
+                        x-text="'Copy ' + (/\bbd\s+dep\s+remove\b/.test(graphCheckDepResult.command || '') ? 'bd' : (/\bbr\s+dep\s+remove\b/.test(graphCheckDepResult.command || '') ? 'br' : getTrackerCLI())) + ' dep remove'"></button>
               </div>
             </template>
             <template x-if="graphCheckDepResult && graphCheckDepResult.operation !== 'remove'">

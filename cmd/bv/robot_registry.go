@@ -505,6 +505,52 @@ func suppressUnprovenTriageClaims(triage *analysis.TriageResult) {
 	}
 }
 
+func gateTriageForContext(triage *analysis.TriageResult, ctx RobotContext) {
+	if triage == nil {
+		return
+	}
+	if ctx.AsOf != "" || ctx.AsOfCommit != "" {
+		suppressHistoricalTriageActions(triage)
+		return
+	}
+	if !ctx.claimsProven() {
+		suppressUnprovenTriageClaims(triage)
+	}
+}
+
+func suppressHistoricalTriageActions(triage *analysis.TriageResult) {
+	if triage == nil {
+		return
+	}
+	suppressUnprovenTriageClaims(triage)
+	triage.Commands.ShowTop = ""
+	clearShow := func(recs []analysis.Recommendation) {
+		for i := range recs {
+			recs[i].Action = "Historical snapshot is read-only"
+			recs[i].Actions = model.IssueActions{UnavailableReason: "historical snapshot is read-only"}
+		}
+	}
+	clearShow(triage.Recommendations)
+	for i := range triage.RecommendationsByTrack {
+		clearShow(triage.RecommendationsByTrack[i].Recommendations)
+	}
+	for i := range triage.RecommendationsByLabel {
+		clearShow(triage.RecommendationsByLabel[i].Recommendations)
+	}
+	if triage.ProjectHealth.CrossRepoFlow != nil {
+		for i := range triage.ProjectHealth.CrossRepoFlow.TopHandoffBlockers {
+			hb := &triage.ProjectHealth.CrossRepoFlow.TopHandoffBlockers[i]
+			hb.Claimable = false
+			hb.Actions = nil
+		}
+	}
+	for i := range triage.Alerts {
+		triage.Alerts[i].Action = nil
+		triage.Alerts[i].ActionCommand = ""
+		triage.Alerts[i].ActionUnavailableReason = "historical snapshot is read-only"
+	}
+}
+
 // withEnvelope overlays the shared envelope onto a payload that already
 // defines some of the same top-level keys (generated_at, data_hash) — for
 // example the correlation package's result structs. Embedding both would make
@@ -1291,7 +1337,7 @@ func resolveHandlerReadiness(ctx RobotContext, issues []model.Issue, notReadyLab
 		readiness = model.NewReadinessIndex(issues)
 	}
 	if nrLabels := resolveNotReadyLabels(phaseThreeRobotHandlerConfig{NotReadyLabels: notReadyLabels}); len(nrLabels) > 0 {
-		readiness = readiness.WithNotReadyLabels(nrLabels)
+		readiness = readiness.AddNotReadyLabels(nrLabels)
 	}
 	return readiness
 }
@@ -1340,7 +1386,6 @@ func annotateOrphanProbableBeads(sha string, probs []correlation.ProbableBead, c
 		}
 		pair := shellQuoteWord(sha + ":" + bid)
 		probs[i].ConfirmCommand = fmt.Sprintf("bv %s--robot-confirm-correlation %s", wsPrefix, pair)
-		probs[i].RejectCommand = fmt.Sprintf("bv %s--robot-reject-correlation %s", wsPrefix, pair)
 	}
 }
 
@@ -1914,12 +1959,15 @@ func registerPhaseTwoRobotHandlers(registry *RobotRegistry, cfg phaseTwoRobotHan
 				}
 			}
 
+			graphReadiness := resolveHandlerReadiness(ctx, ctx.GraphIssues(), cfg.NotReadyLabels)
+			graphHistorical := ctx.AsOf != "" || ctx.AsOfCommit != ""
 			config := export.GraphExportConfig{
 				Format:             format,
 				DataHash:           ctx.DataHash,
-				Readiness:          ctx.Readiness,
+				Readiness:          graphReadiness,
 				ReferenceNow:       ctx.ReferenceNow(),
-				SuppressActionable: !ctx.claimsProven(),
+				SuppressActionable: graphHistorical || !ctx.claimsProven(),
+				Historical:         graphHistorical,
 				Root:               rootIssueID,
 				Depth:              graphDepth,
 			}
@@ -2870,6 +2918,51 @@ func registerPhaseTwoRobotHandlers(registry *RobotRegistry, cfg phaseTwoRobotHan
 			// robot timestamp so reproducible output does not mutate caller state.
 			diff := *ctx.Diff
 			diff.ToTimestamp = ctx.ReferenceNow()
+			// W42-2: Annotate new, reopened, and modified issues with live readiness
+			// and authority-gated verified tracker commands without mutating caller state.
+			if len(diff.NewIssues) > 0 || len(diff.ReopenedIssues) > 0 || len(diff.ModifiedIssues) > 0 {
+				diffGraphIssues := ctx.GraphIssues()
+				diffReadiness := resolveHandlerReadiness(ctx, diffGraphIssues, cfg.NotReadyLabels)
+				diffIssueMap := buildGraphIssueMap(diffGraphIssues)
+				diffNow := ctx.ReferenceNow()
+				diffActions := make(map[string]analysis.DiffIssueAction, len(diff.NewIssues)+len(diff.ReopenedIssues)+len(diff.ModifiedIssues))
+				annotateDiffID := func(id string, fallback model.Issue) analysis.DiffIssueAction {
+					iss := fallback
+					if live, ok := diffIssueMap[id]; ok {
+						iss = live
+					}
+					claimable, notReady, acts := annotateIssueReadinessAndActions(iss, diffReadiness, ctx, diffNow)
+					entry := analysis.DiffIssueAction{
+						Status:    string(iss.Status),
+						Claimable: claimable,
+						NotReady:  notReady,
+						Actions:   acts,
+					}
+					diffActions[id] = entry
+					return entry
+				}
+				for _, iss := range diff.NewIssues {
+					annotateDiffID(iss.ID, iss)
+				}
+				for _, iss := range diff.ReopenedIssues {
+					annotateDiffID(iss.ID, iss)
+				}
+				if len(diff.ModifiedIssues) > 0 {
+					modCopy := make([]analysis.ModifiedIssue, len(diff.ModifiedIssues))
+					copy(modCopy, diff.ModifiedIssues)
+					for i := range modCopy {
+						entry := annotateDiffID(modCopy[i].IssueID, modCopy[i].NewIssue)
+						modCopy[i].Status = entry.Status
+						modCopy[i].Claimable = entry.Claimable
+						modCopy[i].NotReady = entry.NotReady
+						modCopy[i].Actions = entry.Actions
+					}
+					diff.ModifiedIssues = modCopy
+				}
+				if len(diffActions) > 0 {
+					diff.IssueActions = diffActions
+				}
+			}
 			fromDataHash := ctx.DiffFromDataHash
 			if fromDataHash == "" {
 				fromDataHash = analysis.ComputeDataHash(ctx.DiffHistoricalIssues)
@@ -4218,9 +4311,7 @@ func handleRobotTriage(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) error
 	}
 	stabilizeRobotTriageForPinnedClock(&triage)
 	triage.Meta.HistoryStatus = historyStatus
-	if !ctx.claimsProven() {
-		suppressUnprovenTriageClaims(&triage)
-	}
+	gateTriageForContext(&triage, ctx)
 
 	// --brief (#183): emit only the decision-relevant fields agents actually
 	// consume at session start (id/title/status, blockers/unblocks, claim
@@ -4238,7 +4329,7 @@ func handleRobotTriage(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) error
 		if r == nil {
 			r = model.NewReadinessIndex(ctx.GraphIssues())
 		}
-		driftCtx.Readiness = r.WithNotReadyLabels(nrLabels)
+		driftCtx.Readiness = r.AddNotReadyLabels(nrLabels)
 	}
 	attachDriftAlertsToTriage(&triage, driftCtx, nil, nil, ctx.GraphIssues(), forceFull)
 
@@ -4282,13 +4373,17 @@ func handleRobotTriage(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) error
 }
 
 // briefTriageRecommendation carries only the fields agents use for work
-// selection (#183): identity, claim state, and the dependency edges.
+// selection (#183): identity, priority/type, claimability/readiness state, and dependency edges.
 type briefTriageRecommendation struct {
 	ID        string             `json:"id"`
 	Title     string             `json:"title"`
+	Type      string             `json:"type,omitempty"`
 	Status    string             `json:"status"`
+	Priority  int                `json:"priority"`
 	Assignee  string             `json:"assignee,omitempty"`
 	Score     float64            `json:"score"`
+	Claimable bool               `json:"claimable"`
+	NotReady  bool               `json:"not_ready,omitempty"`
 	Unblocks  []string           `json:"unblocks,omitempty"`
 	BlockedBy []string           `json:"blocked_by,omitempty"`
 	Actions   model.IssueActions `json:"actions"`
@@ -4333,9 +4428,13 @@ func compactBriefTriageRecommendations(in []analysis.Recommendation) []briefTria
 		out = append(out, briefTriageRecommendation{
 			ID:        rec.ID,
 			Title:     rec.Title,
+			Type:      rec.Type,
 			Status:    rec.Status,
+			Priority:  rec.Priority,
 			Assignee:  rec.Assignee,
 			Score:     rec.Score,
+			Claimable: rec.Claimable,
+			NotReady:  rec.NotReady,
 			Unblocks:  rec.UnblocksIDs,
 			BlockedBy: rec.BlockedBy,
 			Actions:   rec.Actions,
@@ -4838,6 +4937,20 @@ func handleRobotNext(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) error {
 			"No claim_command is emitted unless the item is open, unblocked, unassigned, and triage metrics are ready.",
 			"Inspect .status for skipped, timeout, or pending graph phases.",
 		},
+	}
+	if ctx.AsOf != "" || ctx.AsOfCommit != "" {
+		output.Message = "No claim command emitted because historical snapshot is read-only"
+		output.DiagnosticTopPick = topDiagnosticCandidate()
+		output.Degraded = []robotNextDegradation{{
+			Code:     "historical_snapshot_read_only",
+			Severity: "info",
+			Message:  "Historical --as-of snapshots are read-only and never emit live claim or show commands.",
+			Repair:   "Rerun bv --robot-next without --as-of to claim live work.",
+		}}
+		if err := ctx.EncoderOrDefault().Encode(output); err != nil {
+			return fmt.Errorf("encoding robot-next: %w", err)
+		}
+		return nil
 	}
 	if !ctx.claimsProven() {
 		output.Message = "No claim command emitted because source authority is incomplete or stale"
@@ -7142,15 +7255,25 @@ func handleRobotCommit(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) error
 		}
 	}
 
-	// W41-2: Annotate commit-correlated beads with readiness and authority-gated verified actions.
+	// W41-2 & W42-2: Annotate commit-correlated beads with readiness, authority-gated
+	// verified actions, and executable reject/ignore correlation feedback commands.
 	if len(result.RelatedBeads) > 0 {
 		commitGraphIssues := ctx.GraphIssues()
 		commitReadiness := resolveHandlerReadiness(ctx, commitGraphIssues, cfg.NotReadyLabels)
 		commitIssueMap := buildGraphIssueMap(commitGraphIssues)
 		commitNow := ctx.ReferenceNow()
+		commitHistorical := ctx.AsOf != "" || ctx.AsOfCommit != ""
+		wsPrefix, wsOK := formatCorrelationWorkspacePrefix(ctx)
+		canEmitFeedbackCmds := !commitHistorical && ctx.claimsProven() && wsOK && resolvedSHA != "" && isSafeDepCLIArg(resolvedSHA)
 		for i := range result.RelatedBeads {
-			if iss, ok := commitIssueMap[result.RelatedBeads[i].BeadID]; ok {
+			bid := strings.TrimSpace(result.RelatedBeads[i].BeadID)
+			if iss, ok := commitIssueMap[bid]; ok {
 				result.RelatedBeads[i].Claimable, result.RelatedBeads[i].NotReady, result.RelatedBeads[i].Actions = annotateIssueReadinessAndActions(iss, commitReadiness, ctx, commitNow)
+			}
+			if canEmitFeedbackCmds && bid != "" && isSafeDepCLIArg(bid) {
+				pair := shellQuoteWord(resolvedSHA + ":" + bid)
+				result.RelatedBeads[i].RejectCommand = fmt.Sprintf("bv %s--robot-reject-correlation %s", wsPrefix, pair)
+				result.RelatedBeads[i].IgnoreCommand = fmt.Sprintf("bv %s--robot-ignore-correlation %s", wsPrefix, pair)
 			}
 		}
 	}
@@ -8473,6 +8596,20 @@ func handleRobotImpactNetwork(ctx RobotContext, cfg phaseThreeRobotHandlerConfig
 	}
 
 	network := correlation.NewNetworkBuilderWithIssues(report, issues).BuildAt(ctx.ReferenceNow())
+	if network != nil && len(network.Nodes) > 0 {
+		netGraphIssues := ctx.GraphIssues()
+		netReadiness := resolveHandlerReadiness(ctx, netGraphIssues, cfg.NotReadyLabels)
+		netIssueMap := buildGraphIssueMap(netGraphIssues)
+		netNow := ctx.ReferenceNow()
+		for id, node := range network.Nodes {
+			if node == nil {
+				continue
+			}
+			if iss, ok := netIssueMap[id]; ok {
+				node.Claimable, node.NotReady, node.Actions = annotateIssueReadinessAndActions(iss, netReadiness, ctx, netNow)
+			}
+		}
+	}
 	beadID := ""
 	if cfg.RobotImpactNetworkFlag != nil {
 		trimmed := strings.TrimSpace(*cfg.RobotImpactNetworkFlag)
@@ -8585,6 +8722,14 @@ func handleRobotCausality(ctx RobotContext, cfg phaseThreeRobotHandlerConfig) er
 	if result == nil {
 		fmt.Fprintf(ctx.StderrOrDefault(), "Bead not found: %s\n", targetID)
 		return newReportedRobotHandlerExit(1)
+	}
+	if result.Chain != nil {
+		causGraphIssues := ctx.GraphIssues()
+		causReadiness := resolveHandlerReadiness(ctx, causGraphIssues, cfg.NotReadyLabels)
+		causIssueMap := buildGraphIssueMap(causGraphIssues)
+		if iss, ok := causIssueMap[result.Chain.BeadID]; ok {
+			result.Chain.Claimable, result.Chain.NotReady, result.Chain.Actions = annotateIssueReadinessAndActions(iss, causReadiness, ctx, ctx.ReferenceNow())
+		}
 	}
 
 	output, err := withEnvelope(ctx.EnvelopeWithHash(report.DataHash), result)
