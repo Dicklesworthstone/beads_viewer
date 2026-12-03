@@ -342,13 +342,19 @@ func TestFocusTransitionTree(t *testing.T) {
 		}
 		newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
 		m = newM.(*ui.Model)
-		if m.FocusState() != "list" {
-			t.Fatalf("Tab enabled hidden tree details: focus=%q", m.FocusState())
+		if m.FocusState() != "detail" {
+			t.Fatalf("Tab did not open hidden tree details: focus=%q", m.FocusState())
 		}
 
-		// Enable the normal details and focus them before returning to flat.
+		// Tab returns to tree; backslash can hide the newly enabled details.
+		newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+		m = newM.(*ui.Model)
+		if m.FocusState() != "list" {
+			t.Fatalf("Tab did not return to tree: focus=%q", m.FocusState())
+		}
 		newM, _ = m.Update(keyMsg("\\"))
 		m = newM.(*ui.Model)
+		// Tab opens the hidden details again before returning to flat.
 		newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
 		m = newM.(*ui.Model)
 		if m.FocusState() != "detail" {

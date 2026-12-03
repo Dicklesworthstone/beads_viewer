@@ -41,7 +41,7 @@ func TestViewsFitTerminalWithoutSidebar(t *testing.T) {
 		{"history", []string{"h"}, focusHistory, false},
 		{"tree", []string{"E"}, focusList, true},
 		{"tree_blocking", []string{"E", "m"}, focusList, true},
-		{"tree_details", []string{"E", "\\"}, focusList, true},
+		{"tree_details", []string{"E", "tab"}, focusDetail, true},
 		{"label_dashboard", []string{"["}, focusLabelDashboard, false},
 		{"attention", []string{"]"}, focusAttention, false},
 		{"flow_matrix", []string{"f"}, focusFlowMatrix, false},
@@ -54,12 +54,10 @@ func TestViewsFitTerminalWithoutSidebar(t *testing.T) {
 			t.Run(fmt.Sprintf("%s_%dx%d", v.name, sz.w, sz.h), func(t *testing.T) {
 				m := sizedModel(t, layoutFitTestIssues(), sz.w, sz.h)
 				for _, key := range v.keys {
-					m = sendRunes(t, m, key)
+					updated, _ := m.Update(keyMsg(key))
+					m = updated.(*Model)
 				}
 				wantFocus := v.wantFocus
-				if v.name == "tree_details" && sz.w <= SplitViewThreshold {
-					wantFocus = focusDetail
-				}
 				if m.focused != wantFocus {
 					t.Fatalf("keys %v: focused=%v, want %v", v.keys, m.focused, wantFocus)
 				}

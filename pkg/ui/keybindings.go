@@ -135,6 +135,13 @@ func (m *Model) registerKeyBindings() {
 				Desc:     doc.Desc,
 				Category: doc.Category,
 			})
+			if f == focusList {
+				// Tree is still list focus at runtime. Its help context inherits
+				// shared actions, then the Tree docs below override collisions.
+				m.keyRegistry.RegisterBinding(KeyBinding{
+					Focus: focusTree, Key: doc.Key, Desc: doc.Desc, Category: doc.Category,
+				})
+			}
 		}
 	}
 }
@@ -226,8 +233,7 @@ func GetKeyBindingDocs() []KeyBindingDoc {
 		{"k", "Move up", "Navigation", "all"},
 		{"G", "Go to end", "Navigation", "list,detail,board,graph,insights,tree,actionable,history,flow,attention,label,velocity"},
 		{"home", "Go to start", "Navigation", "list,detail,board,graph,insights,tree,actionable,history,flow,attention,label,velocity"},
-		// gg is a 200 ms combo only in the board. In the main list (flat or
-		// tree), a single g opens the graph view.
+		// Only Board uses gg; the main list (including Tree) opens Graph on g.
 		{"gg", "Go to start", "Navigation", "board"},
 		{"ctrl+d", "Page down", "Navigation", "list,detail,board,graph,insights,tree,actionable,history,flow,attention,label,velocity,sprint"},
 		{"ctrl+u", "Page up", "Navigation", "list,detail,board,graph,insights,tree,actionable,history,flow,attention,label,velocity,sprint"},
@@ -326,15 +332,26 @@ func GetKeyBindingDocs() []KeyBindingDoc {
 		{"ctrl+j", "Scroll detail down", "Board", "board"},
 		{"ctrl+k", "Scroll detail up", "Board", "board"},
 
-		// Tree presentation shares the list's commands; only these keys differ.
-		{"space", "Expand/collapse node (tree)", "Tree", "list"},
-		{"left", "Collapse node or go to parent (tree)", "Tree", "list"},
-		{"right", "Expand node or go to child (tree)", "Tree", "list"},
-		{"X", "Expand all nodes (tree)", "Tree", "list"},
-		{"Z", "Collapse all nodes (tree)", "Tree", "list"},
-		{"m", "Toggle hierarchy / blocking chains (tree)", "Tree", "list"},
-		{"PgUp", "Page up (tree)", "Tree", "list"},
-		{"PgDn", "Page down (tree)", "Tree", "list"},
+		// Contextual Tree keys override the inherited list documentation.
+		{"alt+enter", "Expand/collapse node (tree)", "Tree", "tree"},
+		{"space", "Expand/collapse node (tree)", "Tree", "tree"},
+		{"alt+h", "Collapse node or go to parent (tree)", "Tree", "tree"},
+		{"left", "Collapse node or go to parent (tree)", "Tree", "tree"},
+		{"alt+l", "Expand node or go to child (tree)", "Tree", "tree"},
+		{"right", "Expand node or go to child (tree)", "Tree", "tree"},
+		{"alt+o", "Expand all nodes (tree)", "Tree", "tree"},
+		{"X", "Expand all nodes (tree)", "Tree", "tree"},
+		{"Z", "Collapse all nodes (tree)", "Tree", "tree"},
+		{"alt+b", "Toggle hierarchy / blocking chains (tree)", "Tree", "tree"},
+		{"m", "Toggle hierarchy / blocking chains (tree)", "Tree", "tree"},
+		{"alt+g", "Go to start (tree)", "Tree", "tree"},
+		{"tab", "Open/focus issue details", "Tree", "tree"},
+		{"\\", "Show/hide issue details", "Tree", "tree"},
+		{"esc", "Clear batch / return to flat list", "Tree", "tree"},
+		{"q", "Return to flat list", "Tree", "tree"},
+		{"PgUp", "Page up (tree)", "Tree", "tree"},
+		{"PgDn", "Page down (tree)", "Tree", "tree"},
+		{"alt+p", "Cycle hybrid search preset", "Filters", "tree"},
 
 		// Actionable View (a)
 		{"W", "Toggle issue in batch What-If", "Actionable", "actionable"},

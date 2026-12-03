@@ -83,7 +83,12 @@ func TestViewTransitionListToTree(t *testing.T) {
 		m = newM.(*ui.Model)
 		assertIntegrationListPresentation(t, m, true)
 
-		// Each entry hides details; Tab cannot implicitly enable them.
+		// Each entry hides details; Tab opens and focuses them.
+		newM, _ = m.Update(integrationSpecialKey(tea.KeyTab))
+		m = newM.(*ui.Model)
+		if m.FocusState() != "detail" {
+			t.Fatalf("tree Tab did not open details: focus=%q", m.FocusState())
+		}
 		newM, _ = m.Update(integrationSpecialKey(tea.KeyTab))
 		m = newM.(*ui.Model)
 		assertIntegrationListPresentation(t, m, true)
@@ -279,7 +284,7 @@ func TestViewTransitionEmptyIssues(t *testing.T) {
 func TestViewTransitionEscBehavior(t *testing.T) {
 	issues := createTestIssues(10)
 
-	// E switches list renderers; Esc retains the main list's back/quit semantics.
+	// E, Esc and q leave the tree renderer without leaving the main list.
 	t.Run("tree_E_returns_to_list", func(t *testing.T) {
 		m := ui.NewModel(issues, nil, "")
 		t.Cleanup(func() { m.Stop() })
@@ -294,21 +299,46 @@ func TestViewTransitionEscBehavior(t *testing.T) {
 		assertIntegrationListPresentation(t, m, false)
 	})
 
-	t.Run("tree_esc_uses_main_list_quit_confirmation", func(t *testing.T) {
+	for _, exit := range []tea.KeyMsg{integrationSpecialKey(tea.KeyEsc), integrationKeyMsg("q")} {
+		t.Run("tree_"+exit.String()+"_returns_to_flat_list", func(t *testing.T) {
+			m := ui.NewModel(issues, nil, "")
+			t.Cleanup(func() { m.Stop() })
+			newM, _ := m.Update(integrationKeyMsg("E"))
+			m = newM.(*ui.Model)
+			assertIntegrationListPresentation(t, m, true)
+
+			newM, _ = m.Update(exit)
+			m = newM.(*ui.Model)
+			assertIntegrationListPresentation(t, m, false)
+		})
+	}
+
+	t.Run("tree_esc_preserves_filter", func(t *testing.T) {
 		m := ui.NewModel(issues, nil, "")
 		t.Cleanup(func() { m.Stop() })
+		m.SetFilter("open")
+		initialCount := len(m.FilteredIssues())
+		if initialCount == 0 || initialCount == len(issues) {
+			t.Fatal("filter preservation needs a nonempty proper subset")
+		}
+		initialIDs := make(map[string]bool, initialCount)
+		for _, issue := range m.FilteredIssues() {
+			initialIDs[issue.ID] = true
+		}
 		newM, _ := m.Update(integrationKeyMsg("E"))
 		m = newM.(*ui.Model)
 		assertIntegrationListPresentation(t, m, true)
-
 		newM, _ = m.Update(integrationSpecialKey(tea.KeyEsc))
 		m = newM.(*ui.Model)
-		if m.FocusState() != "quit_confirm" {
-			t.Fatalf("unfiltered tree list Esc must open quit confirmation, got %q", m.FocusState())
+		assertIntegrationListPresentation(t, m, false)
+		if got := m.FilteredIssues(); len(got) != initialCount {
+			t.Fatalf("tree Esc changed filtered membership: got=%d want=%d", len(got), initialCount)
 		}
-		newM, _ = m.Update(integrationKeyMsg("n"))
-		m = newM.(*ui.Model)
-		assertIntegrationListPresentation(t, m, true)
+		for _, issue := range m.FilteredIssues() {
+			if !initialIDs[issue.ID] {
+				t.Fatalf("tree Esc changed filtered membership: unexpected issue %s", issue.ID)
+			}
+		}
 	})
 
 	t.Run("board_toggle_exits_board", func(t *testing.T) {
@@ -461,7 +491,7 @@ func TestRapidViewSwitchingWithNavigation(t *testing.T) {
 		integrationKeyMsg("b"),            // Enter board (from tree)
 		integrationKeyMsg("l"),            // Move right in board
 		integrationKeyMsg("b"),            // Return to the tree list
-		integrationKeyMsg("g"),            // Enter graph immediately (no board gg timer)
+		integrationKeyMsg("g"),            // Enter graph immediately (no tree gg timer)
 		integrationKeyMsg("j"),            // Move down in graph
 		integrationSpecialKey(tea.KeyEsc), // Return to the tree list
 		integrationKeyMsg("E"),            // Restore flat presentation
@@ -498,7 +528,7 @@ func TestViewSwitchingPerformance(t *testing.T) {
 	m := ui.NewModel(issues, nil, "")
 	t.Cleanup(func() { m.Stop() })
 
-	keys := []string{"E", "b", "g", "E", "b", "g"}
+	keys := []string{"E", "b", "E", "g", "g", "E"}
 
 	start := time.Now()
 

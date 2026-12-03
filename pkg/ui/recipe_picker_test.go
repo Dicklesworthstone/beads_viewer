@@ -316,17 +316,17 @@ func TestRecipePresentationCollapsedCrossViewNavigation(t *testing.T) {
 					if !m.treeList || m.focused != focusList {
 						t.Fatalf("E did not enable the main-list tree: tree=%v focused=%v", m.treeList, m.focused)
 					}
-					m.Update(tea.KeyMsg{Type: tea.KeyTab})
-					if m.focused != focusList || m.treeDetailsEnabled || m.isSplitView || m.showDetails {
-						t.Fatal("Tab implicitly enabled tree details")
+					if m.treeDetailsEnabled || m.isSplitView || m.showDetails {
+						t.Fatal("entering tree did not hide details")
 					}
+					jump = tea.KeyMsg{Type: tea.KeyTab}
 				}
 				if selectedID == "" {
 					t.Fatal("positive control has no selectable source issue")
 				}
 				m.Update(jump)
 				if m.focused != focusDetail {
-					t.Fatalf("view %s Enter did not open ordinary details: focused=%v", view, m.focused)
+					t.Fatalf("view %s %s did not open ordinary details: focused=%v", view, jump.String(), m.focused)
 				}
 				item, ok := m.list.SelectedItem().(IssueItem)
 				if view == "E" {

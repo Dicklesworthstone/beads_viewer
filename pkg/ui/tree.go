@@ -2149,6 +2149,7 @@ func (m *Model) selectedIssueListItem() list.Item {
 }
 
 func (m *Model) toggleTreeList() {
+	m.pendingComboKey = ""
 	if m.treeList && (m.focused == focusList || m.focused == focusDetail) {
 		selectedID := m.tree.GetSelectedID()
 		m.treeList = false
@@ -2291,13 +2292,13 @@ func (m *Model) handleTreeListKeys(msg tea.KeyMsg) {
 		m.tree.MoveDown()
 	case "k", "up":
 		m.tree.MoveUp()
-	case "left":
+	case "alt+h", "left":
 		m.tree.CollapseOrJumpToParent()
-	case "right":
+	case "alt+l", "right":
 		m.tree.ExpandOrMoveToChild()
-	case " ":
+	case "alt+enter", " ":
 		m.tree.ToggleExpand()
-	case "home":
+	case "alt+g", "home":
 		m.tree.JumpToTop()
 	case "G", "end":
 		m.tree.JumpToBottom()
@@ -2305,11 +2306,11 @@ func (m *Model) handleTreeListKeys(msg tea.KeyMsg) {
 		m.tree.PageDown()
 	case "ctrl+u", "pgup":
 		m.tree.PageUp()
-	case "X":
+	case "alt+o", "X":
 		m.tree.ExpandAll()
 	case "Z":
 		m.tree.CollapseAll()
-	case "m":
+	case "alt+b", "m":
 		m.treeListPendingID = m.tree.GetSelectedID()
 		m.tree.CycleMode()
 		m.treeListDirty = true

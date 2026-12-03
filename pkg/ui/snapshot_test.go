@@ -2412,6 +2412,7 @@ func TestSnapshotSwap_RebuildsTreeWhenFocusedAndPreservesSelection(t *testing.T)
 	}
 
 	m := NewModel(issues, nil, "")
+	t.Cleanup(m.Stop)
 
 	// Isolate persistent tree state from the repo's .beads.
 	beadsDir := filepath.Join(t.TempDir(), ".beads")
@@ -2426,10 +2427,11 @@ func TestSnapshotSwap_RebuildsTreeWhenFocusedAndPreservesSelection(t *testing.T)
 	if !m.treeList || m.focused != focusList {
 		t.Fatalf("expected tree list, got tree=%v focused=%v", m.treeList, m.focused)
 	}
-	m.tree.MoveDown()
+	// The contextual child-navigation alias must survive the snapshot swap.
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("l"), Alt: true})
 	selected := m.tree.SelectedIssue()
-	if selected == nil {
-		t.Fatal("expected non-nil tree selection")
+	if selected == nil || selected.ID != "child" {
+		t.Fatalf("tree Alt+l did not select child before reload: %#v", selected)
 	}
 	selectedID := selected.ID
 	newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("?")})

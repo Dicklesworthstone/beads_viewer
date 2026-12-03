@@ -76,7 +76,7 @@ func TestShortcutsSidebarFitsEveryView(t *testing.T) {
 		{"history", []string{"h"}, focusHistory},
 		{"tree", []string{"E"}, focusList},
 		{"tree_blocking", []string{"E", "m"}, focusList},
-		{"tree_details", []string{"E", "\\"}, focusList},
+		{"tree_details", []string{"E", "tab"}, focusDetail},
 		{"label_dashboard", []string{"["}, focusLabelDashboard},
 		{"velocity_comparison", []string{"[", "v"}, focusVelocityComparison},
 		{"attention", []string{"]"}, focusAttention},
@@ -105,12 +105,10 @@ func TestShortcutsSidebarFitsEveryView(t *testing.T) {
 						m = sendRunes(t, m, ";")
 					}
 					for _, k := range v.keys {
-						m = sendRunes(t, m, k)
+						updated, _ := m.Update(keyMsg(k))
+						m = updated.(*Model)
 					}
 					wantFocus := v.wantFocus
-					if v.name == "tree_details" && sz.w <= SplitViewThreshold {
-						wantFocus = focusDetail
-					}
 					if m.focused != wantFocus {
 						t.Fatalf("keys %v: focused=%v, want %v", v.keys, m.focused, wantFocus)
 					}
@@ -143,11 +141,12 @@ func TestShortcutsSidebarFitsEveryView(t *testing.T) {
 // sidebar open in a full-screen view or tree list, shrinking or growing the
 // terminal must reflow the view into the new reserved width.
 func TestShortcutsSidebarFitsAfterResize(t *testing.T) {
-	for _, keys := range [][]string{{"b"}, {"i"}, {"E"}, {"E", "\\"}, {"a"}, {"f"}} {
+	for _, keys := range [][]string{{"b"}, {"i"}, {"E"}, {"E", "tab"}, {"a"}, {"f"}} {
 		t.Run("keys_"+strings.Join(keys, "_"), func(t *testing.T) {
 			m := sizedModel(t, sidebarViewTestIssues(), 160, 45)
 			for _, key := range keys {
-				m = sendRunes(t, m, key)
+				updated, _ := m.Update(keyMsg(key))
+				m = updated.(*Model)
 			}
 			m = sendRunes(t, m, ";")
 			for _, sz := range []struct{ w, h int }{{100, 30}, {220, 60}, {160, 45}} {

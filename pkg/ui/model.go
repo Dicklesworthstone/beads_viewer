@@ -8821,6 +8821,29 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
+		// Tree-specific Alt keys do not steal the main list's commands.
+		// Modal handlers above and text input retain ownership of their keys.
+		if m.treeList && m.focused == focusList && !m.isTextInputActive() {
+			switch msg.String() {
+			case "alt+h", "alt+l", "alt+o", "alt+b", "alt+g", "alt+enter":
+				m.handleTreeListKeys(msg)
+				return m, nil
+			case "alt+p":
+				msg = tea.KeyMsg{Type: tea.KeyRunes, Alt: true, Runes: []rune{'h'}}
+			case "tab":
+				m.openSelectedIssueDetails()
+				return m, nil
+			case "esc", "q":
+				if msg.String() == "esc" && m.hasListWhatIfBatch() {
+					m.clearListWhatIfBatch()
+					m.statusMsg, m.statusIsError = "Batch What-If cleared", false
+				} else {
+					m.toggleTreeList()
+				}
+				return m, nil
+			}
+		}
+
 		// Hybrid search toggle/preset cycle (bv-xbar.6)
 		if m.focused == focusList {
 			switch msg.String() {
@@ -8878,6 +8901,9 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.updateListDelegate()
 				return m, tea.Batch(cmds...)
 			case "alt+h", "alt+H":
+				if m.treeList && m.isTextInputActive() {
+					break
+				}
 				m.statusIsError = false
 				m.semanticHybridHasCustomWeights = false
 				m.semanticHybridCustomWeights = search.Weights{}
@@ -16201,7 +16227,7 @@ func (m *Model) renderFooter() string {
 		if m.focused == focusDetail {
 			keyHints = append(keyHints, keyStyle.Render("j/k")+" scroll", keyStyle.Render("tab")+" tree")
 		} else {
-			keyHints = append(keyHints, keyStyle.Render("space/←/→")+" branches", keyStyle.Render("/")+" search", keyStyle.Render("o/c/r")+" filter")
+			keyHints = append(keyHints, keyStyle.Render("alt+h/l")+" branches", keyStyle.Render("⏎/tab")+" details", keyStyle.Render("/")+" search", keyStyle.Render("o/c/r")+" filter")
 		}
 		keyHints = append(keyHints, keyStyle.Render("\\")+" details", keyStyle.Render("E")+" list", keyStyle.Render("?")+" help")
 	} else if m.focused == focusInsights {
@@ -22372,7 +22398,7 @@ func (m *Model) canScrollShortcutsSidebar(key string) bool {
 		case focusBoard:
 			return !m.board.IsDetailShown() && len(m.board.columns[m.board.actualFocusedCol()]) <= 1
 		case focusList:
-			return m.list.Paginator.TotalPages <= 1
+			return !m.treeList && m.list.Paginator.TotalPages <= 1
 		default:
 			return true
 		}

@@ -137,17 +137,48 @@ func TestNewModelRegistersDocumentedBindings(t *testing.T) {
 		{focus: focusBoard, key: "L"},
 		{focus: focusBoard, key: "s"},
 		{focus: focusDetail, key: "E"},
-		{focus: focusList, key: "left"},
-		{focus: focusList, key: "right"},
-		{focus: focusList, key: "space"},
-		{focus: focusList, key: "X"},
-		{focus: focusList, key: "Z"},
-		{focus: focusList, key: "m"},
+		{focus: focusTree, key: "left"},
+		{focus: focusTree, key: "right"},
+		{focus: focusTree, key: "space"},
+		{focus: focusTree, key: "X"},
+		{focus: focusTree, key: "Z"},
+		{focus: focusTree, key: "m"},
+		{focus: focusTree, key: "enter"},
+		{focus: focusTree, key: "alt+enter"},
+		{focus: focusTree, key: "tab"},
+		{focus: focusTree, key: "alt+o"},
+		{focus: focusTree, key: "alt+l"},
+		{focus: focusTree, key: "alt+b"},
+		{focus: focusTree, key: "alt+h"},
+		{focus: focusTree, key: "alt+g"},
+		{focus: focusTree, key: "alt+p"},
+		{focus: focusTree, key: "/"},
+		{focus: focusTree, key: "W"},
 	}
 
 	for _, tc := range tests {
 		if !m.keyRegistry.HasBinding(tc.focus, tc.key) {
 			t.Errorf("expected documented binding focus=%v key=%q to be registered", tc.focus, tc.key)
+		}
+	}
+
+	treeBindings := make(map[string]KeyBinding)
+	for _, binding := range m.keyRegistry.AllBindingsForFocus(focusTree) {
+		treeBindings[binding.Key] = binding
+	}
+	for _, binding := range m.keyRegistry.AllBindingsForFocus(focusList) {
+		if !slices.Contains([]string{"enter", "h", "l", "o", "b", "g", "/", "W"}, binding.Key) {
+			continue
+		}
+		if treeBinding, ok := treeBindings[binding.Key]; !ok ||
+			treeBinding.Desc != binding.Desc || treeBinding.Category != binding.Category {
+			t.Errorf("tree must inherit shared list binding %q unchanged: list=%+v tree=%+v",
+				binding.Key, binding, treeBinding)
+		}
+	}
+	for _, key := range []string{"left", "right", "space", "X", "Z", "m", "alt+enter", "alt+o", "alt+l", "alt+b", "alt+g"} {
+		if m.keyRegistry.HasBinding(focusList, key) {
+			t.Errorf("tree-only binding %q leaked into the flat-list help context", key)
 		}
 	}
 }
@@ -162,6 +193,11 @@ func TestNewModelRegistersDocumentedBindings(t *testing.T) {
 
 // keyMsg creates a tea.KeyMsg for a given key string.
 func keyMsg(key string) tea.KeyMsg {
+	if strings.HasPrefix(key, "alt+") {
+		msg := keyMsg(strings.TrimPrefix(key, "alt+"))
+		msg.Alt = true
+		return msg
+	}
 	switch key {
 	case "enter":
 		return tea.KeyMsg{Type: tea.KeyEnter}
@@ -323,10 +359,14 @@ func TestKeyDispatch_DocumentedKeysChangeState(t *testing.T) {
 		}
 	})
 
-	for _, width := range []int{80, 160} {
-		name := "Enter opens full-screen tree issue details"
+	for _, tc := range []struct {
+		width int
+		key   string
+	}{{80, "enter"}, {160, "enter"}, {80, "tab"}, {160, "tab"}} {
+		width := tc.width
+		name := tc.key + " opens full-screen tree issue details"
 		if width > SplitViewThreshold {
-			name = "Enter opens split tree issue details"
+			name = tc.key + " opens split tree issue details"
 		}
 		t.Run(name, func(t *testing.T) {
 			m := setupFSMModel(t, "")
@@ -340,19 +380,19 @@ func TestKeyDispatch_DocumentedKeysChangeState(t *testing.T) {
 			}
 			expanded := node.Expanded
 
-			m.Update(keyMsg("enter"))
+			m.Update(keyMsg(tc.key))
 
 			if !m.treeList || !m.treeDetailsEnabled || m.tree.GetSelectedID() != "FSM-1" ||
 				node.Expanded != expanded {
-				t.Fatalf("Enter must open details without changing the tree selection/expansion: tree=%v enabled=%v selected=%q expanded=%v",
-					m.treeList, m.treeDetailsEnabled, m.tree.GetSelectedID(), node.Expanded)
+				t.Fatalf("%s must open details without changing the tree selection/expansion: tree=%v enabled=%v selected=%q expanded=%v",
+					tc.key, m.treeList, m.treeDetailsEnabled, m.tree.GetSelectedID(), node.Expanded)
 			}
 			if m.isSplitView != (width > SplitViewThreshold) || m.showDetails != (width <= SplitViewThreshold) {
-				t.Errorf("Enter must use the responsive details layout at width %d: split=%v details=%v",
-					width, m.isSplitView, m.showDetails)
+				t.Errorf("%s must use the responsive details layout at width %d: split=%v details=%v",
+					tc.key, width, m.isSplitView, m.showDetails)
 			}
-			if width <= SplitViewThreshold && m.focused != focusDetail {
-				t.Errorf("narrow Enter must focus full-screen details, got %v", m.focused)
+			if m.focused != focusDetail {
+				t.Errorf("%s must focus issue details, got %v", tc.key, m.focused)
 			}
 			if !strings.Contains(m.viewportContent, "FSM-1") {
 				t.Fatalf("details do not show the selected tree issue: %q", m.viewportContent)
@@ -427,7 +467,7 @@ func TestKeyDispatch_GInBoardStartsCombo(t *testing.T) {
 }
 
 // Tree presentation shares the list's immediate graph shortcut. Home/G retain
-// tree start/end navigation without stealing g for the former gg combo.
+// tree start/end navigation without stealing g for a gg combo.
 func TestKeyDispatch_GInTreeOpensGraphAndHomeJumpsToTop(t *testing.T) {
 	m := setupTestModel(t)
 
@@ -448,6 +488,12 @@ func TestKeyDispatch_GInTreeOpensGraphAndHomeJumpsToTop(t *testing.T) {
 	if m.focused != focusList || !m.treeList || m.tree.GetSelectedID() != firstID {
 		t.Fatalf("Home must return to the first tree row, got focus=%v tree=%v selected=%q",
 			m.focused, m.treeList, m.tree.GetSelectedID())
+	}
+	m.Update(keyMsg("G"))
+	m.Update(keyMsg("alt+g"))
+	if m.focused != focusList || !m.treeList || m.isGraphView || m.tree.GetSelectedID() != firstID || m.pendingComboKey != "" {
+		t.Fatalf("Alt+g must jump to the first tree row without opening graph or starting a combo: focus=%v tree=%v graph=%v selected=%q pending=%q",
+			m.focused, m.treeList, m.isGraphView, m.tree.GetSelectedID(), m.pendingComboKey)
 	}
 	updated, _ = m.Update(keyMsg("g"))
 	m = updated.(*Model)
@@ -531,9 +577,8 @@ func TestKeyDispatch_Regression_QInHistoryClosesHistory(t *testing.T) {
 	}
 }
 
-// Esc follows the main list's filter-clearing semantics in tree presentation;
-// E, rather than Esc, switches the renderer without clearing filters.
-func TestKeyDispatch_Regression_EscInTreeClearsListFilter(t *testing.T) {
+// Esc exits tree presentation without clearing the main list's active filters.
+func TestKeyDispatch_Regression_EscInTreePreservesListFilter(t *testing.T) {
 	m := setupTestModel(t)
 
 	// Activate a status filter in list view before entering tree view
@@ -551,15 +596,15 @@ func TestKeyDispatch_Regression_EscInTreeClearsListFilter(t *testing.T) {
 		t.Fatalf("expected filtered tree list after E, got focus=%v tree=%v filter=%q", m.focused, m.treeList, m.currentFilter)
 	}
 
-	// Esc clears the filter, not the presentation, without opening quit confirm.
+	// Esc restores the flat renderer and preserves the filter without quit confirm.
 	updated, _ = m.Update(keyMsg("esc"))
 	m = updated.(*Model)
 
-	if m.focused != focusList || !m.treeList {
-		t.Fatalf("expected ESC to stay in the tree list, got focus=%v tree=%v", m.focused, m.treeList)
+	if m.focused != focusList || m.treeList {
+		t.Fatalf("expected ESC to restore the flat list, got focus=%v tree=%v", m.focused, m.treeList)
 	}
-	if m.currentFilter != "all" {
-		t.Fatalf("expected ESC to clear the list filter, got %q", m.currentFilter)
+	if m.currentFilter != "open" {
+		t.Fatalf("expected ESC to preserve the list filter, got %q", m.currentFilter)
 	}
 	if m.showQuitConfirm {
 		t.Fatalf("expected ESC in tree view not to open quit confirm")
@@ -1357,9 +1402,14 @@ func TestFocusKeyStateMachine(t *testing.T) {
 					switch key {
 					case "esc":
 						switch st.name {
-						case "list", "tree":
+						case "list":
 							if m.focused != focusQuitConfirm || !m.showQuitConfirm {
 								t.Fatalf("%s+esc: focused=%v showQuitConfirm=%v, want focusQuitConfirm/true", st.name, m.focused, m.showQuitConfirm)
+							}
+						case "tree":
+							if m.focused != focusList || m.treeList || m.showQuitConfirm || !m.isSplitView {
+								t.Fatalf("tree+esc: focused=%v tree=%v quit=%v split=%v, want flat split list",
+									m.focused, m.treeList, m.showQuitConfirm, m.isSplitView)
 							}
 						case "insights_heatmap_drilldown":
 							if m.focused != focusInsights || !m.insightsPanel.IsHeatmapActive() || m.insightsPanel.IsHeatmapDrillDown() {
@@ -1385,9 +1435,14 @@ func TestFocusKeyStateMachine(t *testing.T) {
 
 					case "q":
 						switch st.name {
-						case "list", "tree":
+						case "list":
 							if m.focused != focusList || cmd == nil {
 								t.Fatalf("%s+q: focused=%v cmd=%v, want focusList with non-nil quit cmd", st.name, m.focused, cmd)
+							}
+						case "tree":
+							if m.focused != focusList || m.treeList || m.showQuitConfirm || cmd != nil || !m.isSplitView {
+								t.Fatalf("tree+q: focused=%v tree=%v quit=%v cmd=%v split=%v, want flat split list without quit",
+									m.focused, m.treeList, m.showQuitConfirm, cmd, m.isSplitView)
 							}
 						case "insights_heatmap_drilldown":
 							if m.focused != focusInsights || !m.insightsPanel.IsHeatmapActive() || m.insightsPanel.IsHeatmapDrillDown() {
@@ -1633,9 +1688,6 @@ func TestFocusKeyStateMachine(t *testing.T) {
 				}
 
 				exitKey := "esc"
-				if st.name == "tree" {
-					exitKey = "E"
-				}
 				u, _ = m.Update(keyMsg(exitKey))
 				m = u.(*Model)
 				if m.focused != focusList {
@@ -1645,7 +1697,7 @@ func TestFocusKeyStateMachine(t *testing.T) {
 					t.Fatalf("%s+%s cleared active list filter: currentFilter=%q, want %q", st.name, exitKey, m.currentFilter, "open")
 				}
 				if st.name == "tree" && m.treeList {
-					t.Fatal("E must restore the flat list renderer")
+					t.Fatal("Esc must restore the flat list renderer")
 				}
 			})
 		}
@@ -1783,8 +1835,8 @@ func TestFocusKeyStateMachine(t *testing.T) {
 				t.Fatalf("expected tree list after E, got focus=%v tree=%v", m.focused, m.treeList)
 			}
 
-			// Space toggles expansion; Enter now opens normal issue details.
-			for _, k := range []string{"X", "Z", " ", "s", "m"} {
+			// Both Space and Alt+Enter toggle expansion without persisting state.
+			for _, k := range []string{"X", "Z", " ", "alt+enter", "s", "m"} {
 				u, _ = m.Update(keyMsg(k))
 				m = u.(*Model)
 			}
@@ -1817,7 +1869,7 @@ func TestFocusKeyStateMachine(t *testing.T) {
 				t.Fatalf("expected read-only tree list, got focus=%v tree=%v readOnly=%v",
 					m.focused, m.treeList, m.tree.IsReadOnly())
 			}
-			for _, k := range []string{"X", "Z", " ", "s", "m"} {
+			for _, k := range []string{"X", "Z", " ", "alt+enter", "s", "m"} {
 				u, _ = m.Update(keyMsg(k))
 				m = u.(*Model)
 			}

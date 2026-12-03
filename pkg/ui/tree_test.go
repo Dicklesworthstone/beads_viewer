@@ -73,9 +73,10 @@ func TestTreeListIsMainListAndHidesDetailsOnEveryEntry(t *testing.T) {
 			t.Fatal("E must change the main list renderer, hide details, and preserve selection")
 		}
 		m.Update(keyMsg("tab"))
-		if m.focused != focusList || m.isSplitView || m.showDetails {
-			t.Fatal("Tab must not enable hidden details")
+		if m.focused != focusDetail || !m.isSplitView || !m.treeDetailsEnabled {
+			t.Fatal("the legacy Tree Tab command must open hidden details")
 		}
+		m.Update(keyMsg("\\")) // Hide again; backslash remains an independent toggle.
 		m.Update(keyMsg("\\"))
 		if !m.isSplitView || !strings.Contains(m.viewportContent, "alpha-description") {
 			t.Fatal("backslash must show the selected tree issue in normal split details")
@@ -89,6 +90,199 @@ func TestTreeListIsMainListAndHidesDetailsOnEveryEntry(t *testing.T) {
 		if m.treeList || !m.isSplitView || m.selectedListIssueID(false, "") != "alpha" {
 			t.Fatal("returning to flat list must restore its split layout and selection")
 		}
+	}
+}
+
+func TestTreeListAltKeysAreContextual(t *testing.T) {
+	m := newTreeListTestModel(t, 160)
+	m.Update(keyMsg("E"))
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter, Alt: true})
+	if m.tree.issueMap["epic"].Expanded || m.treeDetailsEnabled {
+		t.Fatal("Tree Alt+Enter must collapse the branch, not open details")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Alt: true, Runes: []rune{'l'}})
+	if !m.tree.issueMap["epic"].Expanded || m.showLabelPicker {
+		t.Fatal("Tree Alt+l must expand the branch, not open labels")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Alt: true, Runes: []rune{'l'}})
+	childID := m.tree.GetSelectedID()
+	if childID == "epic" {
+		t.Fatal("Tree Alt+l must navigate into an expanded branch")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Alt: true, Runes: []rune{'h'}})
+	if m.tree.GetSelectedID() != "epic" || m.isHistoryView {
+		t.Fatal("Tree Alt+h must navigate to parent, not History")
+	}
+	m.Update(keyMsg("Z"))
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Alt: true, Runes: []rune{'o'}})
+	if !m.tree.issueMap["epic"].Expanded || m.currentFilter != "all" {
+		t.Fatal("Tree Alt+o must expand all, not change the open filter")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Alt: true, Runes: []rune{'b'}})
+	if m.tree.Mode() != TreeModeBlocking || m.isBoardView {
+		t.Fatal("Tree Alt+b must cycle relationships, not open Board")
+	}
+	m.Update(keyMsg("m"))
+	if m.tree.Mode() != TreeModeHierarchy {
+		t.Fatal("Tree m alias must retain relationship switching")
+	}
+	m.Update(keyMsg("esc"))
+	if m.treeList || m.focused != focusList || m.showQuitConfirm {
+		t.Fatal("Tree Esc must return to the flat list")
+	}
+	m.Update(keyMsg("l"))
+	if !m.showLabelPicker {
+		t.Fatal("flat l must still open labels")
+	}
+}
+
+func TestTreeListTabAndSharedActionsKeepTheirKeys(t *testing.T) {
+	for _, width := range []int{80, 160} {
+		t.Run(fmt.Sprint(width), func(t *testing.T) {
+			m := newTreeListTestModel(t, width)
+			m.Update(keyMsg("E"))
+			m.Update(keyMsg("tab"))
+			if !m.treeDetailsEnabled || m.focused != focusDetail ||
+				m.isSplitView != (width == 160) || m.showDetails != (width == 80) ||
+				!strings.Contains(m.viewportContent, "epic-description") {
+				t.Fatal("Tree Tab must open responsive details for the selected row")
+			}
+			m.Update(keyMsg("tab"))
+			if m.focused != focusList || m.showDetails {
+				t.Fatal("Tab from details must return to the tree")
+			}
+			m.Update(keyMsg("o"))
+			if m.currentFilter != "open" {
+				t.Fatal("Tree o must retain the shared open filter")
+			}
+			m.Update(keyMsg("l"))
+			if !m.showLabelPicker {
+				t.Fatal("Tree l must retain shared labels")
+			}
+			m.Update(keyMsg("esc"))
+			m.Update(keyMsg("b"))
+			if !m.isBoardView || m.focused != focusBoard {
+				t.Fatal("Tree b must open Board")
+			}
+			m.Update(keyMsg("esc"))
+			priorPreset := m.semanticHybridPreset
+			m.Update(tea.KeyMsg{Type: tea.KeyRunes, Alt: true, Runes: []rune{'p'}})
+			preset := m.semanticHybridPreset
+			if preset == priorPreset {
+				t.Fatal("Tree Alt+p must preserve access to hybrid presets")
+			}
+			m.Update(keyMsg("E")) // Restore flat list; its Alt+h keeps the preset action.
+			m.Update(tea.KeyMsg{Type: tea.KeyRunes, Alt: true, Runes: []rune{'h'}})
+			if m.semanticHybridPreset == preset || m.isHistoryView {
+				t.Fatal("flat Alt+h must remain the hybrid preset command")
+			}
+			m.Update(keyMsg("E"))
+			m.Update(keyMsg("h"))
+			if !m.isHistoryView || m.focused != focusHistory {
+				t.Fatal("Tree h must open History")
+			}
+		})
+	}
+}
+
+func TestTreeListAltGAndSharedGraphKey(t *testing.T) {
+	m := newTreeListTestModel(t, 160)
+	m.Update(keyMsg("E"))
+	first := m.tree.GetSelectedID()
+	m.Update(keyMsg("G"))
+	if m.tree.GetSelectedID() == first {
+		t.Fatal("positive control must navigate away from first row")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Alt: true, Runes: []rune{'g'}})
+	if m.isGraphView || m.tree.GetSelectedID() != first {
+		t.Fatal("Tree Alt+g must jump to start without opening Graph")
+	}
+	m.Update(comboTickMsg{key: "g"})
+	if m.isGraphView {
+		t.Fatal("Alt+g must not start a pending graph combo")
+	}
+	m.Update(keyMsg("?"))
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Alt: true, Runes: []rune{'b'}})
+	m.Update(keyMsg("esc"))
+	if m.tree.Mode() != TreeModeHierarchy {
+		t.Fatal("help must own input before the Tree Alt bindings")
+	}
+	m.Update(keyMsg("g"))
+	if !m.isGraphView {
+		t.Fatal("plain g must still open Graph immediately")
+	}
+}
+
+func TestTreeListAltKeysDoNotStealSearchInput(t *testing.T) {
+	m := newTreeListTestModel(t, 160)
+	m.Update(keyMsg("E"))
+	m.Update(keyMsg("/"))
+	for _, key := range "hlobg" {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{key}})
+	}
+	if m.list.FilterInput.Value() != "hlobg" || m.list.FilterState() != list.Filtering {
+		t.Fatal("Tree navigation must not steal ordinary search text")
+	}
+	preset := m.semanticHybridPreset
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Alt: true, Runes: []rune{'h'}})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Alt: true, Runes: []rune{'b'}})
+	if m.tree.Mode() != TreeModeHierarchy || m.semanticHybridPreset != preset || m.isBoardView || m.isHistoryView {
+		t.Fatal("Tree Alt keys must not execute navigation or preset actions during search input")
+	}
+	m.Update(keyMsg("enter"))
+	if !m.treeList || m.treeDetailsEnabled || m.isGraphView {
+		t.Fatal("Enter while filtering must accept search rather than opening details")
+	}
+}
+
+func TestTreeListAltNavigationRequiresTreePaneFocus(t *testing.T) {
+	for _, width := range []int{80, 160} {
+		t.Run(fmt.Sprint(width), func(t *testing.T) {
+			m := newTreeListTestModel(t, width)
+			m.Update(keyMsg("E"))
+			m.Update(keyMsg("enter"))
+			if m.focused != focusDetail {
+				t.Fatal("positive control must focus issue details")
+			}
+			selected, expanded, mode := m.tree.GetSelectedID(), m.tree.issueMap["epic"].Expanded, m.tree.Mode()
+			for _, key := range []rune{'h', 'l', 'o', 'b', 'g'} {
+				m.Update(tea.KeyMsg{Type: tea.KeyRunes, Alt: true, Runes: []rune{key}})
+			}
+			m.Update(tea.KeyMsg{Type: tea.KeyEnter, Alt: true})
+			if m.focused != focusDetail || m.tree.GetSelectedID() != selected ||
+				m.tree.issueMap["epic"].Expanded != expanded || m.tree.Mode() != mode {
+				t.Fatal("Tree Alt bindings must not navigate or mutate branches from details")
+			}
+			m.Update(keyMsg("E"))
+			if m.treeList {
+				t.Fatal("positive control must restore the flat list")
+			}
+			for _, key := range []rune{'l', 'o', 'b', 'g'} {
+				m.Update(tea.KeyMsg{Type: tea.KeyRunes, Alt: true, Runes: []rune{key}})
+			}
+			m.Update(tea.KeyMsg{Type: tea.KeyEnter, Alt: true})
+			if m.treeList || m.tree.GetSelectedID() != selected || m.tree.Mode() != mode {
+				t.Fatal("Tree Alt bindings must not enable or change the tree from the flat presentation")
+			}
+		})
+	}
+}
+
+func TestTreeListPageKeysOwnNavigationWithSidebar(t *testing.T) {
+	m := newTreeListTestModel(t, 160)
+	m.Update(keyMsg("E"))
+	m.Update(keyMsg(";"))
+	if !m.sidebarVisible() {
+		t.Fatal("positive control must show the shortcuts sidebar")
+	}
+	first := m.tree.GetSelectedID()
+	m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+	if m.tree.GetSelectedID() == first || m.shortcutsSidebar.scrollOffset != 0 {
+		t.Fatal("Tree PageDown must navigate rows, not scroll the sidebar")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyPgUp})
+	if m.tree.GetSelectedID() != first || m.shortcutsSidebar.scrollOffset != 0 {
+		t.Fatal("Tree PageUp must navigate back without scrolling the sidebar")
 	}
 }
 
@@ -321,7 +515,7 @@ func TestTreeListKeepsCommonActionsAndNavigation(t *testing.T) {
 	}
 	m.Update(keyMsg("l"))
 	if !m.showLabelPicker {
-		t.Fatal("tree navigation must not shadow the common label-filter command")
+		t.Fatal("Tree l must retain the common label-filter command")
 	}
 	m.Update(keyMsg("esc"))
 	if m.focused != focusList || !m.treeList {
@@ -351,7 +545,7 @@ func TestTreeListNarrowDetailsAndResize(t *testing.T) {
 		t.Fatal("resize must not implicitly re-enable hidden tree details")
 	}
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-	m.Update(keyMsg("enter"))
+	m.Update(keyMsg("tab"))
 	m.Update(keyMsg("esc"))
 	m.Update(tea.WindowSizeMsg{Width: 160, Height: 24})
 	if m.isSplitView || m.showDetails || m.treeDetailsEnabled {

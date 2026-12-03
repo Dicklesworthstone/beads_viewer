@@ -1334,7 +1334,7 @@ func TestTutorialContent_PathsAndKeysMatchRuntime(t *testing.T) {
 	}
 
 	// 4. Standalone views retain distinct, non-list sidebar contexts and bindings.
-	// Tree is tested separately below: it shares focusList and its commands.
+	// Tree is tested separately below: runtime focusList uses contextual help.
 	targetFocuses := []struct {
 		name         string
 		focus        focus
@@ -1401,7 +1401,7 @@ func TestTutorialContent_PathsAndKeysMatchRuntime(t *testing.T) {
 		}
 	}
 
-	t.Run("TreeUsesListRegistryAndTreeContext", func(t *testing.T) {
+	t.Run("TreeUsesContextualRegistryAndListFocus", func(t *testing.T) {
 		updated, _ := model.Update(keyMsg("E"))
 		model = updated.(*Model)
 		if !model.treeList || model.focused != focusList || model.CurrentContext() != ContextTree {
@@ -1409,18 +1409,22 @@ func TestTutorialContent_PathsAndKeysMatchRuntime(t *testing.T) {
 				model.treeList, model.focused, model.CurrentContext())
 		}
 		if got := ContextFromFocus(model.focused); got != "list" {
-			t.Fatalf("tree presentation must use the list registry context, got %q", got)
+			t.Fatalf("tree presentation must retain runtime list focus, got %q", got)
 		}
-		treeListBindings := model.keyRegistry.AllBindingsForFocus(model.focused)
-		if len(treeListBindings) != len(listBindings) {
-			t.Fatalf("entering tree replaced list bindings: got %d, want %d", len(treeListBindings), len(listBindings))
+		runtimeBindings := model.keyRegistry.AllBindingsForFocus(model.focused)
+		if len(runtimeBindings) != len(listBindings) {
+			t.Fatalf("entering tree replaced list bindings: got %d, want %d", len(runtimeBindings), len(listBindings))
 		}
-		for i, binding := range treeListBindings {
+		for i, binding := range runtimeBindings {
 			if binding != listBindings[i] {
 				t.Errorf("entering tree changed list binding: got %+v, want %+v", binding, listBindings[i])
 			}
+			if binding.Category == "Tree" {
+				t.Errorf("flat-list registry leaked Tree binding %+v", binding)
+			}
 		}
-		for _, key := range []string{"space", "left", "right", "X", "Z", "m", "PgUp", "PgDn"} {
+		treeListBindings := model.keyRegistry.AllBindingsForFocus(focusTree)
+		for _, key := range []string{"alt+enter", "space", "alt+h", "alt+l", "left", "right", "alt+o", "X", "Z", "alt+b", "m", "alt+g", "tab", "\\", "esc", "q", "PgUp", "PgDn"} {
 			found := false
 			for _, binding := range treeListBindings {
 				if binding.Key == key && binding.Category == "Tree" {
@@ -1429,15 +1433,15 @@ func TestTutorialContent_PathsAndKeysMatchRuntime(t *testing.T) {
 				}
 			}
 			if !found {
-				t.Errorf("list registry missing tree-specific binding %q in Tree category", key)
+				t.Errorf("tree help registry missing contextual binding %q in Tree category", key)
 			}
 		}
 		for key, category := range map[string]string{
 			"b": "Views", "g": "Views", "h": "Views", "E": "Views",
-			"l": "Filters", "o": "Filters", "c": "Filters", "r": "Filters",
+			"l": "Filters", "o": "Filters", "alt+p": "Filters", "c": "Filters", "r": "Filters",
 			"/": "Filters", "s": "Filters", "O": "Actions", "'": "Actions", "W": "Actions",
 			"enter": "Navigation", "home": "Navigation", "G": "Navigation",
-			"\\": "Views", "tab": "Split View",
+			"ctrl+s": "Filters", "H": "Filters", "S": "Filters", "w": "Views",
 		} {
 			found := false
 			for _, binding := range treeListBindings {
@@ -1452,14 +1456,14 @@ func TestTutorialContent_PathsAndKeysMatchRuntime(t *testing.T) {
 		}
 
 		sidebar := NewShortcutsSidebar(theme)
-		// The shared list registry is longer than the old standalone tree's.
+		// The contextual registry also includes the shared list actions.
 		// Show it all so clipping cannot masquerade as a missing binding.
 		sidebar.SetSize(34, 200)
 		sidebar.SetKeyRegistry(model.keyRegistry)
 		sidebar.SetFocus(model.focused)
 		sidebar.SetContext(string(model.CurrentContext()))
 		regRendered := ansi.Strip(sidebar.View())
-		for _, text := range []string{"Tree", "Filters", "Views", "Actions", "space", "left", "right", "Recipe picker"} {
+		for _, text := range []string{"Tree", "Filters", "Views", "Actions", "space", "left", "right", "Recipe picker", "alt+enter", "alt+o", "alt+l", "alt+b", "alt+h", "alt+g", "alt+p"} {
 			if !strings.Contains(regRendered, text) {
 				t.Errorf("tree registry-backed sidebar missing %q (focus=%v context=%q)", text, sidebar.focusHint, sidebar.context)
 			}
@@ -1471,17 +1475,22 @@ func TestTutorialContent_PathsAndKeysMatchRuntime(t *testing.T) {
 		fallback.SetContext(string(model.CurrentContext()))
 		fallbackRendered := ansi.Strip(fallback.View())
 		for _, text := range []string{
-			"Tree", "Space", "left/right", "X/Z", "Hierarchy/Blocking",
-			"o/c/r", "l/s", "Home/G", "Enter", "Tab", "Show/hide details",
-			"Board", "Graph", "History", "Recipe picker",
+			"Tree", "alt+Enter", "Space", "alt+h/left", "alt+l/right", "alt+o/X", "Collapse all", "alt+b/m", "Hierarchy/Blocking",
+			"o/c/r", "l/s", "alt+g/Home", "G/End", "Tab", "Show/hide details", "E/Esc/q",
+			"Board", "Graph", "History", "Recipe picker", "alt+g", "alt+p",
 		} {
 			if !strings.Contains(fallbackRendered, text) {
 				t.Errorf("tree fallback sidebar missing %q (focus=%v context=%q)", text, fallback.focusHint, fallback.context)
 			}
 		}
-		for _, stale := range []string{"o/X/Z", "b/m", "h/l", "gg/G"} {
-			if strings.Contains(fallbackRendered, stale) {
-				t.Errorf("tree fallback sidebar advertises obsolete navigation %q", stale)
+		for name, detailSidebar := range map[string]*ShortcutsSidebar{"registry": &sidebar, "fallback": &fallback} {
+			detailSidebar.SetFocus(focusDetail)
+			detailRendered := ansi.Strip(detailSidebar.View())
+			if strings.Contains(detailRendered, "Hierarchy/Blocking") || strings.Contains(detailRendered, "alt+b") {
+				t.Errorf("%s detail sidebar leaked contextual tree bindings:\n%s", name, detailRendered)
+			}
+			if !strings.Contains(detailRendered, "Board") || !strings.Contains(detailRendered, "History") {
+				t.Errorf("%s detail sidebar lost ordinary view actions:\n%s", name, detailRendered)
 			}
 		}
 	})
@@ -1544,14 +1553,16 @@ func TestTutorialTOC24RowWindowingAndContextHelpTreeSprintKeys(t *testing.T) {
 	}
 	treeView := ansi.Strip(treeModel.tutorialModel.View())
 	for _, text := range []string{
-		"Space / ← / →", "X / Z / m", "\\ / Tab", "/ / o / c / r", "l / s / O",
-		"entering tree hides details", "focus enabled details", "Home / G",
+		"Alt+Enter / Space", "Alt+h / Alt+l", "Alt+o / X / Z", "Alt+b / m", "\\ / Tab",
+		"o / c / r", "l / s / O", "b / h / g", "Alt+g",
+		"/ / Ctrl+s / H /", "Alt+p", "E / Esc / q", "Esc first clears batch",
+		"entering tree hides details", "open or focus details", "Alt+g/Home / G/End",
 	} {
 		if !strings.Contains(treeView, text) {
 			t.Errorf("tree context help missing %q:\n%s", text, treeView)
 		}
 	}
-	for _, stale := range []string{"o / X / Z", "b / m", "o / O"} {
+	for _, stale := range []string{"focus enabled details", "o / O", "gg/Home", "gg timeout", "g / Alt+g", "h / l / ← / →"} {
 		if strings.Contains(treeView, stale) {
 			t.Errorf("tree context help retained obsolete binding %q:\n%s", stale, treeView)
 		}

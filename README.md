@@ -1698,9 +1698,9 @@ The `[Created ↓]` badge instantly communicates the active sort mode without re
 
 Press `E` to switch the **main issue panel** between a flat list and a collapsible tree. The tree uses the same filtering, fuzzy/semantic search, sorting, recipes, repository scope, issue actions, and detail renderer as the normal list; it is not a separate reduced-function screen.
 
-Every transition into the tree **hides details**, preserving the original tree-only appearance. Press `\` to show/hide them: beside the tree on wide terminals, or full-screen on narrow terminals. `Tab` switches focus when details are enabled and does not enable them implicitly. Switching back with `E` restores the flat list's previous details layout.
+Every transition into the tree **hides details**, preserving the original tree-only appearance. Press `\` to show/hide them: beside the tree on wide terminals, or full-screen on narrow terminals. `Tab` opens/focuses the selected issue's details; Tab from details returns to the tree. Switching back with `E` or Esc restores the flat list's previous details layout.
 
-The tree visualizes parent-child relationships by default; `m` switches to blocking chains. Common commands keep their normal meanings: `o`/`c`/`r` filter status/readiness, `/` searches, `l` opens labels, `s` sorts, `h` opens history, `b` opens the board, and `O` edits the selected issue under the existing source/read-only safeguards.
+The tree visualizes parent-child relationships by default; Alt+b or `m` switches to blocking chains. Tree-specific Alt keys preserve access to its navigation commands without stealing shared list keys: Alt+h/l parent/child, Alt+Enter toggle branch, Alt+o expand all, Alt+g first row. Ordinary list commands keep their meanings: `o`/`c`/`r` status/readiness filters, `l` labels, `h` History, `b` Board, `g` immediate Graph, Enter details, `/` search, `s` sorting and `O` editor. In Tree, Alt+p cycles hybrid-search presets (flat list still uses Alt+h). Search input and modal dialogs own their keys; flat-list and detail-pane bindings are unchanged.
 
 ### Why Parent-Child Matters
 
@@ -1768,21 +1768,23 @@ The tree construction uses a **parent-child only** filter with intelligent root 
 |-----|--------|
 | **Movement** | |
 | `j` / `k` / `↓` / `↑` | Move cursor down / up |
-| `Home` / `G` | Jump to first / last node |
+| `Alt+g` / `Home`, `G` / `End` | Jump to first / last node |
 | `Ctrl+D` / `Ctrl+U` | Page down / up (half viewport) |
 | **Expand/Collapse** | |
-| `Space` | Toggle expand/collapse on current node |
-| `→` | Expand node, or move to first child if already expanded |
-| `←` | Collapse node, or jump to parent if already collapsed |
-| `X` | Expand all nodes in the tree |
+| `Alt+Enter` / `Space` | Toggle expand/collapse on current node |
+| `Alt+l` / `→` | Expand node, or move to first child if already expanded |
+| `Alt+h` / `←` | Collapse node, or jump to parent if already collapsed |
+| `Alt+o` / `X` | Expand all matching nodes in the tree |
 | `Z` | Collapse all nodes in the tree |
 | **Integration** | |
-| `m` | Toggle hierarchy / blocking-chain rendering |
+| `Alt+b` / `m` | Toggle hierarchy / blocking-chain rendering |
 | `\` | Show/hide issue details |
-| `Tab` | Focus tree/details when enabled |
-| `Enter` | Open details using the normal main-list action |
-| `E` | Switch back to the flat list |
-| `Esc` / `q` | Normal main-list back/filter-clear/quit behavior |
+| `Enter` / `Tab` | Open/focus details; Tab from details returns to tree |
+| `E` / `Esc` / `q` | Switch back to flat list, preserving filters; Esc first clears an active batch |
+| `g` | Open Graph immediately, without a gg timeout |
+| `o` / `c` / `r` | Open / closed / ready filters |
+| `l` / `h` / `b` | Labels / History / Board |
+| `Ctrl+s` / `H` / `Alt+p` | Semantic search / hybrid ranking / hybrid preset |
 
 ### Use Cases
 
@@ -1801,7 +1803,7 @@ The tree construction uses a **parent-child only** filter with intelligent root 
 | **Relationships** | Parent-child hierarchy (default) or blocking chains (`m`) | Blocking dependencies |
 | **Layout** | Indented hierarchy | Selected-node boxes and expandable dependency paths |
 | **Focus** | Work breakdown structure | Dependency flow |
-| **Navigation** | j/k selection, arrows and Space for branches; shared list commands | hjkl selection, H/L panning, J/K scrolling, Space expansion |
+| **Navigation** | j/k selection, Alt+h/l or arrows for branches, Alt+Enter/Space expansion; shared list commands | hjkl selection, H/L panning, J/K scrolling, Space expansion |
 | **Best For** | "What's inside this epic?" | "What blocks this task?" |
 
 Both views complement each other: use Tree View to understand structure, Graph View to understand flow.
@@ -4382,14 +4384,25 @@ bv has a comprehensive built-in help system:
 |  | `tab` | Toggle detail |
 |  | `ctrl+j` | Scroll detail down |
 |  | `ctrl+k` | Scroll detail up |
-| **list** | `space` | Expand/collapse node (tree) |
+| **tree** | `alt+enter` | Expand/collapse node (tree) |
+|  | `space` | Expand/collapse node (tree) |
+|  | `alt+h` | Collapse node or go to parent (tree) |
 |  | `left` | Collapse node or go to parent (tree) |
+|  | `alt+l` | Expand node or go to child (tree) |
 |  | `right` | Expand node or go to child (tree) |
+|  | `alt+o` | Expand all nodes (tree) |
 |  | `X` | Expand all nodes (tree) |
 |  | `Z` | Collapse all nodes (tree) |
+|  | `alt+b` | Toggle hierarchy / blocking chains (tree) |
 |  | `m` | Toggle hierarchy / blocking chains (tree) |
+|  | `alt+g` | Go to start (tree) |
+|  | `tab` | Open/focus issue details |
+|  | `\` | Show/hide issue details |
+|  | `esc` | Clear batch / return to flat list |
+|  | `q` | Return to flat list |
 |  | `PgUp` | Page up (tree) |
 |  | `PgDn` | Page down (tree) |
+|  | `alt+p` | Cycle hybrid search preset |
 | **actionable** | `W` | Toggle issue in batch What-If |
 |  | `PgUp` | Page up |
 |  | `PgDn` | Page down |

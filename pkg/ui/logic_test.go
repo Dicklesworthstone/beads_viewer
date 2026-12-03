@@ -4466,7 +4466,7 @@ func TestWave12TrackBRegressions(t *testing.T) {
 			}
 			ml.Update(keyRune("o"))
 			if ml.currentFilter != "open" {
-				t.Fatalf("focusList positive control: expected 'o' to set currentFilter='open', got %q", ml.currentFilter)
+				t.Fatalf("tree=%v: 'o' must set currentFilter='open', got %q", tree, ml.currentFilter)
 			}
 			ml.Update(keyRune("s"))
 			if ml.sortMode == SortDefault {
@@ -4732,6 +4732,9 @@ func TestWave12TrackBRegressions(t *testing.T) {
 			},
 		}
 		m.Update(keyRune("h"))
+		if m.focused != focusHistory || !m.isHistoryView {
+			t.Fatal("h did not open History from the tree pane")
+		}
 		makeHistoryReportCurrent(m, report)
 		m.historyView.SetSize(140, 13)
 
@@ -6598,8 +6601,9 @@ func TestWave14TrackB(t *testing.T) {
 		m.showHelp = false
 
 		m.focused, m.treeList = focusList, true
-		if treeFooter := m.renderFooter(); !strings.Contains(treeFooter, "space/←/→ branches") ||
-			!strings.Contains(treeFooter, "/ search") || !strings.Contains(treeFooter, "o/c/r filter") {
+		if treeFooter := m.renderFooter(); !strings.Contains(treeFooter, "alt+h/l branches") ||
+			!strings.Contains(treeFooter, "⏎/tab details") || !strings.Contains(treeFooter, "/ search") ||
+			!strings.Contains(treeFooter, "o/c/r filter") {
 			t.Fatalf("expected tree list footer hint, got: %s", treeFooter)
 		}
 		m.treeList = false
@@ -8123,7 +8127,7 @@ func TestWave18ScopedActiveInsightsWorkspaceHistoryFooterSprintHistoryAndDebugVi
 		// Help and ShortcutsSidebar parity for tree branch/mode keys and Sprint Enter jump.
 		helpBodyLines, _ := m.buildHelpBodyLines()
 		helpBody := strings.Join(helpBodyLines, "\n")
-		for _, want := range []string{"Expand all nodes (tree)", "Collapse all nodes (tree)", "blocking chains (tree)", "Expand/collapse node", "Collapse node or go to", "Expand node or go to child"} {
+		for _, want := range []string{"Expand all nodes (tree)", "Collapse all nodes (tree)", "blocking chains (tree)", "Expand/collapse node", "Collapse node or go to", "Expand node or go to child", "alt+enter", "alt+o", "alt+l", "alt+b", "alt+h", "alt+g", "alt+p"} {
 			if !strings.Contains(helpBody, want) {
 				t.Fatalf("? Help missing tree binding %q:\n%s", want, helpBody)
 			}
@@ -8134,13 +8138,13 @@ func TestWave18ScopedActiveInsightsWorkspaceHistoryFooterSprintHistoryAndDebugVi
 		sb.SetSize(34, 200)
 		sb.SetContext("tree")
 		treeSB := ansi.Strip(sb.View())
-		for _, want := range []string{"X", "Z", "m", "space", "left", "right"} {
+		for _, want := range []string{"X", "Z", "m", "space", "alt+Enter", "alt+h/left", "alt+l/right", "alt+o/X", "alt+b/m", "alt+g/Home", "G/End", "E/Esc/q", "alt+p", "Open/focus details", "o/c/r", "l/s", "Open details"} {
 			if !strings.Contains(strings.ToLower(treeSB), strings.ToLower(want)) {
 				t.Fatalf("Tree ShortcutsSidebar missing %q:\n%s", want, treeSB)
 			}
 		}
-		for _, obsolete := range []string{"o/X/Z", "b/m", "h/l", "E/Esc", "Enter Expand/collapse", "Tab Toggle detail"} {
-			if strings.Contains(strings.Join(strings.Fields(treeSB), " "), obsolete) {
+		for _, obsolete := range []string{"o/X/Z", "b/m", "h/l", "gg/Home/G", "Enter/Space", "Enter Expand/collapse", "Tab Toggle detail", "alt+b Board", "alt+h History", "alt+o Open only", "alt+l Label picker", "alt+g Graph", "g/alt+g"} {
+			if strings.Contains(strings.Join(strings.Fields(treeSB), " "), "│ "+obsolete) {
 				t.Fatalf("Tree ShortcutsSidebar still advertises conflicting binding %q:\n%s", obsolete, treeSB)
 			}
 		}
@@ -13078,15 +13082,21 @@ func TestPass31_And_Wave38_TUI(t *testing.T) {
 			t.Fatalf("expected shared filter to prune closed TREE-A leaving [TREE-B], got %v", afterPrune)
 		}
 
-		// First Esc clears shared batch, second clears filters; neither leaves tree presentation.
+		// First Esc clears shared batch; second exits tree while preserving filters.
 		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 		if m.hasListWhatIfBatch() || m.tree.HasWhatIfBatch() || !m.treeList || m.focused != focusList || m.currentFilter != "open" {
 			t.Fatalf("first Esc should clear shared batch only: batch=%v tree=%v focused=%v filter=%q", m.hasListWhatIfBatch(), m.treeList, m.focused, m.currentFilter)
 		}
 		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-		if !m.treeList || m.focused != focusList || m.hasActiveFilters() {
-			t.Fatalf("second Esc should clear filters in tree list, got tree=%v focused=%v filters=%v", m.treeList, m.focused, m.hasActiveFilters())
+		if m.treeList || m.focused != focusList || m.currentFilter != "open" || !m.hasActiveFilters() {
+			t.Fatalf("second Esc should restore filtered flat list, got tree=%v focused=%v filter=%q", m.treeList, m.focused, m.currentFilter)
 		}
+		// Flat-list Esc still clears filters; re-enter tree for the viewport checks.
+		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		if m.hasActiveFilters() {
+			t.Fatal("flat-list Esc did not clear the preserved tree filter")
+		}
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
 
 		// P32 A#5 & A#6: Toggling off the last batched ID clears whatIfBatchResult, toggling W on the
 		// bottom visible row keeps cursor in visibleRange(), and flat/tree toggles share that batch.
@@ -13243,8 +13253,12 @@ func TestPass33_And_Wave39_TUI(t *testing.T) {
 			t.Fatal("returning from sprint lost tree presentation")
 		}
 		m.Update(tea.KeyMsg{Type: tea.KeyTab})
-		if m.focused != focusList || m.treeDetailsEnabled || !m.hasListWhatIfBatch() {
-			t.Fatal("disabled-details Tab changed tree focus/details or cleared shared batch")
+		if m.focused != focusDetail || !m.treeDetailsEnabled || !m.hasListWhatIfBatch() {
+			t.Fatal("Tab did not open tree details with shared batch intact")
+		}
+		m.Update(tea.KeyMsg{Type: tea.KeyTab})
+		if m.focused != focusList || !m.treeList || !m.hasListWhatIfBatch() {
+			t.Fatal("Tab did not return to tree with shared batch intact")
 		}
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(`\`)})
 		m.Update(tea.KeyMsg{Type: tea.KeyTab})

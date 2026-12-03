@@ -93,14 +93,25 @@
 |  | `tab` | Toggle detail |
 |  | `ctrl+j` | Scroll detail down |
 |  | `ctrl+k` | Scroll detail up |
-| **list** | `space` | Expand/collapse node (tree) |
+| **tree** | `alt+enter` | Expand/collapse node (tree) |
+|  | `space` | Expand/collapse node (tree) |
+|  | `alt+h` | Collapse node or go to parent (tree) |
 |  | `left` | Collapse node or go to parent (tree) |
+|  | `alt+l` | Expand node or go to child (tree) |
 |  | `right` | Expand node or go to child (tree) |
+|  | `alt+o` | Expand all nodes (tree) |
 |  | `X` | Expand all nodes (tree) |
 |  | `Z` | Collapse all nodes (tree) |
+|  | `alt+b` | Toggle hierarchy / blocking chains (tree) |
 |  | `m` | Toggle hierarchy / blocking chains (tree) |
+|  | `alt+g` | Go to start (tree) |
+|  | `tab` | Open/focus issue details |
+|  | `\` | Show/hide issue details |
+|  | `esc` | Clear batch / return to flat list |
+|  | `q` | Return to flat list |
 |  | `PgUp` | Page up (tree) |
 |  | `PgDn` | Page down (tree) |
+|  | `alt+p` | Cycle hybrid search preset |
 | **actionable** | `W` | Toggle issue in batch What-If |
 |  | `PgUp` | Page up |
 |  | `PgDn` | Page down |
