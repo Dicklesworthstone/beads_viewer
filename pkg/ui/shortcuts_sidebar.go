@@ -242,7 +242,7 @@ func (s *ShortcutsSidebar) hardcodedSections() []shortcutSection {
 		},
 		{
 			title:    "Views",
-			contexts: []string{"list", "detail", "split"},
+			contexts: []string{"list", "detail", "split", "tree"},
 			items: []shortcutItem{
 				{"a", "Actionable"},
 				{"b", "Board"},
@@ -279,16 +279,21 @@ func (s *ShortcutsSidebar) hardcodedSections() []shortcutSection {
 			contexts: []string{"tree"},
 			items: []shortcutItem{
 				{"j/k", "Move ↓/↑"},
-				{"Enter", "Expand/collapse"},
-				{"h/l", "Parent / Child"},
-				{"o/X/Z", "Expand/Collapse all"},
-				{"b/m", "Hierarchy/Blocking"},
+				{"Space", "Expand/collapse"},
+				{"left/right", "Parent / Child"},
+				{"X/Z", "Expand/Collapse all"},
+				{"m", "Hierarchy/Blocking"},
+				{"/", "Search"},
+				{"o/c/r", "Open/Closed/Ready"},
+				{"l/s", "Labels / Sort"},
 				{"W", "Batch What-If"},
-				{"gg/G", "Top / Bottom"},
-				{"Tab", "Toggle detail"},
+				{"Home/G", "Top / Bottom"},
+				{"\\", "Show/hide details"},
+				{"Enter", "Open details"},
+				{"Tab", "Focus enabled details"},
 				{"y", "Copy ID"},
 				{"V", "Cass sessions"},
-				{"E/Esc", "Exit tree"},
+				{"E", "Flat list"},
 			},
 		},
 		{
@@ -419,7 +424,7 @@ func (s *ShortcutsSidebar) hardcodedSections() []shortcutSection {
 		},
 		{
 			title:    "Filters",
-			contexts: []string{"list", "split"},
+			contexts: []string{"list", "split", "tree"},
 			items: []shortcutItem{
 				{"o", "Open only"},
 				{"c", "Closed only"},
@@ -432,7 +437,7 @@ func (s *ShortcutsSidebar) hardcodedSections() []shortcutSection {
 		},
 		{
 			title:    "Actions",
-			contexts: []string{"list", "detail", "split"},
+			contexts: []string{"list", "detail", "split", "tree"},
 			items: []shortcutItem{
 				{"t/T", "Time-travel"},
 				{"x", "Export .md"},

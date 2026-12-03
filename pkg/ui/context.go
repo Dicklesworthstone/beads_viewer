@@ -142,7 +142,7 @@ func (m Model) CurrentContext() Context {
 	}
 
 	// Hierarchical tree view
-	if m.focused == focusTree {
+	if m.focused == focusTree || (m.treeList && (m.focused == focusList || m.focused == focusDetail)) {
 		return ContextTree
 	}
 

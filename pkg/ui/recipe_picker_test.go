@@ -313,14 +313,30 @@ func TestRecipePresentationCollapsedCrossViewNavigation(t *testing.T) {
 					if issue := m.tree.SelectedIssue(); issue != nil {
 						selectedID = issue.ID
 					}
-					jump = tea.KeyMsg{Type: tea.KeyTab}
+					if !m.treeList || m.focused != focusList {
+						t.Fatalf("E did not enable the main-list tree: tree=%v focused=%v", m.treeList, m.focused)
+					}
+					m.Update(tea.KeyMsg{Type: tea.KeyTab})
+					if m.focused != focusList || m.treeDetailsEnabled || m.isSplitView || m.showDetails {
+						t.Fatal("Tab implicitly enabled tree details")
+					}
 				}
 				if selectedID == "" {
 					t.Fatal("positive control has no selectable source issue")
 				}
 				m.Update(jump)
+				if m.focused != focusDetail {
+					t.Fatalf("view %s Enter did not open ordinary details: focused=%v", view, m.focused)
+				}
 				item, ok := m.list.SelectedItem().(IssueItem)
-				if !ok || item.Issue.ID != selectedID || !strings.Contains(ansi.Strip(m.viewport.View()), item.Issue.Title) {
+				if view == "E" {
+					// Collapsed recipe headers are a flat-list presentation only;
+					// tree details/actions must resolve the selected issue directly.
+					selected, reason := m.selectedIssueForActionWithReason()
+					if selected == nil || selected.ID != selectedID || !strings.Contains(ansi.Strip(m.viewport.View()), selected.Title) {
+						t.Fatalf("tree selected %s, but ordinary details/actions resolved %#v (%s); viewport=%s", selectedID, selected, reason, ansi.Strip(m.viewport.View()))
+					}
+				} else if !ok || item.Issue.ID != selectedID || !strings.Contains(ansi.Strip(m.viewport.View()), item.Issue.Title) {
 					t.Fatalf("view %s selected %s, but detail jump landed on %#v; viewport=%s", view, selectedID, m.list.SelectedItem(), ansi.Strip(m.viewport.View()))
 				}
 			})

@@ -1,6 +1,7 @@
 package ui_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -319,27 +320,49 @@ func TestFocusTransitionInsights(t *testing.T) {
 	}
 }
 
-// TestFocusTransitionTree verifies 'E' toggles tree view
+// TestFocusTransitionTree verifies E changes the list renderer, not its focus.
 func TestFocusTransitionTree(t *testing.T) {
 	issues := []model.Issue{
 		{ID: "1", Title: "Test Issue", Status: model.StatusOpen, Priority: 1, IssueType: model.TypeEpic},
 	}
 	m := ui.NewModel(issues, nil, "")
-
-	// Press 'E' to enter tree view
-	newM, _ := m.Update(keyMsg("E"))
+	t.Cleanup(func() { m.Stop() })
+	newM, _ := m.Update(tea.WindowSizeMsg{Width: 160, Height: 40})
 	m = newM.(*ui.Model)
 
-	if m.FocusState() != "tree" {
-		t.Errorf("After 'E', focus = %q, want 'tree'", m.FocusState())
-	}
+	for range 2 {
+		newM, _ = m.Update(keyMsg("E"))
+		m = newM.(*ui.Model)
 
-	// Press 'E' again to exit tree view
-	newM, _ = m.Update(keyMsg("E"))
-	m = newM.(*ui.Model)
+		if m.FocusState() != "list" {
+			t.Errorf("After E, focus = %q, want 'list'", m.FocusState())
+		}
+		if !strings.Contains(m.View(), "Tree [Hierarchy]") {
+			t.Fatal("E did not enable the tree renderer")
+		}
+		newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+		m = newM.(*ui.Model)
+		if m.FocusState() != "list" {
+			t.Fatalf("Tab enabled hidden tree details: focus=%q", m.FocusState())
+		}
 
-	if m.FocusState() != "list" {
-		t.Errorf("After second 'E', focus = %q, want 'list'", m.FocusState())
+		// Enable the normal details and focus them before returning to flat.
+		newM, _ = m.Update(keyMsg("\\"))
+		m = newM.(*ui.Model)
+		newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+		m = newM.(*ui.Model)
+		if m.FocusState() != "detail" {
+			t.Fatalf("Tab did not focus enabled tree details: focus=%q", m.FocusState())
+		}
+		newM, _ = m.Update(keyMsg("E"))
+		m = newM.(*ui.Model)
+
+		if m.FocusState() != "list" {
+			t.Errorf("After second E, focus = %q, want 'list'", m.FocusState())
+		}
+		if strings.Contains(m.View(), "Tree [Hierarchy]") {
+			t.Fatal("second E did not restore the flat list renderer")
+		}
 	}
 }
 

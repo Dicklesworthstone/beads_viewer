@@ -27,22 +27,24 @@ func layoutFitTestIssues() []model.Issue {
 func TestViewsFitTerminalWithoutSidebar(t *testing.T) {
 	views := []struct {
 		name      string
-		key       string
+		keys      []string
 		wantFocus focus
 		// strict: the view itself must fit (not merely be clipped by the
 		// safety clamp in renderBody).
 		strict bool
 	}{
-		{"list", "", focusList, true},
-		{"board", "b", focusBoard, true},
-		{"graph", "g", focusGraph, false},
-		{"insights", "i", focusInsights, true},
-		{"actionable", "a", focusActionable, false},
-		{"history", "h", focusHistory, false},
-		{"tree", "E", focusTree, true},
-		{"label_dashboard", "[", focusLabelDashboard, false},
-		{"attention", "]", focusAttention, false},
-		{"flow_matrix", "f", focusFlowMatrix, false},
+		{"list", nil, focusList, true},
+		{"board", []string{"b"}, focusBoard, true},
+		{"graph", []string{"g"}, focusGraph, false},
+		{"insights", []string{"i"}, focusInsights, true},
+		{"actionable", []string{"a"}, focusActionable, false},
+		{"history", []string{"h"}, focusHistory, false},
+		{"tree", []string{"E"}, focusList, true},
+		{"tree_blocking", []string{"E", "m"}, focusList, true},
+		{"tree_details", []string{"E", "\\"}, focusList, true},
+		{"label_dashboard", []string{"["}, focusLabelDashboard, false},
+		{"attention", []string{"]"}, focusAttention, false},
+		{"flow_matrix", []string{"f"}, focusFlowMatrix, false},
 	}
 	sizes := []struct{ w, h int }{
 		{220, 60}, {160, 45}, {120, 40}, {100, 30}, {80, 30}, {80, 24}, {60, 20},
@@ -51,11 +53,27 @@ func TestViewsFitTerminalWithoutSidebar(t *testing.T) {
 		for _, v := range views {
 			t.Run(fmt.Sprintf("%s_%dx%d", v.name, sz.w, sz.h), func(t *testing.T) {
 				m := sizedModel(t, layoutFitTestIssues(), sz.w, sz.h)
-				if v.key != "" {
-					m = sendRunes(t, m, v.key)
+				for _, key := range v.keys {
+					m = sendRunes(t, m, key)
 				}
-				if m.focused != v.wantFocus {
-					t.Fatalf("key %q: focused=%v, want %v", v.key, m.focused, v.wantFocus)
+				wantFocus := v.wantFocus
+				if v.name == "tree_details" && sz.w <= SplitViewThreshold {
+					wantFocus = focusDetail
+				}
+				if m.focused != wantFocus {
+					t.Fatalf("keys %v: focused=%v, want %v", v.keys, m.focused, wantFocus)
+				}
+				if strings.HasPrefix(v.name, "tree") {
+					details := v.name == "tree_details"
+					if !m.treeList || m.treeDetailsEnabled != details ||
+						m.isSplitView != (details && sz.w > SplitViewThreshold) ||
+						m.showDetails != (details && sz.w <= SplitViewThreshold) {
+						t.Fatalf("unexpected tree layout: tree=%v enabled=%v split=%v details=%v",
+							m.treeList, m.treeDetailsEnabled, m.isSplitView, m.showDetails)
+					}
+					if v.name == "tree_blocking" && m.tree.Mode() != TreeModeBlocking {
+						t.Fatalf("m did not select blocking-chain rendering: %v", m.tree.Mode())
+					}
 				}
 				if m.sidebarVisible() {
 					t.Fatalf("sidebar should be off by default")
@@ -163,7 +181,7 @@ func TestBoardCardHeightIsFixed(t *testing.T) {
 // The footer must fit the terminal and lose whole hints, not be cut
 // mid-hint, as it was at 100 columns and below.
 func TestFooterDropsWholeHintsWhenNarrow(t *testing.T) {
-	for _, key := range []string{"", "b", "i", "g", "a"} {
+	for _, key := range []string{"", "b", "i", "g", "a", "E"} {
 		for _, w := range []int{60, 80, 90, 100, 120, 160} {
 			t.Run(fmt.Sprintf("key%q_%d", key, w), func(t *testing.T) {
 				m := sizedModel(t, layoutFitTestIssues(), w, 30)

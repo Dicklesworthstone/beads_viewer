@@ -10,11 +10,350 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/beads_viewer/pkg/model"
+	"github.com/charmbracelet/bubbles/list"
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func newTreeTestTheme() Theme {
 	return DefaultTheme(lipgloss.NewRenderer(nil))
+}
+
+func newTreeListTestModel(t *testing.T, width int) *Model {
+	t.Helper()
+	t.Setenv("BV_NO_SAVED_CONFIG", "1")
+	issues := []model.Issue{
+		{ID: "epic", Title: "Parent epic", Status: model.StatusOpen, IssueType: model.TypeEpic, Priority: 0, Description: "epic-description"},
+		{ID: "alpha", Title: "Alpha searchneedle", Status: model.StatusOpen, IssueType: model.TypeTask, Priority: 2, Labels: []string{"api"},
+			Description:  "alpha-description\n\n" + strings.Repeat("Long description paragraph.\n\n", 70),
+			Dependencies: []*model.Dependency{{IssueID: "alpha", DependsOnID: "epic", Type: model.DepParentChild}}},
+		{ID: "beta", Title: "Beta task", Status: model.StatusClosed, IssueType: model.TypeTask, Priority: 1, Labels: []string{"ui"},
+			Description: "beta-description", Dependencies: []*model.Dependency{{IssueID: "beta", DependsOnID: "epic", Type: model.DepParentChild}}},
+	}
+	m := NewModel(issues, nil, "")
+	t.Cleanup(func() { m.Stop() })
+	m.Update(tea.WindowSizeMsg{Width: width, Height: 24})
+	return m
+}
+
+func assertTreeListMembership(t *testing.T, m *Model) {
+	t.Helper()
+	items := m.list.VisibleItems()
+	if m.list.FilterState() == list.Unfiltered && m.recipeGroupingActive() {
+		items = m.recipeListItems
+	}
+	ids := make(map[string]bool)
+	for _, raw := range items {
+		if item, ok := raw.(IssueItem); ok {
+			ids[item.Issue.ID] = true
+		}
+	}
+	if len(m.tree.issueMap) != len(ids) {
+		t.Fatalf("tree has %d issues, list has %d", len(m.tree.issueMap), len(ids))
+	}
+	for id := range ids {
+		if m.tree.issueMap[id] == nil {
+			t.Fatalf("list issue %s is missing from tree", id)
+		}
+	}
+}
+
+func TestTreeListIsMainListAndHidesDetailsOnEveryEntry(t *testing.T) {
+	m := newTreeListTestModel(t, 160)
+	m.selectVisibleListItemByID("alpha")
+	if !m.isSplitView {
+		t.Fatal("positive control should start in the normal split list")
+	}
+	for range 2 {
+		m.Update(keyMsg("E"))
+		if !m.treeList || m.focused != focusList || m.isSplitView || m.showDetails ||
+			m.tree.GetSelectedID() != "alpha" {
+			t.Fatal("E must change the main list renderer, hide details, and preserve selection")
+		}
+		m.Update(keyMsg("tab"))
+		if m.focused != focusList || m.isSplitView || m.showDetails {
+			t.Fatal("Tab must not enable hidden details")
+		}
+		m.Update(keyMsg("\\"))
+		if !m.isSplitView || !strings.Contains(m.viewportContent, "alpha-description") {
+			t.Fatal("backslash must show the selected tree issue in normal split details")
+		}
+		m.Update(keyMsg("tab"))
+		m.Update(keyMsg("j"))
+		if m.focused != focusDetail || m.viewport.YOffset == 0 || m.tree.GetSelectedID() != "alpha" {
+			t.Fatal("details should scroll independently through the normal detail handler")
+		}
+		m.Update(keyMsg("E"))
+		if m.treeList || !m.isSplitView || m.selectedListIssueID(false, "") != "alpha" {
+			t.Fatal("returning to flat list must restore its split layout and selection")
+		}
+	}
+}
+
+func TestTreeListRestoresFlatFullScreenDetails(t *testing.T) {
+	m := newTreeListTestModel(t, 80)
+	m.selectVisibleListItemByID("alpha")
+	m.Update(keyMsg("enter"))
+	if !m.showDetails || m.focused != focusDetail {
+		t.Fatal("positive control must have full-screen flat-list details")
+	}
+	m.Update(keyMsg("E"))
+	if !m.treeList || m.showDetails || m.isSplitView || m.focused != focusList {
+		t.Fatal("entering the tree must hide even previously full-screen details")
+	}
+	m.Update(keyMsg("E"))
+	if m.treeList || !m.showDetails || m.focused != focusDetail ||
+		!strings.Contains(m.viewportContent, "alpha-description") {
+		t.Fatal("returning must restore the flat list's full-screen details and selected issue")
+	}
+}
+
+func TestTreeListSharesFiltersSearchAndSort(t *testing.T) {
+	m := newTreeListTestModel(t, 160)
+	m.Update(keyMsg("E"))
+	for _, filterKey := range []string{"c", "o", "r"} {
+		m.Update(keyMsg(filterKey))
+		if !m.treeList || m.focused != focusList {
+			t.Fatalf("filter %s left tree presentation", filterKey)
+		}
+		assertTreeListMembership(t, m)
+	}
+	m.SetFilter("all")
+	m.Update(keyMsg("s"))
+	assertTreeListMembership(t, m)
+	// Shared sorting orders roots and siblings, not the structural parent link.
+	order := make(map[string]int)
+	for i, raw := range m.list.VisibleItems() {
+		if item, ok := raw.(IssueItem); ok {
+			order[item.Issue.ID] = i
+		}
+	}
+	children := m.tree.issueMap["epic"].Children
+	if len(children) != 2 || order[children[0].Issue.ID] > order[children[1].Issue.ID] {
+		t.Fatal("tree siblings did not follow main list sorting")
+	}
+	m.Update(keyMsg("/"))
+	if m.list.FilterState() != list.Filtering {
+		t.Fatal("the normal list search must remain accessible")
+	}
+	// Complete the real bubbles filter synchronously, as programmatic shared
+	// filters do; tree projection must use its matches, not its own search.
+	m.list.SetFilterText("searchneedle")
+	m.Update(nil)
+	assertTreeListMembership(t, m)
+	if len(m.tree.issueMap) != 1 || m.tree.GetSelectedID() != "alpha" ||
+		m.tree.roots[0].Issue.ID != "alpha" {
+		t.Fatal("a filtered-out parent must not reappear; the matching child becomes a root")
+	}
+	m.Update(keyMsg("E"))
+	if m.list.FilterInput.Value() != "searchneedle" || len(m.list.VisibleItems()) != 1 {
+		t.Fatal("switching presentation lost the shared search query")
+	}
+	m.Update(keyMsg("E"))
+	m.Update(keyMsg("m"))
+	assertTreeListMembership(t, m)
+	if m.tree.Mode() != TreeModeBlocking {
+		t.Fatal("m must select blocking-chain rendering without losing isolated matches")
+	}
+}
+
+func TestTreeListKeepsCommonActionsAndNavigation(t *testing.T) {
+	m := newTreeListTestModel(t, 160)
+	m.Update(keyMsg("E"))
+	m.Update(keyMsg(" "))
+	if m.tree.issueMap["epic"].Expanded {
+		t.Fatal("Space must collapse the selected branch")
+	}
+	m.Update(keyMsg("right"))
+	m.Update(keyMsg("j"))
+	selected := m.tree.GetSelectedID()
+	if selected == "epic" || m.selectedIssueIDForEditor() != selected ||
+		m.selectedIssueForAction().ID != selected {
+		t.Fatal("common issue actions must use the selected tree row")
+	}
+	m.Update(keyMsg("W"))
+	if !m.listWhatIfBatchSet[selected] {
+		t.Fatal("the normal list batch action must remain available")
+	}
+	m.Update(keyMsg("l"))
+	if !m.showLabelPicker {
+		t.Fatal("tree navigation must not shadow the common label-filter command")
+	}
+	m.Update(keyMsg("esc"))
+	if m.focused != focusList || !m.treeList {
+		t.Fatal("closing a picker must return to the same tree presentation")
+	}
+}
+
+func TestTreeListNarrowDetailsAndResize(t *testing.T) {
+	m := newTreeListTestModel(t, 80)
+	m.Update(keyMsg("E"))
+	m.tree.SelectByID("alpha")
+	m.Update(keyMsg("\\"))
+	if m.focused != focusDetail || !m.showDetails {
+		t.Fatal("backslash must show full-screen details on narrow terminals")
+	}
+	m.Update(keyMsg("tab"))
+	if m.focused != focusList || m.showDetails || m.tree.GetSelectedID() != "alpha" {
+		t.Fatal("Tab should return to the same tree")
+	}
+	m.Update(tea.WindowSizeMsg{Width: 160, Height: 24})
+	if !m.isSplitView || !m.treeList || m.tree.GetSelectedID() != "alpha" {
+		t.Fatal("resize must retain enabled details and tree selection")
+	}
+	m.Update(keyMsg("\\"))
+	m.Update(tea.WindowSizeMsg{Width: 180, Height: 30})
+	if m.isSplitView || m.showDetails {
+		t.Fatal("resize must not implicitly re-enable hidden tree details")
+	}
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.Update(keyMsg("enter"))
+	m.Update(keyMsg("esc"))
+	m.Update(tea.WindowSizeMsg{Width: 160, Height: 24})
+	if m.isSplitView || m.showDetails || m.treeDetailsEnabled {
+		t.Fatal("closing full-screen details must not leave a latent enable on resize")
+	}
+	m.Update(keyMsg("\\"))
+	if !m.isSplitView {
+		t.Fatal("the first backslash after closing details should show them")
+	}
+}
+
+func TestTreeListReloadSelectionAndEmptyDetails(t *testing.T) {
+	m := newTreeListTestModel(t, 160)
+	m.Update(keyMsg("E"))
+	m.tree.SelectByID("alpha")
+	m.Update(keyMsg("\\"))
+	changed := cloneIssuesForAsync(m.issues)
+	for i := range changed {
+		if changed[i].ID == "alpha" {
+			changed[i].Description = "fresh-description-marker"
+		}
+	}
+	m.Update(SnapshotReadyMsg{Snapshot: NewSnapshotBuilder(changed).WithSkipSourceDiff(true).Build()})
+	if !m.treeList || m.tree.GetSelectedID() != "alpha" ||
+		!strings.Contains(m.viewportContent, "fresh-description-marker") {
+		t.Fatal("snapshot reload must update the selected tree issue's details")
+	}
+	m.Update(SnapshotReadyMsg{Snapshot: NewSnapshotBuilder(nil).WithSkipSourceDiff(true).Build()})
+	if m.tree.SelectedIssue() != nil || strings.Contains(m.viewportContent, "fresh-description-marker") ||
+		!strings.Contains(m.viewportContent, "No issues selected") {
+		t.Fatal("an empty snapshot must not retain stale details or selection")
+	}
+}
+
+func TestTreeListExplicitJumpAndIsolatedModeSelection(t *testing.T) {
+	t.Setenv("BV_NO_SAVED_CONFIG", "1")
+	m := NewModel([]model.Issue{
+		{ID: "root", Title: "Root", Status: model.StatusOpen, Priority: 0, Description: "root-description"},
+		{ID: "blocked", Title: "searchneedle", Status: model.StatusOpen, Priority: 1,
+			Dependencies: []*model.Dependency{{IssueID: "blocked", DependsOnID: "root", Type: model.DepBlocks}}},
+		{ID: "isolated", Title: "Isolated", Status: model.StatusOpen, Priority: 2},
+	}, nil, "")
+	t.Cleanup(func() { m.Stop() })
+	m.Update(tea.WindowSizeMsg{Width: 160, Height: 24})
+	m.Update(keyMsg("E"))
+	m.list.SetFilterText("searchneedle")
+	m.Update(nil)
+	m.Update(keyMsg("\\"))
+	m.Update(keyMsg("tab"))
+	m.Update(keyMsg("B"))
+	if m.tree.GetSelectedID() != "root" || m.selectedIssueIDForEditor() != "root" ||
+		!strings.Contains(m.viewportContent, "root-description") {
+		t.Fatal("an explicit root-blocker jump must outrank preserving the former filtered tree selection")
+	}
+	m.Update(keyMsg("tab"))
+	m.selectVisibleListItemByID("isolated")
+	m.Update(nil)
+	m.Update(keyMsg("m"))
+	if m.tree.Mode() != TreeModeBlocking || m.tree.GetSelectedID() != "isolated" {
+		t.Fatal("changing relationship mode must retain a still-matching isolated selection")
+	}
+	assertTreeListMembership(t, m)
+}
+
+func TestTreeListTabRefreshesNarrowDetailsAfterNavigation(t *testing.T) {
+	m := newTreeListTestModel(t, 80)
+	m.Update(keyMsg("E"))
+	m.Update(keyMsg("\\"))
+	m.Update(keyMsg("tab"))
+	m.Update(keyMsg("j"))
+	selected := m.tree.GetSelectedID()
+	if selected == "epic" {
+		t.Fatal("positive control must navigate to a different issue")
+	}
+	m.Update(keyMsg("tab"))
+	if !m.showDetails || m.focused != focusDetail ||
+		!strings.Contains(m.viewportContent, selected+"-description") {
+		t.Fatal("Tab must render the current tree selection, not the previously opened details")
+	}
+}
+
+func TestTreeListPreservesEnrichedSearchItem(t *testing.T) {
+	m := newTreeListTestModel(t, 160)
+	m.Update(keyMsg("E"))
+	m.list.SetFilterText("searchneedle")
+	m.Update(nil)
+	items := append([]list.Item(nil), m.list.Items()...)
+	for i, raw := range items {
+		item := raw.(IssueItem)
+		if item.Issue.ID == "alpha" {
+			item.SearchScoreSet = true
+			item.SearchScore, item.SearchTextScore = 0.83, 0.71
+			item.SearchComponents = map[string]float64{"priority": 0.52}
+			items[i] = item
+		}
+	}
+	m.replaceListPresentation(items, "alpha")
+	m.semanticSearchEnabled, m.semanticHybridEnabled = true, true
+	m.syncTreeList()
+	m.updateViewportContent()
+	item := m.selectedIssueListItem().(IssueItem)
+	if !item.SearchScoreSet || item.SearchScore != 0.83 || item.SearchTextScore != 0.71 ||
+		item.SearchComponents["priority"] != 0.52 {
+		t.Fatal("tree selection must preserve the main list's enriched IssueItem")
+	}
+	for _, text := range []string{"Search Scores", "0.830", "0.710", "priority", "0.520"} {
+		if !strings.Contains(ansi.Strip(m.viewportContent), text) {
+			t.Fatalf("tree details lost shared search field %q:\n%s", text, ansi.Strip(m.viewportContent))
+		}
+	}
+}
+
+func TestTreeListResizeUnderHelpPreservesDetailsFocus(t *testing.T) {
+	m := newTreeListTestModel(t, 80)
+	m.Update(keyMsg("E"))
+	m.Update(keyMsg("\\"))
+	selected := m.tree.GetSelectedID()
+	m.Update(keyMsg("?"))
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 32})
+	m.Update(keyMsg("esc"))
+	if !m.treeList || m.focused != focusDetail || !m.showDetails ||
+		m.tree.GetSelectedID() != selected {
+		t.Fatal("resizing below help must restore the underlying tree detail pane")
+	}
+}
+
+func TestTreeListDetailsTogglePreservesScrolledFilteredTree(t *testing.T) {
+	m := newTreeListTestModel(t, 160)
+	extras := cloneIssuesForAsync(m.issues)
+	for i := 0; i < 50; i++ {
+		extras = append(extras, model.Issue{ID: fmt.Sprintf("extra-%02d", i), Title: "Extra matching task", Status: model.StatusOpen})
+	}
+	m.Update(SnapshotReadyMsg{Snapshot: NewSnapshotBuilder(extras).WithSkipSourceDiff(true).Build()})
+	m.list.SetFilterText("Extra")
+	m.Update(nil)
+	m.Update(keyMsg("E"))
+	m.tree.SelectByID("extra-35")
+	offset := m.tree.GetViewportOffset()
+	for range 4 {
+		m.Update(keyMsg("\\"))
+		m.View()
+		if m.tree.GetSelectedID() != "extra-35" || m.tree.GetViewportOffset() != offset {
+			t.Fatal("details toggle must preserve selection and scroll even in a filtered tree")
+		}
+	}
 }
 
 // TestTreeBuildEmpty verifies Build() handles empty issues slice
@@ -1840,7 +2179,7 @@ func TestTreeModeBlockingHierarchyCyclesAndViewport(t *testing.T) {
 
 	// In Hierarchy mode with zero parent-child edges, header hints Blocking Tree mode.
 	hierOut := tree.View()
-	if !strings.Contains(hierOut, "[Hierarchy]") || !strings.Contains(hierOut, "Blocking Tree mode") {
+	if !strings.Contains(hierOut, "[Hierarchy]") || !strings.Contains(hierOut, "m: Blocking Tree") {
 		t.Fatalf("expected Hierarchy header badge and Blocking Tree hint when no parent-child deps exist, got:\n%s", hierOut)
 	}
 

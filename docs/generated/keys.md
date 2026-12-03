@@ -20,7 +20,7 @@
 | **detail** | `g` | Go to top |
 | **list,detail** | `h` | History view |
 |  | `i` | Insights panel |
-|  | `E` | Tree view (parent-child hierarchy) |
+|  | `E` | Toggle flat list / tree presentation |
 |  | `f` | Flow matrix (cross-label dependencies) |
 |  | `P` | Sprint dashboard |
 |  | `[` | Label dashboard |
@@ -93,20 +93,14 @@
 |  | `tab` | Toggle detail |
 |  | `ctrl+j` | Scroll detail down |
 |  | `ctrl+k` | Scroll detail up |
-| **tree** | `enter` | Expand/collapse node |
-|  | `space` | Expand/collapse node |
-|  | `h` | Collapse or jump to parent |
-|  | `l` | Expand or move to child |
-|  | `o` | Expand all nodes |
-|  | `X` | Expand all nodes |
-|  | `Z` | Collapse all nodes |
-|  | `tab` | Toggle detail pane |
-|  | `PgUp` | Page up |
-|  | `PgDn` | Page down |
-|  | `b` | Toggle hierarchy / blocking tree mode |
-|  | `m` | Toggle hierarchy / blocking tree mode |
-|  | `W` | Toggle issue in batch What-If |
-|  | `E` | Exit tree view |
+| **list** | `space` | Expand/collapse node (tree) |
+|  | `left` | Collapse node or go to parent (tree) |
+|  | `right` | Expand node or go to child (tree) |
+|  | `X` | Expand all nodes (tree) |
+|  | `Z` | Collapse all nodes (tree) |
+|  | `m` | Toggle hierarchy / blocking chains (tree) |
+|  | `PgUp` | Page up (tree) |
+|  | `PgDn` | Page down (tree) |
 | **actionable** | `W` | Toggle issue in batch What-If |
 |  | `PgUp` | Page up |
 |  | `PgDn` | Page down |

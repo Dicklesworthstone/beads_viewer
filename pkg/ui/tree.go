@@ -12,6 +12,8 @@ import (
 	"github.com/Dicklesworthstone/beads_viewer/pkg/analysis"
 	"github.com/Dicklesworthstone/beads_viewer/pkg/debug"
 	"github.com/Dicklesworthstone/beads_viewer/pkg/model"
+	"github.com/charmbracelet/bubbles/list"
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -1214,11 +1216,11 @@ func (t *TreeModel) renderHeader() string {
 
 	var header string
 	if t.mode == TreeModeBlocking {
-		header = badgeStyle.Render("Tree [Blocking Chain]") + hintStyle.Render(" — b/m: Hierarchy • W: batch What-If")
+		header = badgeStyle.Render("Tree [Blocking Chain]") + hintStyle.Render(" — m: Hierarchy • \\: details • E: list")
 	} else {
-		hint := " — b/m: Blocking Tree • W: batch What-If"
+		hint := " — m: Blocking Tree • \\: details • E: list"
 		if !t.hasParentChildEdges && len(t.issues) > 0 {
-			hint = " — no parent-child deps (press b/m for Blocking Tree mode • W: batch)"
+			hint = " — no parent-child deps (m: Blocking Tree • \\: details)"
 		}
 		header = badgeStyle.Render("Tree [Hierarchy]") + hintStyle.Render(hint)
 	}
@@ -1321,7 +1323,7 @@ func (t *TreeModel) renderEmptyState() string {
 			titleStyle.Render("Tree View [Blocking Chain]"),
 			"",
 			mutedStyle.Render("No blocking dependencies found in the current issue set."),
-			mutedStyle.Render("Press b or m to switch to Hierarchy mode."),
+			mutedStyle.Render("Press m to switch to Hierarchy mode."),
 			"",
 			mutedStyle.Render("Press E to return to list view."),
 		}
@@ -1333,7 +1335,7 @@ func (t *TreeModel) renderEmptyState() string {
 			"",
 			mutedStyle.Render("To create hierarchy, add parent-child dependencies:"),
 			mutedStyle.Render("  br dep add <child> parent-child:<parent>"),
-			mutedStyle.Render("Press b/m for Blocking Tree mode. Press E to return to list view."),
+			mutedStyle.Render("Press m for Blocking Tree mode. Press E to return to the flat list."),
 		}
 	}
 	if t.width > 0 {
@@ -2113,4 +2115,223 @@ func (t *TreeModel) ensureCursorVisible() {
 // GetViewportOffset returns the current viewport offset (for testing/debugging).
 func (t *TreeModel) GetViewportOffset() int {
 	return t.viewportOffset
+}
+
+// selectedIssueListItem is shared by details, editing, copy and other main-list
+// actions. Tree presentation changes selection geometry, not action routing.
+func (m *Model) selectedIssueListItem() list.Item {
+	f := m.effectiveUnderlyingFocus()
+	if m.treeList && (f == focusList || f == focusDetail) {
+		if issue := m.tree.SelectedIssue(); issue != nil {
+			if item, ok := m.treeListItems[issue.ID]; ok {
+				return item
+			}
+		}
+		return nil
+	}
+	return m.list.SelectedItem()
+}
+
+func (m *Model) toggleTreeList() {
+	if m.treeList && (m.focused == focusList || m.focused == focusDetail) {
+		selectedID := m.tree.GetSelectedID()
+		m.treeList = false
+		m.isSplitView = m.flatListLayout.split && m.width >= SplitViewMinWidth
+		m.showDetails = m.flatListLayout.details
+		m.splitViewUserOverride, m.splitViewUserWant = m.flatListLayout.override, m.flatListLayout.want
+		m.focused = focusList
+		if m.showDetails && !m.isSplitView {
+			m.focused = focusDetail
+		}
+		m.revealRecipeIssue(selectedID)
+		m.selectVisibleListItemByID(selectedID)
+		m.applyContentSizing()
+		return
+	}
+	if !m.treeList {
+		m.flatListLayout.split, m.flatListLayout.details = m.isSplitView, m.showDetails
+		m.flatListLayout.override, m.flatListLayout.want = m.splitViewUserOverride, m.splitViewUserWant
+	}
+	selectedID := m.selectedListIssueID(m.list.FilterState() != list.Unfiltered, m.list.FilterInput.Value())
+	m.exitInsightsView()
+	m.exitGraphView()
+	m.exitBoardView()
+	m.exitActionableView()
+	m.exitHistoryView()
+	m.isSprintView, m.showVelocityComparison = false, false
+	m.treeList, m.treeListDirty = true, true
+	m.treeDetailsEnabled, m.isSplitView, m.showDetails = false, false, false
+	m.focused = focusList
+	m.treeListPendingID = selectedID
+	m.syncTreeList()
+	m.applyContentSizing()
+}
+
+func (m *Model) toggleTreeListDetails() {
+	m.treeDetailsEnabled = !m.treeDetailsEnabled
+	m.isSplitView = m.treeDetailsEnabled && m.width > SplitViewThreshold
+	m.showDetails = m.treeDetailsEnabled && !m.isSplitView
+	m.focused = focusList
+	if m.showDetails {
+		m.focused = focusDetail
+	}
+	offset := m.viewport.YOffset
+	m.applyContentSizing()
+	m.viewport.SetYOffset(offset)
+}
+
+// syncTreeList projects the SAME filtered/search-ranked issue set as the main
+// list. It never writes filtering, query or recipe state back into that source.
+func (m *Model) syncTreeList() {
+	if !m.treeList {
+		return
+	}
+	m.sizeTreeList()
+	dirty := m.treeListDirty || !m.tree.IsBuilt() ||
+		m.treeListDataGeneration != m.listDataGeneration ||
+		m.treeListQueryGeneration != m.listQueryGeneration ||
+		m.treeListFilterState != m.list.FilterState()
+	if dirty {
+		selectedID, offset := m.tree.GetSelectedID(), m.tree.viewportOffset
+		if m.treeListPendingID != "" {
+			selectedID = m.treeListPendingID
+		}
+		if selectedID == "" {
+			if item, ok := m.list.SelectedItem().(IssueItem); ok {
+				selectedID = item.Issue.ID
+			}
+		}
+		items := m.list.VisibleItems()
+		m.treeListIndices = make(map[string]int, len(items))
+		for i, raw := range items {
+			if item, ok := raw.(IssueItem); ok {
+				m.treeListIndices[item.Issue.ID] = i
+			}
+		}
+		if m.list.FilterState() == list.Unfiltered && m.recipeGroupingActive() {
+			items = m.recipeListItems
+		}
+		issues := make([]model.Issue, 0, len(items))
+		order := make(map[string]int, len(items))
+		m.treeListItems = make(map[string]IssueItem, len(items))
+		for _, raw := range items {
+			if item, ok := raw.(IssueItem); ok {
+				m.treeListItems[item.Issue.ID] = item
+				order[item.Issue.ID] = len(issues)
+				issues = append(issues, item.Issue)
+			}
+		}
+		m.tree.SetReadOnly(m.timeTravelMode)
+		m.tree.BuildFromIssues(issues)
+		// Blocking mode still shows isolated matching issues: choosing a
+		// relationship renderer must not silently change filter membership.
+		for i := range issues {
+			if m.tree.issueMap[issues[i].ID] == nil {
+				node := &IssueTreeNode{Issue: &issues[i], Expanded: true}
+				m.tree.roots = append(m.tree.roots, node)
+				m.tree.issueMap[issues[i].ID] = node
+			}
+		}
+		var sortChildren func([]*IssueTreeNode)
+		sortChildren = func(nodes []*IssueTreeNode) {
+			sort.SliceStable(nodes, func(i, j int) bool {
+				return order[nodes[i].Issue.ID] < order[nodes[j].Issue.ID]
+			})
+			for _, node := range nodes {
+				sortChildren(node.Children)
+			}
+		}
+		sortChildren(m.tree.roots)
+		m.tree.rebuildFlatList()
+		m.tree.SelectByID(selectedID)
+		m.tree.viewportOffset = offset
+		m.tree.ensureCursorVisible()
+		m.treeListDirty = false
+		m.treeListDataGeneration, m.treeListQueryGeneration = m.listDataGeneration, m.listQueryGeneration
+		m.treeListFilterState = m.list.FilterState()
+	} else if m.treeListPendingID != "" {
+		m.tree.SelectByID(m.treeListPendingID)
+	}
+	m.treeListPendingID = ""
+	// Reuse main-list batch actions, not the former standalone tree's batch.
+	m.tree.whatIfBatchIDs, m.tree.whatIfBatchSet = m.listWhatIfBatchIDs, m.listWhatIfBatchSet
+	m.tree.whatIfBatchResult = m.listWhatIfBatchResult
+	m.syncTreeListSelection()
+	selectedID := m.tree.GetSelectedID()
+	if dirty || selectedID != m.treeListSelectedID {
+		if selectedID != m.treeListSelectedID {
+			m.viewport.GotoTop()
+		}
+		m.treeListSelectedID = selectedID
+		if m.isSplitView || m.showDetails {
+			m.updateViewportContent()
+		}
+	}
+}
+
+func (m *Model) handleTreeListKeys(msg tea.KeyMsg) {
+	switch msg.String() {
+	case "j", "down":
+		m.tree.MoveDown()
+	case "k", "up":
+		m.tree.MoveUp()
+	case "left":
+		m.tree.CollapseOrJumpToParent()
+	case "right":
+		m.tree.ExpandOrMoveToChild()
+	case " ":
+		m.tree.ToggleExpand()
+	case "home":
+		m.tree.JumpToTop()
+	case "G", "end":
+		m.tree.JumpToBottom()
+	case "ctrl+d", "pgdown":
+		m.tree.PageDown()
+	case "ctrl+u", "pgup":
+		m.tree.PageUp()
+	case "X":
+		m.tree.ExpandAll()
+	case "Z":
+		m.tree.CollapseAll()
+	case "m":
+		m.treeListPendingID = m.tree.GetSelectedID()
+		m.tree.CycleMode()
+		m.treeListDirty = true
+	}
+	m.syncTreeListSelection()
+}
+
+func (m *Model) syncTreeListSelection() {
+	if index, ok := m.treeListIndices[m.tree.GetSelectedID()]; ok {
+		m.list.Select(index)
+	}
+}
+
+func (m *Model) sizeTreeList() {
+	width, height := m.mainContentWidth(), max(m.height-1, 1)
+	if m.isSplitView {
+		width = m.list.Width()
+	}
+	if m.list.FilterState() != list.Unfiltered {
+		height = max(height-1, 1)
+	}
+	m.tree.SetSize(width, height)
+}
+
+func (m *Model) renderTreeList() string {
+	m.sizeTreeList()
+	header := ""
+	if m.list.FilterState() != list.Unfiltered {
+		header = "Filter: " + m.list.FilterInput.Value()
+		if m.list.FilterState() == list.Filtering {
+			header = m.list.FilterInput.View()
+		}
+		header = ansi.Truncate(header, m.tree.width, "…") + "\n"
+	}
+	m.tree.SetWorkspaceMode(m.workspaceMode)
+	m.tree.SetPriorityHints(m.activeScopePriorityHints(), m.showPriorityHints)
+	analyzer, stats, eta := m.activeScopeAnalysis()
+	m.tree.SetTelemetry(analyzer, stats, eta)
+	m.tree.SetRiskByID(m.activeScopeRiskMap())
+	return header + m.tree.View()
 }

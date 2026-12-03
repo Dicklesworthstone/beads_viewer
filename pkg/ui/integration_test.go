@@ -29,6 +29,22 @@ func integrationSpecialKey(k tea.KeyType) tea.KeyMsg {
 	return tea.KeyMsg{Type: k}
 }
 
+// Both primary-list presentations keep list focus. The semantic context
+// distinguishes an actual tree renderer from an E key that did nothing.
+func assertIntegrationListPresentation(t *testing.T, m *ui.Model, tree bool) {
+	t.Helper()
+	if m.FocusState() != "list" {
+		t.Fatalf("expected list focus, got %q", m.FocusState())
+	}
+	if gotTree := m.CurrentContext() == ui.ContextTree; gotTree != tree {
+		t.Fatalf("expected tree presentation=%v, got context %q", tree, m.CurrentContext())
+	}
+	if m.IsBoardView() || m.IsGraphView() || m.IsActionableView() || m.IsHistoryView() {
+		t.Fatalf("secondary view flags leaked into the primary list: board=%v graph=%v actionable=%v history=%v",
+			m.IsBoardView(), m.IsGraphView(), m.IsActionableView(), m.IsHistoryView())
+	}
+}
+
 // createTestIssues creates a set of test issues for integration tests
 func createTestIssues(count int) []model.Issue {
 	issues := make([]model.Issue, count)
@@ -52,31 +68,39 @@ func createTestIssues(count int) []model.Issue {
 // Basic View Switching Tests
 // ═══════════════════════════════════════════════════════════════════════════════
 
-// TestViewTransitionListToTree verifies List → Tree → List transition
+// TestViewTransitionListToTree verifies flat → tree → flat presentation changes.
 func TestViewTransitionListToTree(t *testing.T) {
 	issues := createTestIssues(10)
 	m := ui.NewModel(issues, nil, "")
 	t.Cleanup(func() { m.Stop() })
 
-	// Should start in list view
-	if m.FocusState() != "list" {
-		t.Errorf("Expected initial focus 'list', got %q", m.FocusState())
-	}
-
-	// Press 'E' to toggle tree view
-	newM, _ := m.Update(integrationKeyMsg("E"))
+	newM, _ := m.Update(tea.WindowSizeMsg{Width: 160, Height: 40})
 	m = newM.(*ui.Model)
+	assertIntegrationListPresentation(t, m, false)
 
-	if m.FocusState() != "tree" {
-		t.Errorf("After 'E', expected focus 'tree', got %q", m.FocusState())
-	}
+	for range 2 {
+		newM, _ = m.Update(integrationKeyMsg("E"))
+		m = newM.(*ui.Model)
+		assertIntegrationListPresentation(t, m, true)
 
-	// Press 'E' again to toggle back to list
-	newM, _ = m.Update(integrationKeyMsg("E"))
-	m = newM.(*ui.Model)
+		// Each entry hides details; Tab cannot implicitly enable them.
+		newM, _ = m.Update(integrationSpecialKey(tea.KeyTab))
+		m = newM.(*ui.Model)
+		assertIntegrationListPresentation(t, m, true)
 
-	if m.FocusState() != "list" {
-		t.Errorf("After second 'E', expected focus 'list', got %q", m.FocusState())
+		newM, _ = m.Update(integrationKeyMsg("E"))
+		m = newM.(*ui.Model)
+		assertIntegrationListPresentation(t, m, false)
+
+		// Returning to flat restores the original wide split layout.
+		newM, _ = m.Update(integrationSpecialKey(tea.KeyTab))
+		m = newM.(*ui.Model)
+		if m.FocusState() != "detail" {
+			t.Fatalf("flat split details were not restored: focus=%q", m.FocusState())
+		}
+		newM, _ = m.Update(integrationSpecialKey(tea.KeyTab))
+		m = newM.(*ui.Model)
+		assertIntegrationListPresentation(t, m, false)
 	}
 }
 
@@ -129,7 +153,7 @@ func TestViewTransitionListToGraph(t *testing.T) {
 	}
 }
 
-// TestViewTransitionFullCycle verifies List → Graph → Board → Tree → List cycle
+// TestViewTransitionFullCycle verifies List → Graph → Board → Tree list → Flat list.
 // Note: 'g' in board uses gg-combo (async timeout), so we test graph→board instead.
 func TestViewTransitionFullCycle(t *testing.T) {
 	issues := createTestIssues(10)
@@ -150,20 +174,16 @@ func TestViewTransitionFullCycle(t *testing.T) {
 		t.Error("Should be in board view")
 	}
 
-	// Enter tree view (clears board)
+	// Enable tree presentation in the main list (clears board).
 	newM, _ = m.Update(integrationKeyMsg("E"))
 	m = newM.(*ui.Model)
-	if m.FocusState() != "tree" {
-		t.Errorf("Should be in tree view, got %q", m.FocusState())
-	}
+	assertIntegrationListPresentation(t, m, true)
 
-	// Return to list via 'E' toggle (tree specific exit key)
+	// E restores the flat renderer without leaving the primary list.
 	newM, _ = m.Update(integrationKeyMsg("E"))
 	m = newM.(*ui.Model)
 
-	if m.FocusState() != "list" {
-		t.Errorf("After 'E' from tree, expected 'list', got %q", m.FocusState())
-	}
+	assertIntegrationListPresentation(t, m, false)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -196,16 +216,14 @@ func TestViewTransitionClearsOtherViews(t *testing.T) {
 		t.Error("Should be in board view")
 	}
 
-	// Enter tree view (should clear board)
+	// Enable the tree list renderer (should clear board).
 	newM, _ = m.Update(integrationKeyMsg("E"))
 	m = newM.(*ui.Model)
 
 	if m.IsBoardView() {
 		t.Error("Board view should be cleared when entering tree")
 	}
-	if m.FocusState() != "tree" {
-		t.Error("Should be in tree view")
-	}
+	assertIntegrationListPresentation(t, m, true)
 }
 
 // TestViewTransitionFilterPreserved verifies filter state is preserved across views
@@ -261,21 +279,36 @@ func TestViewTransitionEmptyIssues(t *testing.T) {
 func TestViewTransitionEscBehavior(t *testing.T) {
 	issues := createTestIssues(10)
 
-	// Each view has specific exit behavior
-	// Note: In tree view, 'E' is the toggle key; 'esc' may trigger quit confirm
+	// E switches list renderers; Esc retains the main list's back/quit semantics.
 	t.Run("tree_E_returns_to_list", func(t *testing.T) {
 		m := ui.NewModel(issues, nil, "")
 		t.Cleanup(func() { m.Stop() })
 		newM, _ := m.Update(integrationKeyMsg("E"))
 		m = newM.(*ui.Model)
+		assertIntegrationListPresentation(t, m, true)
 
-		// 'E' from tree should return to list (toggle behavior)
+		// E restores flat presentation without relying on a separate tree focus.
 		newM, _ = m.Update(integrationKeyMsg("E"))
 		m = newM.(*ui.Model)
 
-		if m.FocusState() != "list" {
-			t.Errorf("'E' from tree should return to list, got %q", m.FocusState())
+		assertIntegrationListPresentation(t, m, false)
+	})
+
+	t.Run("tree_esc_uses_main_list_quit_confirmation", func(t *testing.T) {
+		m := ui.NewModel(issues, nil, "")
+		t.Cleanup(func() { m.Stop() })
+		newM, _ := m.Update(integrationKeyMsg("E"))
+		m = newM.(*ui.Model)
+		assertIntegrationListPresentation(t, m, true)
+
+		newM, _ = m.Update(integrationSpecialKey(tea.KeyEsc))
+		m = newM.(*ui.Model)
+		if m.FocusState() != "quit_confirm" {
+			t.Fatalf("unfiltered tree list Esc must open quit confirmation, got %q", m.FocusState())
 		}
+		newM, _ = m.Update(integrationKeyMsg("n"))
+		m = newM.(*ui.Model)
+		assertIntegrationListPresentation(t, m, true)
 	})
 
 	t.Run("board_toggle_exits_board", func(t *testing.T) {
@@ -328,22 +361,18 @@ func TestViewTransitionEscBehavior(t *testing.T) {
 func TestViewToggleExitBehavior(t *testing.T) {
 	issues := createTestIssues(10)
 
-	// Tree view uses 'E' to toggle in/out (q would trigger quit confirm)
+	// E toggles the primary list's renderer, not a standalone view.
 	t.Run("tree_E_toggle", func(t *testing.T) {
 		m := ui.NewModel(issues, nil, "")
 		t.Cleanup(func() { m.Stop() })
-		// Enter tree
+		// Enable tree presentation.
 		newM, _ := m.Update(integrationKeyMsg("E"))
 		m = newM.(*ui.Model)
-		if m.FocusState() != "tree" {
-			t.Errorf("Expected tree, got %q", m.FocusState())
-		}
-		// Exit with E
+		assertIntegrationListPresentation(t, m, true)
+		// Restore flat presentation.
 		newM, _ = m.Update(integrationKeyMsg("E"))
 		m = newM.(*ui.Model)
-		if m.FocusState() != "list" {
-			t.Errorf("'E' should toggle back to list, got %q", m.FocusState())
-		}
+		assertIntegrationListPresentation(t, m, false)
 	})
 
 	// Board view uses 'b' to toggle
@@ -426,14 +455,16 @@ func TestRapidViewSwitchingWithNavigation(t *testing.T) {
 
 	// Mix view switches with navigation
 	actions := []tea.KeyMsg{
-		integrationKeyMsg("E"),            // Enter tree
+		integrationKeyMsg("E"),            // Enable tree presentation
 		integrationKeyMsg("j"),            // Move down
 		integrationKeyMsg("j"),            // Move down
 		integrationKeyMsg("b"),            // Enter board (from tree)
 		integrationKeyMsg("l"),            // Move right in board
-		integrationKeyMsg("g"),            // Enter graph
+		integrationKeyMsg("b"),            // Return to the tree list
+		integrationKeyMsg("g"),            // Enter graph immediately (no board gg timer)
 		integrationKeyMsg("j"),            // Move down in graph
-		integrationSpecialKey(tea.KeyEsc), // Exit to list
+		integrationSpecialKey(tea.KeyEsc), // Return to the tree list
+		integrationKeyMsg("E"),            // Restore flat presentation
 		integrationKeyMsg("j"),            // Move down in list
 	}
 
@@ -454,6 +485,7 @@ func TestRapidViewSwitchingWithNavigation(t *testing.T) {
 	if m.View() == "" {
 		t.Error("View() returned empty output after rapid switching + navigation")
 	}
+	assertIntegrationListPresentation(t, m, false)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -501,7 +533,7 @@ func TestHelpViewTransition(t *testing.T) {
 		expectedFocus string
 	}{
 		{"list", "", "list"},
-		{"tree", "E", "tree"},
+		{"tree", "E", "list"},
 		{"board", "b", "board"},
 		{"graph", "g", "graph"},
 	}
@@ -515,6 +547,9 @@ func TestHelpViewTransition(t *testing.T) {
 			if v.enterKey != "" {
 				newM, _ := m.Update(integrationKeyMsg(v.enterKey))
 				m = newM.(*ui.Model)
+			}
+			if v.name == "tree" {
+				assertIntegrationListPresentation(t, m, true)
 			}
 
 			// Open help with '?'
@@ -531,6 +566,9 @@ func TestHelpViewTransition(t *testing.T) {
 
 			if got := m.FocusState(); got != v.expectedFocus {
 				t.Errorf("Focus after help from %s = %q, want %q", v.name, got, v.expectedFocus)
+			}
+			if v.name == "tree" {
+				assertIntegrationListPresentation(t, m, true)
 			}
 		})
 	}
@@ -561,6 +599,8 @@ func TestAllViewsRenderWithoutPanic(t *testing.T) {
 		t.Run(v.name, func(t *testing.T) {
 			m := ui.NewModel(issues, nil, "")
 			t.Cleanup(func() { m.Stop() })
+			newM, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+			m = newM.(*ui.Model)
 
 			// Enter the view
 			if v.enterKey != "" {
@@ -572,6 +612,9 @@ func TestAllViewsRenderWithoutPanic(t *testing.T) {
 			output := m.View()
 			if output == "" {
 				t.Errorf("View() returned empty for %s view", v.name)
+			}
+			if v.name == "tree" {
+				assertIntegrationListPresentation(t, m, true)
 			}
 		})
 	}
@@ -618,6 +661,9 @@ func TestViewRenderingAtDifferentSizes(t *testing.T) {
 				output := m.View()
 				if output == "" {
 					t.Errorf("View() returned empty for %s at %dx%d", name, size.width, size.height)
+				}
+				if viewKey == "E" {
+					assertIntegrationListPresentation(t, m, true)
 				}
 			})
 		}

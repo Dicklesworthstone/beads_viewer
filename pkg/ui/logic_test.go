@@ -965,13 +965,25 @@ func TestListKeys_DocumentedViewToggles(t *testing.T) {
 			t.Fatalf("second a should return to the list: actionable=%v focused=%v", m.isActionableView, m.focused)
 		}
 	})
-	t.Run("E opens the tree view", func(t *testing.T) {
+	t.Run("E toggles the main list tree presentation", func(t *testing.T) {
 		m := press(t, fresh(t), "E")
-		if m.focused != focusTree {
-			t.Fatalf("E: focused=%v; want tree", m.focused)
+		if !m.treeList || m.focused != focusList || m.isSplitView || m.showDetails || m.treeDetailsEnabled {
+			t.Fatalf("E must show the tree-only main list: tree=%v focused=%v split=%v details=%v enabled=%v",
+				m.treeList, m.focused, m.isSplitView, m.showDetails, m.treeDetailsEnabled)
 		}
-		if m = press(t, m, "E"); m.focused != focusList {
-			t.Fatalf("second E should return to the list, focused=%v", m.focused)
+		if m = press(t, m, "E"); m.treeList || m.focused != focusList {
+			t.Fatalf("second E should return to the flat list, tree=%v focused=%v", m.treeList, m.focused)
+		}
+		m = press(t, m, "E")
+		m = press(t, m, `\`)
+		if !m.treeDetailsEnabled {
+			t.Fatal("backslash did not enable tree details")
+		}
+		m = press(t, m, "E")
+		m = press(t, m, "E")
+		if !m.treeList || m.focused != focusList || m.treeDetailsEnabled || m.isSplitView || m.showDetails {
+			t.Fatalf("re-entering tree must hide previously enabled details: tree=%v focused=%v enabled=%v split=%v details=%v",
+				m.treeList, m.focused, m.treeDetailsEnabled, m.isSplitView, m.showDetails)
 		}
 	})
 	t.Run("' opens the recipe picker", func(t *testing.T) {
@@ -1395,10 +1407,10 @@ func TestSelectedIssueForActionAcrossAllViewsAndTreeCollapseKey(t *testing.T) {
 	}
 	send(tea.KeyMsg{Type: tea.KeyEsc})
 
-	// 8. focusTree ('E'): verify selectedIssueIDForEditor AND 'Z' collapses all without 'O' collapsing
+	// 8. Main-list tree ('E'): editor selection and 'Z' collapse-all.
 	send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
-	if m.focused != focusTree || m.selectedIssueIDForEditor() == "" {
-		t.Fatalf("focusTree failed to resolve selected issue: focused=%v id=%q", m.focused, m.selectedIssueIDForEditor())
+	if !m.treeList || m.focused != focusList || m.selectedIssueIDForEditor() == "" {
+		t.Fatalf("tree list failed to resolve selected issue: tree=%v focused=%v id=%q", m.treeList, m.focused, m.selectedIssueIDForEditor())
 	}
 	send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("X")}) // expand all -> ACT-2 visible
 	expandedTree := ansi.Strip(m.tree.View())
@@ -1519,14 +1531,14 @@ func TestWorkspaceRepoScopePropagatesToAllSecondaryViews(t *testing.T) {
 	send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")}) // move to "web"
 	send(tea.KeyMsg{Type: tea.KeySpace})                     // toggle "web" on
 	send(tea.KeyMsg{Type: tea.KeyEnter})                     // apply!
-	if m.focused != focusTree {
-		t.Fatalf("expected closing repo picker to restore focusTree, got %v", m.focused)
+	if !m.treeList || m.focused != focusList {
+		t.Fatalf("expected closing repo picker to restore tree list, got tree=%v focused=%v", m.treeList, m.focused)
 	}
 	treeWebOut := ansi.Strip(m.tree.View())
 	if !strings.Contains(treeWebOut, "web-1") || strings.Contains(treeWebOut, "api-1") {
 		t.Fatalf("Tree view did not live-sync after 'w' repo change:\n%s", treeWebOut)
 	}
-	send(tea.KeyMsg{Type: tea.KeyEsc}) // back to list
+	send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")}) // back to flat list
 
 	// Switch back to {"api": true} and verify Actionable, Insights, LabelDashboard, Attention, FlowMatrix, Velocity, LabelPicker, Sprint
 	m.activeRepos = map[string]bool{"api": true}
@@ -1923,8 +1935,8 @@ func TestShortcutsSidebarTutorialContextAndForeignHostFooter(t *testing.T) {
 }
 
 func TestRound1AuditRegressions(t *testing.T) {
-	// 1. FileChangedMsg preserves activeRepos in Tree view (both directly in focusTree
-	// and while focusRepoPicker is open over focusTree via 'w').
+	// 1. FileChangedMsg preserves activeRepos in the main-list tree, including
+	// while focusRepoPicker is open over it via 'w'.
 	t.Run("FileChangedMsgPreservesTreeRepoScopeAndUnwrapsRepoPicker", func(t *testing.T) {
 		tmp := t.TempDir()
 		beadsDir := filepath.Join(tmp, ".beads")
@@ -1962,15 +1974,15 @@ func TestRound1AuditRegressions(t *testing.T) {
 
 		// Enter Tree view ('E')
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
-		if m.focused != focusTree {
-			t.Fatalf("expected focusTree after 'E', got %v", m.focused)
+		if !m.treeList || m.focused != focusList {
+			t.Fatalf("expected tree list after 'E', got tree=%v focused=%v", m.treeList, m.focused)
 		}
 		treeBefore := ansi.Strip(m.tree.View())
 		if !strings.Contains(treeBefore, "api-1") || strings.Contains(treeBefore, "web-1") {
 			t.Fatalf("expected initial tree scoped to api-1 only:\n%s", treeBefore)
 		}
 
-		// Reload via FileChangedMsg while directly in focusTree
+		// Reload via FileChangedMsg while directly in the tree list.
 		reloaded := append(copyIssues(initialIssues),
 			model.Issue{ID: "api-2", Title: "API follow-up", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeTask},
 			model.Issue{ID: "web-2", Title: "Web follow-up", Status: model.StatusOpen, Priority: 2, IssueType: model.TypeTask},
@@ -1979,10 +1991,10 @@ func TestRound1AuditRegressions(t *testing.T) {
 		m.Update(FileChangedMsg{})
 		treeAfterDirect := ansi.Strip(m.tree.View())
 		if !strings.Contains(treeAfterDirect, "api-2") || strings.Contains(treeAfterDirect, "web-1") || strings.Contains(treeAfterDirect, "web-2") {
-			t.Fatalf("FileChangedMsg in focusTree leaked filtered-out repo into tree:\n%s", treeAfterDirect)
+			t.Fatalf("FileChangedMsg in tree list leaked filtered-out repo into tree:\n%s", treeAfterDirect)
 		}
 
-		// Open RepoPicker ('w') on top of focusTree and trigger another FileChangedMsg
+		// Open RepoPicker ('w') on top of the tree list and trigger another FileChangedMsg.
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("w")})
 		if m.focused != focusRepoPicker {
 			t.Fatalf("expected focusRepoPicker after 'w', got %v", m.focused)
@@ -3230,7 +3242,7 @@ func TestRound4FocusValidationAndRecipeTimeTravelRegressions(t *testing.T) {
 			{name: "Insights", enterKeys: []string{"i"}, wantFocus: focusInsights},
 			{name: "FlowMatrix", enterKeys: []string{"f"}, wantFocus: focusFlowMatrix},
 			{name: "Attention", enterKeys: []string{"]"}, wantFocus: focusAttention},
-			{name: "Tree", enterKeys: []string{"E"}, wantFocus: focusTree},
+			{name: "Tree", enterKeys: []string{"E"}, wantFocus: focusList},
 			{name: "LabelDashboard", enterKeys: []string{"["}, wantFocus: focusLabelDashboard},
 		}
 
@@ -3246,6 +3258,9 @@ func TestRound4FocusValidationAndRecipeTimeTravelRegressions(t *testing.T) {
 				if m.focused != sv.wantFocus {
 					t.Fatalf("%s: expected focus %v, got %v", sv.name, sv.wantFocus, m.focused)
 				}
+				if sv.name == "Tree" && !m.treeList {
+					t.Fatal("expected tree presentation before opening time-travel prompt")
+				}
 
 				// Press 't' to open Time-Travel prompt, then 'Esc' to cancel: MUST stay in sv.wantFocus!
 				m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
@@ -3257,6 +3272,9 @@ func TestRound4FocusValidationAndRecipeTimeTravelRegressions(t *testing.T) {
 				if m.showTimeTravelPrompt || m.focused != sv.wantFocus {
 					t.Fatalf("%s: Time-Travel Esc cancel yanked focus to %v (want %v)",
 						sv.name, m.focused, sv.wantFocus)
+				}
+				if sv.name == "Tree" && !m.treeList {
+					t.Fatal("time-travel cancel lost tree presentation")
 				}
 			})
 
@@ -3279,6 +3297,9 @@ func TestRound4FocusValidationAndRecipeTimeTravelRegressions(t *testing.T) {
 				if m.showRecipePicker || m.focused != focusList || m.savedViewFocus != focusList {
 					t.Fatalf("%s: non-graph Recipe Enter left show=%v focused=%v savedViewFocus=%v (want focusList)",
 						sv.name, m.showRecipePicker, m.focused, m.savedViewFocus)
+				}
+				if sv.name == "Tree" && !m.treeList {
+					t.Fatal("non-graph recipe lost main-list tree presentation")
 				}
 			})
 		}
@@ -3373,15 +3394,15 @@ func TestWave10BoardSearchEscTreeToggleAndSplitOverride(t *testing.T) {
 		t.Fatalf("expected 3rd Esc to exit Board to focusList, got board=%v focused=%v", m.isBoardView, m.focused)
 	}
 
-	// 3) Tree view 'b'/'m' toggles Hierarchy <-> Blocking Chain while preserving selection.
+	// 3) Tree list 'm' toggles Hierarchy <-> Blocking Chain while preserving selection.
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
-	if m.focused != focusTree || m.tree.Mode() != TreeModeHierarchy {
-		t.Fatalf("expected focusTree in Hierarchy mode, got focused=%v mode=%v", m.focused, m.tree.Mode())
+	if !m.treeList || m.focused != focusList || m.tree.Mode() != TreeModeHierarchy {
+		t.Fatalf("expected tree list in Hierarchy mode, got tree=%v focused=%v mode=%v", m.treeList, m.focused, m.tree.Mode())
 	}
 	m.tree.SelectByID("AUTH-2")
-	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("b")})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("m")})
 	if m.tree.Mode() != TreeModeBlocking {
-		t.Fatalf("expected 'b' in Tree view to switch to TreeModeBlocking, got %v", m.tree.Mode())
+		t.Fatalf("expected 'm' in tree list to switch to TreeModeBlocking, got %v", m.tree.Mode())
 	}
 	if sel := m.tree.SelectedIssue(); sel == nil || sel.ID != "AUTH-2" {
 		t.Fatalf("expected selection AUTH-2 preserved across Tree mode toggle, got %+v", sel)
@@ -4096,17 +4117,17 @@ func TestWave10Round2_ExportAuthorityTreeReloadAndBoardQuit(t *testing.T) {
 		t.Cleanup(m.Stop)
 		m.Update(tea.WindowSizeMsg{Width: 120, Height: 28})
 
-		// Open Tree ('E'), verify built & initial title, then exit to List ('Esc').
+		// Open tree presentation ('E'), verify built & initial title, then toggle flat ('E').
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
-		if m.focused != focusTree || !m.tree.IsBuilt() {
-			t.Fatalf("expected focusTree with built tree, got focused=%v built=%v", m.focused, m.tree.IsBuilt())
+		if !m.treeList || m.focused != focusList || !m.tree.IsBuilt() {
+			t.Fatalf("expected built tree list, got tree=%v focused=%v built=%v", m.treeList, m.focused, m.tree.IsBuilt())
 		}
 		if !strings.Contains(ansi.Strip(m.tree.View()), "OriginalRootTitle") {
 			t.Fatalf("expected OriginalRootTitle in initial tree view:\n%s", ansi.Strip(m.tree.View()))
 		}
-		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-		if m.focused != focusList {
-			t.Fatalf("expected focusList after Esc from Tree, got %v", m.focused)
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
+		if m.treeList || m.focused != focusList {
+			t.Fatalf("expected flat list after second E, got tree=%v focused=%v", m.treeList, m.focused)
 		}
 
 		// Reload via FileChangedMsg while Tree is unfocused (recycles oldPooled).
@@ -4126,8 +4147,8 @@ func TestWave10Round2_ExportAuthorityTreeReloadAndBoardQuit(t *testing.T) {
 			t.Fatalf("expected unfocused built tree refreshed on FileChangedMsg:\n%s", treeAfterSync)
 		}
 
-		// Exit to List again ('Esc') and deliver SnapshotReadyMsg with updated title.
-		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		// Toggle flat again ('E') and deliver SnapshotReadyMsg with updated title.
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
 		snapJSONL := strings.Join([]string{
 			`{"id":"TREE-1","title":"SnapshotRootTitle","status":"open","priority":0,"issue_type":"epic"}`,
 			`{"id":"TREE-2","title":"ChildTask","status":"open","priority":1,"issue_type":"task","dependencies":[{"issue_id":"TREE-2","depends_on_id":"TREE-1","type":"parent-child"}]}`,
@@ -4356,7 +4377,6 @@ func TestWave12TrackBRegressions(t *testing.T) {
 			enter        func(m *Model)
 			expectLocalT bool
 		}{
-			{"focusTree", func(m *Model) { m.Update(keyRune("E")) }, false},
 			{"focusInsights", func(m *Model) { m.Update(keyRune("i")) }, false},
 			{"focusActionable", func(m *Model) { m.Update(keyRune("a")) }, false},
 			{"focusHistory", func(m *Model) { m.Update(keyRune("h")); makeHistoryReportCurrent(m, histReport) }, true},
@@ -4436,21 +4456,65 @@ func TestWave12TrackBRegressions(t *testing.T) {
 			})
 		}
 
-		// Positive control: in focusList, 'o', 's', and 'G' DO mutate filter, sort, and list index.
-		ml := NewModel(copyIssues(issues), nil, "")
-		t.Cleanup(ml.Stop)
-		ml.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
-		ml.Update(keyRune("o"))
-		if ml.currentFilter != "open" {
-			t.Fatalf("focusList positive control: expected 'o' to set currentFilter='open', got %q", ml.currentFilter)
-		}
-		ml.Update(keyRune("s"))
-		if ml.sortMode == SortDefault {
-			t.Fatalf("focusList positive control: expected 's' to cycle sortMode from SortDefault")
-		}
-		ml.Update(keyRune("G"))
-		if ml.list.Index() != len(issues)-1 {
-			t.Fatalf("focusList positive control: expected 'G' to jump to last item %d, got %d", len(issues)-1, ml.list.Index())
+		// Positive controls: both main-list renderers keep shared filter/sort/navigation keys.
+		for _, tree := range []bool{false, true} {
+			ml := NewModel(copyIssues(issues), nil, "")
+			t.Cleanup(ml.Stop)
+			ml.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+			if tree {
+				ml.Update(keyRune("E"))
+			}
+			ml.Update(keyRune("o"))
+			if ml.currentFilter != "open" {
+				t.Fatalf("focusList positive control: expected 'o' to set currentFilter='open', got %q", ml.currentFilter)
+			}
+			ml.Update(keyRune("s"))
+			if ml.sortMode == SortDefault {
+				t.Fatalf("focusList positive control: expected 's' to cycle sortMode from SortDefault")
+			}
+			ml.Update(keyRune("G"))
+			if ml.list.Index() != len(issues)-1 {
+				t.Fatalf("focusList positive control: expected 'G' to jump to last item %d, got %d", len(issues)-1, ml.list.Index())
+			}
+			ml.Update(keyRune("c"))
+			if ml.currentFilter != "closed" || len(ml.list.Items()) != 0 {
+				t.Fatalf("tree=%v: 'c' did not apply the shared empty closed filter", tree)
+			}
+			if tree && (ml.tree.NodeCount() != 0 || ml.tree.SelectedIssue() != nil) {
+				t.Fatal("closed filter left stale tree candidates or selection")
+			}
+			ml.Update(keyRune("r"))
+			if ml.currentFilter != "ready" || len(ml.list.Items()) != 2 {
+				t.Fatalf("tree=%v: 'r' did not apply ready membership: filter=%q items=%v", tree, ml.currentFilter, ml.list.Items())
+			}
+			if tree && (ml.tree.NodeCount() != 2 || ml.tree.issueMap["ISO-2"] != nil) {
+				t.Fatal("ready tree retained the blocked candidate or lost a ready candidate")
+			}
+			ml.Update(keyRune("l"))
+			if !ml.showLabelPicker || ml.focused != focusLabelPicker {
+				t.Fatalf("tree=%v: 'l' did not open the label picker", tree)
+			}
+			ml.Update(tea.KeyMsg{Type: tea.KeyEsc})
+			for _, view := range []struct {
+				key  string
+				want focus
+			}{{"h", focusHistory}, {"b", focusBoard}, {"g", focusGraph}} {
+				ml.Update(keyRune(view.key))
+				if ml.focused != view.want {
+					t.Fatalf("tree=%v: %q did not open view %v, got %v", tree, view.key, view.want, ml.focused)
+				}
+				ml.Update(tea.KeyMsg{Type: tea.KeyEsc})
+			}
+			ml.Update(keyRune("t"))
+			if !ml.showTimeTravelPrompt {
+				t.Fatalf("tree=%v: cross-view 't' did not open time-travel prompt", tree)
+			}
+			ml.Update(tea.KeyMsg{Type: tea.KeyEsc})
+			ml.updateAvailable, ml.updateTag, ml.updateURL = true, "v9.9.9", "https://example.invalid/release"
+			ml.Update(keyRune("U"))
+			if !ml.showUpdateModal {
+				t.Fatalf("tree=%v: cross-view 'U' did not open update modal", tree)
+			}
 		}
 	})
 
@@ -4626,17 +4690,17 @@ func TestWave12TrackBRegressions(t *testing.T) {
 			t.Fatalf("focusGraph 'end': expected selectedIdx %d, got %d", len(issues)-1, m.graphView.selectedIdx)
 		}
 
-		// 2) focusTree: G / home / end
+		// 2) Main-list tree: G / home / end
 		m.Update(keyRune("E"))
 		m.Update(keyRune("X")) // expand all
 		lastTreeIdx := len(m.tree.flatList) - 1
 		m.Update(tea.KeyMsg{Type: tea.KeyEnd})
 		if m.tree.cursor != lastTreeIdx {
-			t.Fatalf("focusTree 'end': expected cursor %d, got %d", lastTreeIdx, m.tree.cursor)
+			t.Fatalf("tree list 'end': expected cursor %d, got %d", lastTreeIdx, m.tree.cursor)
 		}
 		m.Update(tea.KeyMsg{Type: tea.KeyHome})
 		if m.tree.cursor != 0 {
-			t.Fatalf("focusTree 'home': expected cursor 0, got %d", m.tree.cursor)
+			t.Fatalf("tree list 'home': expected cursor 0, got %d", m.tree.cursor)
 		}
 
 		// 3) focusHistory: bead mode, git mode, and file tree focus
@@ -4667,7 +4731,6 @@ func TestWave12TrackBRegressions(t *testing.T) {
 				"3333333333": {"NAV-02"},
 			},
 		}
-		m.Update(tea.KeyMsg{Type: tea.KeyEsc}) // exit focusTree back to focusList before pressing 'h'
 		m.Update(keyRune("h"))
 		makeHistoryReportCurrent(m, report)
 		m.historyView.SetSize(140, 13)
@@ -6534,10 +6597,12 @@ func TestWave14TrackB(t *testing.T) {
 		}
 		m.showHelp = false
 
-		m.focused = focusTree
-		if treeFooter := m.renderFooter(); !strings.Contains(treeFooter, "expand") {
-			t.Fatalf("expected focusTree footer hint, got: %s", treeFooter)
+		m.focused, m.treeList = focusList, true
+		if treeFooter := m.renderFooter(); !strings.Contains(treeFooter, "space/←/→ branches") ||
+			!strings.Contains(treeFooter, "/ search") || !strings.Contains(treeFooter, "o/c/r filter") {
+			t.Fatalf("expected tree list footer hint, got: %s", treeFooter)
 		}
+		m.treeList = false
 		m.focused = focusSprint
 		m.isSprintView = true
 		if sprintFooter := m.renderFooter(); !strings.Contains(sprintFooter, "P/esc") {
@@ -8055,18 +8120,29 @@ func TestWave18ScopedActiveInsightsWorkspaceHistoryFooterSprintHistoryAndDebugVi
 		u, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 36})
 		m = u.(*Model)
 
-		// Help, ShortcutsSidebar, & GetKeyBindingDocs parity for Tree o/X/Z + b/m & Sprint Enter jump.
+		// Help and ShortcutsSidebar parity for tree branch/mode keys and Sprint Enter jump.
 		helpBodyLines, _ := m.buildHelpBodyLines()
 		helpBody := strings.Join(helpBodyLines, "\n")
-		if !strings.Contains(helpBody, "o/X/Z") || !strings.Contains(helpBody, "b/m") {
-			t.Fatalf("? Help missing Tree o/X/Z or b/m:\n%s", helpBody)
+		for _, want := range []string{"Expand all nodes (tree)", "Collapse all nodes (tree)", "blocking chains (tree)", "Expand/collapse node", "Collapse node or go to", "Expand node or go to child"} {
+			if !strings.Contains(helpBody, want) {
+				t.Fatalf("? Help missing tree binding %q:\n%s", want, helpBody)
+			}
 		}
 		sb := NewShortcutsSidebar(m.theme)
-		sb.SetSize(34, 40)
+		// Check the complete help inventory, including the shared main-list
+		// sections. Viewport clipping/scrolling is tested by sidebar layout tests.
+		sb.SetSize(34, 200)
 		sb.SetContext("tree")
 		treeSB := ansi.Strip(sb.View())
-		if !strings.Contains(treeSB, "o/X/Z") || !strings.Contains(treeSB, "b/m") {
-			t.Fatalf("Tree ShortcutsSidebar missing o/X/Z or b/m:\n%s", treeSB)
+		for _, want := range []string{"X", "Z", "m", "space", "left", "right"} {
+			if !strings.Contains(strings.ToLower(treeSB), strings.ToLower(want)) {
+				t.Fatalf("Tree ShortcutsSidebar missing %q:\n%s", want, treeSB)
+			}
+		}
+		for _, obsolete := range []string{"o/X/Z", "b/m", "h/l", "E/Esc", "Enter Expand/collapse", "Tab Toggle detail"} {
+			if strings.Contains(strings.Join(strings.Fields(treeSB), " "), obsolete) {
+				t.Fatalf("Tree ShortcutsSidebar still advertises conflicting binding %q:\n%s", obsolete, treeSB)
+			}
 		}
 		sb.SetContext("sprint")
 		sprintSB := ansi.Strip(sb.View())
@@ -9975,10 +10051,10 @@ func TestWave28_Pass13Fixes_And_W28_TUIParity(t *testing.T) {
 		}
 
 		// W28-3: Tree view renders [1/3] epic completion rollup, [API] repo badge, ⚡+1, ↑, and stays bounded at width 44.
-		m.focused = focusTree
-		m.refreshTreeView()
+		m.focused = focusList
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
 		m.tree.ExpandAll()
-		treeWide := ansi.Strip(m.tree.View())
+		treeWide := ansi.Strip(m.renderTreeList())
 		for _, want := range []string{"[1/3]", "[API]", "⚡+1", "↑"} {
 			if !strings.Contains(treeWide, want) {
 				t.Fatalf("W28-3 regression: Tree view missing %q:\n%s", want, treeWide)
@@ -12948,13 +13024,13 @@ func TestPass31_And_Wave38_TUI(t *testing.T) {
 
 		// Enter Tree view via 'E'.
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
-		if m.focused != focusTree {
-			t.Fatalf("expected focusTree after E, got %v", m.focused)
+		if !m.treeList || m.focused != focusList {
+			t.Fatalf("expected tree list after E, got tree=%v focused=%v", m.treeList, m.focused)
 		}
-		// Switch to Blocking Chain mode via 'b'.
-		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("b")})
+		// Switch to Blocking Chain mode via 'm'; 'b' remains the board shortcut.
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("m")})
 		if m.tree.Mode() != TreeModeBlocking {
-			t.Fatalf("expected TreeModeBlocking after b, got %v", m.tree.Mode())
+			t.Fatalf("expected TreeModeBlocking after m, got %v", m.tree.Mode())
 		}
 
 		selectTreeID := func(target string) {
@@ -12966,13 +13042,13 @@ func TestPass31_And_Wave38_TUI(t *testing.T) {
 
 		selectTreeID("TREE-A")
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("W")})
-		if !m.tree.HasWhatIfBatch() || !m.tree.IsInWhatIfBatch("TREE-A") {
-			t.Fatalf("expected TREE-A in Tree What-If batch")
+		if !m.hasListWhatIfBatch() || !m.listWhatIfBatchSet["TREE-A"] {
+			t.Fatalf("expected TREE-A in shared list What-If batch")
 		}
 
 		selectTreeID("TREE-B")
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("W")})
-		ids := m.tree.WhatIfBatchIDs()
+		ids := m.listWhatIfBatchIDs
 		if len(ids) != 2 || ids[0] != "TREE-A" || ids[1] != "TREE-B" {
 			t.Fatalf("expected sorted batch [TREE-A TREE-B], got %v", ids)
 		}
@@ -12988,31 +13064,32 @@ func TestPass31_And_Wave38_TUI(t *testing.T) {
 			t.Fatalf("Tree View with batch banner exceeded viewport height: got %d lines > %d\n%s", len(lines), m.tree.height, viewStr)
 		}
 
-		// SyncWhatIfBatch via refreshTreeView prunes closed/missing batched IDs.
+		// Shared open filter prunes closed/missing batched IDs and refreshes the tree.
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("o")})
 		closedAt := now
 		m.issues[0].Status = model.StatusClosed
 		m.issues[0].ClosedAt = &closedAt
 		m.issueMap["TREE-A"] = &m.issues[0]
-		m.refreshTreeView()
-		afterPrune := m.tree.WhatIfBatchIDs()
+		m.applyFilter()
+		m.syncListWhatIfBatch()
+		m.syncTreeList()
+		afterPrune := m.listWhatIfBatchIDs
 		if len(afterPrune) != 1 || afterPrune[0] != "TREE-B" {
-			t.Fatalf("expected refreshTreeView to prune closed/removed TREE-A leaving [TREE-B], got %v", afterPrune)
+			t.Fatalf("expected shared filter to prune closed TREE-A leaving [TREE-B], got %v", afterPrune)
 		}
 
-		// First Esc clears the active Tree batch while keeping focus in focusTree.
+		// First Esc clears shared batch, second clears filters; neither leaves tree presentation.
 		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-		if m.tree.HasWhatIfBatch() || m.focused != focusTree {
-			t.Fatalf("first Esc should clear Tree batch and stay in focusTree, got hasBatch=%v focused=%v", m.tree.HasWhatIfBatch(), m.focused)
+		if m.hasListWhatIfBatch() || m.tree.HasWhatIfBatch() || !m.treeList || m.focused != focusList || m.currentFilter != "open" {
+			t.Fatalf("first Esc should clear shared batch only: batch=%v tree=%v focused=%v filter=%q", m.hasListWhatIfBatch(), m.treeList, m.focused, m.currentFilter)
 		}
-		// Second Esc exits Tree view back to focusList.
 		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-		if m.focused != focusList {
-			t.Fatalf("second Esc should exit focusTree to focusList, got %v", m.focused)
+		if !m.treeList || m.focused != focusList || m.hasActiveFilters() {
+			t.Fatalf("second Esc should clear filters in tree list, got tree=%v focused=%v filters=%v", m.treeList, m.focused, m.hasActiveFilters())
 		}
 
 		// P32 A#5 & A#6: Toggling off the last batched ID clears whatIfBatchResult, toggling W on the
-		// bottom visible row keeps cursor in visibleRange(), and exiting via 'q'/'i'/reset clears batch.
-		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
+		// bottom visible row keeps cursor in visibleRange(), and flat/tree toggles share that batch.
 		m.tree.SetSize(100, 3) // 1 header + 2 visible rows; adding batch banner shrinks to 1 visible row
 		m.tree.cursor = 1      // bottom visible row before banner
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("W")})
@@ -13022,17 +13099,21 @@ func TestPass31_And_Wave38_TUI(t *testing.T) {
 		}
 		// Toggling off the same item empties batch AND clears whatIfBatchResult.
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("W")})
-		if m.tree.HasWhatIfBatch() || m.tree.whatIfBatchResult != nil {
+		if m.hasListWhatIfBatch() || m.listWhatIfBatchResult != nil || m.tree.HasWhatIfBatch() || m.tree.whatIfBatchResult != nil {
 			t.Fatalf("P32 A#5 expected empty batch and nil whatIfBatchResult after removing last ID")
 		}
-		// Re-add batch and exit via 'q' -> batch must be cleared (never resurrected on re-enter).
+		// Re-add batch and toggle flat: the same main-list batch must remain available.
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("W")})
-		if !m.tree.HasWhatIfBatch() {
-			t.Fatalf("expected Tree batch active before 'q'")
+		if !m.hasListWhatIfBatch() {
+			t.Fatal("expected shared batch active before toggling flat")
 		}
-		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
-		if m.focused != focusList || m.tree.HasWhatIfBatch() {
-			t.Fatalf("P32 A#6 'q' in focusTree must exit to focusList and clear Tree batch, got focused=%v hasBatch=%v", m.focused, m.tree.HasWhatIfBatch())
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
+		if m.treeList || m.focused != focusList || !m.hasListWhatIfBatch() {
+			t.Fatalf("flat toggle lost shared batch: tree=%v focused=%v batch=%v", m.treeList, m.focused, m.hasListWhatIfBatch())
+		}
+		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		if m.hasListWhatIfBatch() || m.listWhatIfBatchResult != nil {
+			t.Fatal("flat-list Esc did not clear the tree-originated batch")
 		}
 	})
 }
@@ -13130,8 +13211,8 @@ func TestPass33_And_Wave39_TUI(t *testing.T) {
 			m.analysis.WaitForPhase2()
 		}
 
-		// P33-7: ToggleWhatIfBatch & SyncWhatIfBatch must clear stale whatIfBatchResult on non-empty shrink.
-		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
+		// P33-7: standalone TreeModel helpers must still invalidate stale results on shrink.
+		m.tree.BuildFromIssues(issues)
 		m.tree.ToggleWhatIfBatch("T-A")
 		m.tree.ToggleWhatIfBatch("T-B")
 		m.tree.SetWhatIfBatchResult(&analysis.WhatIfBatchResult{SynergyUnblocks: 1})
@@ -13147,25 +13228,32 @@ func TestPass33_And_Wave39_TUI(t *testing.T) {
 			t.Fatalf("P33-7 SyncWhatIfBatch expected changed=true & nil whatIfBatchResult, got changed=%v res=%+v", changed, m.tree.whatIfBatchResult)
 		}
 
-		// P33-6: openSprintView, Tree tab, and setActiveRecipe must clear Tree batch via exitTreeView.
-		m.refreshTreeView()
-		m.tree.ToggleWhatIfBatch("T-A")
+		// Main-list tree uses the shared batch across sprint/details/recipe navigation.
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
+		if !m.tree.SelectByID("T-A") {
+			t.Fatal("expected T-A in main-list tree")
+		}
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("W")})
 		m.openSprintView()
-		if m.tree.HasWhatIfBatch() {
-			t.Fatalf("P33-6 openSprintView failed to clear Tree What-If batch")
+		if !m.hasListWhatIfBatch() || !m.listWhatIfBatchSet["T-A"] {
+			t.Fatal("openSprintView lost shared main-list batch")
 		}
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("P")}) // back to list
-		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")}) // tree
-		m.tree.ToggleWhatIfBatch("T-A")
-		m.handleTreeKeys(tea.KeyMsg{Type: tea.KeyTab})
-		if m.tree.HasWhatIfBatch() {
-			t.Fatalf("P33-6 Tree tab failed to clear Tree What-If batch")
+		if !m.treeList {
+			t.Fatal("returning from sprint lost tree presentation")
 		}
-		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
-		m.tree.ToggleWhatIfBatch("T-A")
+		m.Update(tea.KeyMsg{Type: tea.KeyTab})
+		if m.focused != focusList || m.treeDetailsEnabled || !m.hasListWhatIfBatch() {
+			t.Fatal("disabled-details Tab changed tree focus/details or cleared shared batch")
+		}
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(`\`)})
+		m.Update(tea.KeyMsg{Type: tea.KeyTab})
+		if m.focused != focusDetail || !m.hasListWhatIfBatch() {
+			t.Fatal("enabled-details Tab did not focus ordinary details with shared batch intact")
+		}
 		m.setActiveRecipe(&recipe.Recipe{Name: "graph-view", View: recipe.ViewConfig{ShowGraph: true}})
-		if m.tree.HasWhatIfBatch() {
-			t.Fatalf("P33-6 setActiveRecipe(ShowGraph) failed to clear Tree What-If batch")
+		if m.focused != focusGraph || !m.hasListWhatIfBatch() || !m.listWhatIfBatchSet["T-A"] {
+			t.Fatal("graph recipe failed to open graph with shared main-list batch intact")
 		}
 	})
 
@@ -13687,8 +13775,8 @@ func TestPass35_And_Wave40_TUI(t *testing.T) {
 		checkViewY("board", focusBoard, "'--claim' '--' 'ACT-1'")
 		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
-		checkViewY("tree", focusTree, "'--claim' '--' 'ACT-1'")
-		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		checkViewY("tree", focusList, "'--claim' '--' 'ACT-1'")
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("g")})
 		checkViewY("graph", focusGraph, "'--claim' '--' 'ACT-1'")
 		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
@@ -14040,7 +14128,7 @@ func TestPass37AndWave41_TUIClosures(t *testing.T) {
 		{name: "board", enter: func() { m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("b")}) }, want: focusBoard},
 		{name: "graph", enter: func() { m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("g")}) }, want: focusGraph},
 		{name: "insights", enter: func() { m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("i")}) }, want: focusInsights},
-		{name: "tree", enter: func() { m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")}) }, want: focusTree},
+		{name: "tree", enter: func() { m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")}) }, want: focusList},
 		{name: "actionable", enter: func() { m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")}) }, want: focusActionable},
 		{name: "flow", enter: func() { m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("f")}) }, want: focusFlowMatrix},
 		{name: "sprint", enter: func() { m.openSprintView() }, want: focusSprint},
@@ -14052,6 +14140,9 @@ func TestPass37AndWave41_TUIClosures(t *testing.T) {
 		vc.enter()
 		if m.focused != vc.want {
 			t.Fatalf("W41-5 setup %s expected focus %v, got %v", vc.name, vc.want, m.focused)
+		}
+		if vc.name == "tree" && !m.treeList {
+			t.Fatal("W41-5 expected tree presentation before opening Alerts")
 		}
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("!")})
 		if !m.showAlertsPanel {
@@ -14066,6 +14157,9 @@ func TestPass37AndWave41_TUIClosures(t *testing.T) {
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("!")})
 		if m.showAlertsPanel || m.focused != vc.want {
 			t.Fatalf("W41-5 '!' toggle-closing Alerts from %s expected focus=%v, got open=%v focus=%v", vc.name, vc.want, m.showAlertsPanel, m.focused)
+		}
+		if vc.name == "tree" && !m.treeList {
+			t.Fatal("W41-5 closing Alerts lost tree presentation")
 		}
 	}
 

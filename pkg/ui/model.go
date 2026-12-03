@@ -2770,31 +2770,44 @@ type Model struct {
 	lastForceRefresh       time.Time
 
 	// UI Components
-	list                   list.Model
-	listItemsBuffer        []list.Item
-	listOrderHash          uint64
-	snapshotListGeneration uint64 // Pristine rows installed from the current snapshot.
-	listDataGeneration     uint64
-	listQueryGeneration    uint64
-	listWhatIfBatchIDs     []string
-	listWhatIfBatchSet     map[string]bool
-	listWhatIfBatchResult  *analysis.WhatIfBatchResult
-	pendingFilterTerm      string
-	pendingSelectedID      string
-	viewport               viewport.Model
-	viewportContent        string // Exact bytes last installed; cleared when recreating the viewport.
-	renderer               *MarkdownRenderer
-	board                  BoardModel
-	labelDashboard         LabelDashboardModel
-	velocityComparison     VelocityComparisonModel // bv-125
-	shortcutsSidebar       ShortcutsSidebar        // bv-3qi5
-	graphView              GraphModel
-	tree                   TreeModel // Hierarchical tree view (bv-gllx)
-	insightsPanel          InsightsModel
-	flowMatrix             FlowMatrixModel // Cross-label flow matrix
-	flowDetailID           string          // Read-only endpoint detail inside the flow view.
-	theme                  Theme
-	keyRegistry            *KeyRegistry // Centralized key dispatch (bv-3bsx)
+	list                    list.Model
+	listItemsBuffer         []list.Item
+	listOrderHash           uint64
+	snapshotListGeneration  uint64 // Pristine rows installed from the current snapshot.
+	listDataGeneration      uint64
+	listQueryGeneration     uint64
+	listWhatIfBatchIDs      []string
+	listWhatIfBatchSet      map[string]bool
+	listWhatIfBatchResult   *analysis.WhatIfBatchResult
+	pendingFilterTerm       string
+	pendingSelectedID       string
+	viewport                viewport.Model
+	viewportContent         string // Exact bytes last installed; cleared when recreating the viewport.
+	renderer                *MarkdownRenderer
+	board                   BoardModel
+	labelDashboard          LabelDashboardModel
+	velocityComparison      VelocityComparisonModel // bv-125
+	shortcutsSidebar        ShortcutsSidebar        // bv-3qi5
+	graphView               GraphModel
+	tree                    TreeModel // Hierarchical tree view (bv-gllx)
+	treeList                bool      // Alternate renderer for the main issue list.
+	treeListDirty           bool
+	treeListDataGeneration  uint64
+	treeListQueryGeneration uint64
+	treeListFilterState     list.FilterState
+	treeListSelectedID      string
+	treeListPendingID       string // Explicit jumps outrank preserving the previous tree cursor.
+	treeListIndices         map[string]int
+	treeListItems           map[string]IssueItem
+	treeDetailsEnabled      bool
+	flatListLayout          struct {
+		split, details, override, want bool
+	}
+	insightsPanel InsightsModel
+	flowMatrix    FlowMatrixModel // Cross-label flow matrix
+	flowDetailID  string          // Read-only endpoint detail inside the flow view.
+	theme         Theme
+	keyRegistry   *KeyRegistry // Centralized key dispatch (bv-3bsx)
 
 	// Update State
 	updateAvailable bool
@@ -3515,7 +3528,7 @@ func (m *Model) prepareSnapshotListFilterCmd(snapshot *DataSnapshot, term, selec
 }
 
 func (m *Model) selectedListIssueID(filterActive bool, term string) string {
-	if selected := m.list.SelectedItem(); selected != nil {
+	if selected := m.selectedIssueListItem(); selected != nil {
 		if item, ok := selected.(IssueItem); ok {
 			return item.Issue.ID
 		}
@@ -3534,6 +3547,10 @@ func (m *Model) selectVisibleListItemByID(id string) bool {
 		item, ok := raw.(IssueItem)
 		if ok && item.Issue.ID == id {
 			m.list.Select(i)
+			if m.treeList {
+				m.treeListPendingID = id
+				m.tree.SelectByID(id)
+			}
 			return true
 		}
 	}
@@ -3554,6 +3571,12 @@ func (m *Model) selectListIndex(i int) {
 		i = 0
 	}
 	m.list.Select(i)
+	if m.treeList {
+		if item, ok := m.list.SelectedItem().(IssueItem); ok {
+			m.treeListPendingID = item.Issue.ID
+			m.tree.SelectByID(item.Issue.ID)
+		}
+	}
 }
 
 // selectListIssueByID selects the issue with this ID when another view jumps
@@ -5821,7 +5844,14 @@ func (m *Model) updateEmbeddedTextInput(msg embeddedTextInputMsg) tea.Cmd {
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg.(type) {
+	case snapshotListFilterMsg, list.FilterMatchesMsg, SemanticFilterResultMsg:
+		m.treeListDirty = true
+	}
 	modelOut, cmd := m.updateInternal(msg)
+	if outM, ok := modelOut.(*Model); ok && outM != nil {
+		outM.syncTreeList()
+	}
 	if outM, ok := modelOut.(*Model); ok && outM != nil && !outM.quitting && outM.cassStatus == cass.StatusHealthy {
 		if prefetchCmd := outM.scheduleCassPrefetch(); prefetchCmd != nil {
 			if cmd == nil {
@@ -6745,7 +6775,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if len(msg.result.TopSessions) > 0 {
 				m.historyView.SetSessionsForBead(msg.beadID, msg.result.TopSessions)
 				if m.isSplitView || m.showDetails {
-					if sel, ok := m.list.SelectedItem().(IssueItem); ok && sel.Issue.ID == msg.beadID {
+					if sel, ok := m.selectedIssueListItem().(IssueItem); ok && sel.Issue.ID == msg.beadID {
 						m.updateViewportContent()
 					}
 				}
@@ -6781,7 +6811,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.historyView.SetSessionsForBead(msg.request.beadID, msg.result.TopSessions)
 		if m.isSplitView || m.showDetails {
-			if sel, ok := m.list.SelectedItem().(IssueItem); ok && sel.Issue.ID == msg.request.beadID {
+			if sel, ok := m.selectedIssueListItem().(IssueItem); ok && sel.Issue.ID == msg.request.beadID {
 				m.updateViewportContent()
 			}
 		}
@@ -8998,6 +9028,9 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "q":
 				// q closes current view or quits if at top level
 				if m.showDetails && !m.isSplitView {
+					if m.treeList {
+						m.treeDetailsEnabled = false
+					}
 					m.showDetails = false
 					m.focused = focusList
 					return m, nil
@@ -9073,6 +9106,9 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "esc":
 				// Escape closes modals and goes back
 				if m.showDetails && !m.isSplitView {
+					if m.treeList {
+						m.treeDetailsEnabled = false
+					}
 					m.showDetails = false
 					m.focused = focusList
 					return m, nil
@@ -9258,6 +9294,16 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 
 			case "tab":
+				if m.treeList && m.treeDetailsEnabled && !m.isSplitView &&
+					(m.focused == focusList || m.focused == focusDetail) {
+					m.showDetails = !m.showDetails
+					m.focused = focusList
+					if m.showDetails {
+						m.focused = focusDetail
+						m.updateViewportContent()
+					}
+					return m, nil
+				}
 				if m.isSplitView && !m.isBoardView && (m.focused == focusList || m.focused == focusDetail) {
 					if m.focused == focusList {
 						m.focused = focusDetail
@@ -9847,7 +9893,16 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 
 			case focusList:
-				if group, ok := m.list.SelectedItem().(IssueGroupItem); ok && (keyStr == "enter" || keyStr == " ") {
+				if m.treeList {
+					switch keyStr {
+					case "j", "k", "up", "down", "left", "right", " ",
+						"home", "G", "end", "ctrl+d", "ctrl+u", "pgdown", "pgup",
+						"X", "Z", "m":
+						m.handleTreeListKeys(msg)
+						return m, nil
+					}
+				}
+				if group, ok := m.list.SelectedItem().(IssueGroupItem); !m.treeList && ok && (keyStr == "enter" || keyStr == " ") {
 					m.recipeCollapsed[group.Key] = !group.Collapsed
 					m.setListItems(m.recipeListItems)
 					for i, raw := range m.list.VisibleItems() {
@@ -9881,7 +9936,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// (enabling cross-view switching, e.g. 'g' from board -> graph).
 			// ═══════════════════════════════════════════════════════════════
 			switch msg.String() {
-			case "b", "g", "a", "i", "E", "f", "[", "]":
+			case "b", "g", "a", "i", "f", "[", "]":
 				if !m.isSplitView {
 					m.showDetails = false
 				}
@@ -9966,21 +10021,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 
 			case "E":
-				// Toggle hierarchical tree view (bv-gllx)
-				if m.focused == focusTree {
-					m.exitTreeView()
-					m.focused = focusList
-				} else {
-					m.exitInsightsView()
-					m.exitGraphView()
-					m.exitBoardView()
-					m.exitActionableView()
-					m.exitHistoryView()
-					m.isSprintView = false
-					m.showVelocityComparison = false
-					m.refreshTreeView()
-					m.focused = focusTree
-				}
+				m.toggleTreeList()
 				return m, nil
 
 			case "i":
@@ -10220,7 +10261,11 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 			case "\\", "|":
 				if m.focused == focusList || m.focused == focusDetail {
-					m.ToggleSplitView()
+					if m.treeList {
+						m.toggleTreeListDetails()
+					} else {
+						m.ToggleSplitView()
+					}
 				}
 				return m, nil
 
@@ -10360,6 +10405,10 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if up {
 				switch m.focused {
 				case focusList:
+					if m.treeList {
+						m.tree.MoveUp()
+						break
+					}
 					cur := m.listIndexInBounds()
 					if cur > 0 {
 						cur--
@@ -10420,6 +10469,10 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				switch m.focused {
 				case focusList:
+					if m.treeList {
+						m.tree.MoveDown()
+						break
+					}
 					cur := m.listIndexInBounds()
 					if cur < len(m.list.VisibleItems())-1 {
 						cur++
@@ -10492,6 +10545,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case tea.WindowSizeMsg:
+		treeDetailFocused := m.effectiveUnderlyingFocus() == focusDetail
 		m.width = msg.Width
 		m.height = msg.Height
 		if msg.Width < SplitViewMinWidth {
@@ -10503,6 +10557,10 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		} else {
 			m.isSplitView = msg.Width > SplitViewThreshold
+		}
+		if m.treeList {
+			m.isSplitView = m.treeDetailsEnabled && msg.Width > SplitViewThreshold
+			m.showDetails = m.treeDetailsEnabled && !m.isSplitView && treeDetailFocused
 		}
 		m.syncTutorialSize()
 		if !isModalFocus(m.focused) {
@@ -13282,6 +13340,12 @@ func (m *Model) restoreFocusFromRepoPicker() focus {
 }
 
 func (m *Model) refreshTreeView() {
+	if m.treeList {
+		// The main-list projection is rebuilt once, after the shared reload/
+		// filter pipeline finishes. Never build an unfiltered tree in between.
+		m.treeListDirty = true
+		return
+	}
 	if m.timeTravelMode {
 		m.tree.SetReadOnly(true)
 	}
@@ -13646,6 +13710,16 @@ func (m *Model) handleListKeys(msg tea.KeyMsg) (*Model, tea.Cmd) {
 	var cmd tea.Cmd
 	switch msg.String() {
 	case "enter":
+		if m.treeList {
+			if !m.treeDetailsEnabled {
+				m.toggleTreeListDetails()
+			}
+			m.focused = focusDetail
+			m.showDetails = !m.isSplitView
+			m.viewport.GotoTop()
+			m.updateViewportContent()
+			return m, nil
+		}
 		if !m.isSplitView {
 			m.showDetails = true
 			m.focused = focusDetail
@@ -14469,6 +14543,9 @@ func (m *Model) renderQuitConfirm() string {
 }
 
 func (m *Model) renderListWithHeader() string {
+	if m.treeList {
+		return m.renderTreeList()
+	}
 	t := m.theme
 
 	// Calculate dimensions based on actual list height set in sizing
@@ -14730,6 +14807,11 @@ func (m *Model) renderSplitView() string {
 		Height(panelHeight).
 		MaxHeight(panelHeight).
 		Render(listContent)
+	if m.treeList {
+		listView = listStyle.BorderTop(false).BorderBottom(false).
+			Width(listInnerWidth + 2).Height(panelHeight).MaxHeight(panelHeight).
+			Render(m.renderTreeList())
+	}
 
 	// Detail Panel Width: Inner + 2 (Padding). Border adds another 2.
 	detailView := detailStyle.
@@ -16159,6 +16241,13 @@ func (m *Model) renderFooter() string {
 		keyHints = append(keyHints, keyStyle.Render("j/k")+" nav", keyStyle.Render("space")+" toggle", keyStyle.Render("⏎")+" apply", keyStyle.Render("esc")+" cancel")
 	} else if m.showLabelPicker {
 		keyHints = append(keyHints, "type to filter", keyStyle.Render("↑/↓")+" nav", keyStyle.Render("⏎")+" apply", keyStyle.Render("esc")+" cancel")
+	} else if m.treeList && (m.focused == focusList || m.focused == focusDetail) && m.list.FilterState() != list.Filtering {
+		if m.focused == focusDetail {
+			keyHints = append(keyHints, keyStyle.Render("j/k")+" scroll", keyStyle.Render("tab")+" tree")
+		} else {
+			keyHints = append(keyHints, keyStyle.Render("space/←/→")+" branches", keyStyle.Render("/")+" search", keyStyle.Render("o/c/r")+" filter")
+		}
+		keyHints = append(keyHints, keyStyle.Render("\\")+" details", keyStyle.Render("E")+" list", keyStyle.Render("?")+" help")
 	} else if m.focused == focusInsights {
 		keyHints = append(keyHints, keyStyle.Render("h/l")+" panels", keyStyle.Render("e")+" explain", keyStyle.Render("⏎")+" jump", keyStyle.Render("?")+" help")
 		keyHints = append(keyHints, keyStyle.Render("]")+" attention", keyStyle.Render("f")+" flow")
@@ -17536,7 +17625,11 @@ func (m *Model) applyContentSizing() {
 	m.insightsPanel.SetSize(contentWidth, bodyHeight)
 	m.attentionView.SetSize(contentWidth, bodyHeight)
 	m.flowMatrix.SetSize(contentWidth, bodyHeight)
-	m.tree.SetSize(contentWidth, bodyHeight)
+	if m.treeList {
+		m.sizeTreeList()
+	} else {
+		m.tree.SetSize(contentWidth, bodyHeight)
+	}
 	m.graphView.SetSize(contentWidth, bodyHeight)
 	m.board.SetSize(contentWidth, bodyHeight)
 	m.actionableView.SetSize(contentWidth, m.height-2)
@@ -17671,6 +17764,27 @@ func (m *Model) handleLeftClick(x, y int) *Model {
 		m.showHelp || m.showTutorial {
 		return m
 	}
+	if m.treeList && (m.focused == focusList || m.focused == focusDetail) {
+		if m.isSplitView && x >= m.list.Width()+4 {
+			m.focused = focusDetail
+			return m
+		}
+		if !m.isSplitView && m.showDetails {
+			return m
+		}
+		m.focused = focusList
+		start, end := m.tree.visibleRange()
+		header, _, _ := m.tree.treeViewportLayout()
+		if m.list.FilterState() != list.Unfiltered {
+			header++
+		}
+		if row := start + y - header; y >= header && row < end {
+			m.tree.cursor = row
+			m.tree.ensureCursorVisible()
+			m.syncTreeListSelection()
+		}
+		return m
+	}
 
 	// Full-screen single-panel views: nothing to re-focus (already focused),
 	// and their internal layouts aren't inverted here. No-op, read-only.
@@ -17743,7 +17857,7 @@ func (m *Model) setViewportContent(content string) {
 }
 
 func (m *Model) updateViewportContent() {
-	selectedItem := m.list.SelectedItem()
+	selectedItem := m.selectedIssueListItem()
 	if m.flowDetailID != "" && m.effectiveUnderlyingFocus() == focusFlowMatrix {
 		issue := m.issueMap[m.flowDetailID]
 		if issue == nil {
@@ -21550,7 +21664,7 @@ func (m *Model) selectedIssueForActionWithReason() (*model.Issue, string) {
 		}
 	}
 
-	selectedItem := m.list.SelectedItem()
+	selectedItem := m.selectedIssueListItem()
 	if selectedItem == nil {
 		return nil, "❌ No issue selected"
 	}
@@ -23603,6 +23717,7 @@ func (m *Model) RenderDebugView(viewName string, width, height int) string {
 	m.exitHistoryView()
 	m.exitActionableView()
 	m.exitTreeView()
+	m.treeList = false
 	m.isSprintView = false
 	m.showVelocityComparison = false
 	if width < SplitViewMinWidth {
@@ -23690,10 +23805,8 @@ func (m *Model) RenderDebugView(viewName string, width, height int) string {
 		m.graphView.SetSize(width, bodyHeight)
 		return m.graphView.View(width, bodyHeight)
 	case "tree":
-		m.focused = focusTree
-		m.refreshTreeView()
-		m.tree.SetSize(width, bodyHeight)
-		return m.tree.View()
+		m.toggleTreeList()
+		return m.renderTreeList()
 	case "actionable":
 		m.isActionableView = true
 		m.focused = focusActionable
@@ -23875,7 +23988,7 @@ func (m *Model) focusedIssueForSessions() *model.Issue {
 			}
 		}
 	}
-	selectedItem := m.list.SelectedItem()
+	selectedItem := m.selectedIssueListItem()
 	if selectedItem == nil {
 		return nil
 	}
