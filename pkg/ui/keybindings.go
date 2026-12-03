@@ -226,9 +226,9 @@ func GetKeyBindingDocs() []KeyBindingDoc {
 		{"k", "Move up", "Navigation", "all"},
 		{"G", "Go to end", "Navigation", "list,detail,board,graph,insights,tree,actionable,history,flow,attention,label,velocity"},
 		{"home", "Go to start", "Navigation", "list,detail,board,graph,insights,tree,actionable,history,flow,attention,label,velocity"},
-		// gg is a 200 ms combo; only the board and tree implement it. In the
-		// list a single g opens the graph view.
-		{"gg", "Go to start", "Navigation", "board,tree"},
+		// gg is a 200 ms combo only in the board. In the main list (flat or
+		// tree), a single g opens the graph view.
+		{"gg", "Go to start", "Navigation", "board"},
 		{"ctrl+d", "Page down", "Navigation", "list,detail,board,graph,insights,tree,actionable,history,flow,attention,label,velocity,sprint"},
 		{"ctrl+u", "Page up", "Navigation", "list,detail,board,graph,insights,tree,actionable,history,flow,attention,label,velocity,sprint"},
 		{"enter", "Open details", "Navigation", "list,detail,board,graph,insights,actionable,history"},

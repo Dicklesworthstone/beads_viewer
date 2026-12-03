@@ -4295,7 +4295,7 @@ bv has a comprehensive built-in help system:
 |  | `k` | Move up |
 | **list,detail,board,graph,insights,tree,actionable,history,flow,attention,label,velocity** | `G` | Go to end |
 |  | `home` | Go to start |
-| **board,tree** | `gg` | Go to start |
+| **board** | `gg` | Go to start |
 | **list,detail,board,graph,insights,tree,actionable,history,flow,attention,label,velocity,sprint** | `ctrl+d` | Page down |
 |  | `ctrl+u` | Page up |
 | **list,detail,board,graph,insights,actionable,history** | `enter` | Open details |

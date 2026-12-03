@@ -185,6 +185,73 @@ func TestTreeListCrossViewDetailsPolicy(t *testing.T) {
 	}
 }
 
+func TestTreeListFilteringPreservesHiddenBranchState(t *testing.T) {
+	for _, mode := range []TreeViewMode{TreeModeHierarchy, TreeModeBlocking} {
+		for _, action := range []string{" ", "left", "Z", "X"} {
+			t.Run(fmt.Sprintf("mode=%d/action=%q", mode, action), func(t *testing.T) {
+				t.Setenv("BV_NO_SAVED_CONFIG", "1")
+				depType := model.DepParentChild
+				if mode == TreeModeBlocking {
+					depType = model.DepBlocks
+				}
+				issues := []model.Issue{
+					{ID: "a", Title: "branch-a", Status: model.StatusOpen},
+					{ID: "a-child", Title: "branch-a child", Status: model.StatusOpen,
+						Dependencies: []*model.Dependency{{IssueID: "a-child", DependsOnID: "a", Type: depType}}},
+					{ID: "b", Title: "branch-b", Status: model.StatusOpen},
+					{ID: "b-child", Title: "branch-b child", Status: model.StatusOpen,
+						Dependencies: []*model.Dependency{{IssueID: "b-child", DependsOnID: "b", Type: depType}}},
+				}
+				m := NewModel(issues, nil, "")
+				t.Cleanup(func() { m.Stop() })
+				m.tree.SetBeadsDir(t.TempDir())
+				t.Setenv("BV_NO_SAVED_CONFIG", "")
+				m.Update(tea.WindowSizeMsg{Width: 160, Height: 24})
+				m.Update(keyMsg("E"))
+				if mode == TreeModeBlocking {
+					m.Update(keyMsg("m"))
+				}
+				m.selectVisibleListItemByID("a")
+				m.Update(nil)
+				m.Update(keyMsg(" "))
+				if m.tree.issueMap["a"].Expanded {
+					t.Fatal("positive control must collapse branch a")
+				}
+				m.list.SetFilterText("branch-b")
+				m.Update(nil)
+				if m.tree.issueMap["a"] != nil {
+					t.Fatal("positive control: branch a must be absent during filtering")
+				}
+				m.selectVisibleListItemByID("b")
+				m.Update(nil)
+				if action == "X" {
+					// Return b to its default after an explicit collapse; the old
+					// override must be removed without erasing hidden a's override.
+					m.Update(keyMsg("Z"))
+				}
+				m.Update(keyMsg(action))
+				wantBExpanded := action == "X"
+				if mode == TreeModeHierarchy {
+					if _, err := os.ReadFile(TreeStatePath(m.tree.beadsDir)); err != nil {
+						t.Fatalf("positive control: hierarchy state must be persisted: %v", err)
+					}
+					reloaded := NewTreeModel(newTreeTestTheme())
+					reloaded.SetBeadsDir(m.tree.beadsDir)
+					reloaded.Build(issues)
+					if reloaded.issueMap["a"].Expanded || reloaded.issueMap["b"].Expanded != wantBExpanded {
+						t.Fatal("persisted state must retain hidden branches and update visible branches")
+					}
+				}
+				m.list.ResetFilter()
+				m.Update(nil)
+				if m.tree.issueMap["a"].Expanded || m.tree.issueMap["b"].Expanded != wantBExpanded {
+					t.Fatal("clearing search must retain both hidden and visible branch state")
+				}
+			})
+		}
+	}
+}
+
 func TestTreeListSharesFiltersSearchAndSort(t *testing.T) {
 	m := newTreeListTestModel(t, 160)
 	m.Update(keyMsg("E"))

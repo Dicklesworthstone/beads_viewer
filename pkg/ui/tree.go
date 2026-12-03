@@ -119,12 +119,28 @@ func (t *TreeModel) collectExpandOverrides() map[string]bool {
 
 // captureActiveExpandState stores the active mode's explicit expand/collapse
 // overrides into its dedicated per-mode map so Hierarchy and Blocking modes
-// never clobber one another.
+// never clobber one another. Only replace entries for currently projected nodes:
+// absent nodes may be temporarily hidden by a filter, not removed from the source.
 func (t *TreeModel) captureActiveExpandState() {
+	overrides := t.hierarchyExpanded
 	if t.mode == TreeModeBlocking {
-		t.blockingExpanded = t.collectExpandOverrides()
+		overrides = t.blockingExpanded
+	}
+	if overrides == nil {
+		overrides = make(map[string]bool)
+	}
+	for id, node := range t.issueMap {
+		if node != nil && !node.SharedRef {
+			delete(overrides, id)
+		}
+	}
+	for id, expanded := range t.collectExpandOverrides() {
+		overrides[id] = expanded
+	}
+	if t.mode == TreeModeBlocking {
+		t.blockingExpanded = overrides
 	} else {
-		t.hierarchyExpanded = t.collectExpandOverrides()
+		t.hierarchyExpanded = overrides
 	}
 }
 
@@ -154,7 +170,7 @@ func (t *TreeModel) saveState() {
 	if t.mode != TreeModeHierarchy {
 		return
 	}
-	t.hierarchyExpanded = t.collectExpandOverrides()
+	t.captureActiveExpandState()
 	if t.persistenceDisabled() {
 		return
 	}
