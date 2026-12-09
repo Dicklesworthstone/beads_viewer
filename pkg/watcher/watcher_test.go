@@ -583,6 +583,96 @@ func TestWatcher_FsnotifyCreateRefreshesRemovedState(t *testing.T) {
 	}
 }
 
+func TestWatcher_FsnotifyChmodOnlyRequiresStatChange(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "beads.db")
+	if err := os.WriteFile(path, []byte("initial database"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Force the real backend to sleep so manually injected macOS-style events
+	// are the only notifications under test, independent of the test OS.
+	w, err := NewWatcher(path,
+		WithForcePoll(true),
+		WithPollInterval(time.Hour),
+		WithDebounceDuration(20*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+	runGeneration := w.runGeneration
+
+	requireQuiet := func(why string) {
+		t.Helper()
+		if w.debouncer.hasPending() {
+			t.Fatalf("%s scheduled a reload", why)
+		}
+		select {
+		case <-w.Changed():
+			t.Fatalf("%s emitted a reload", why)
+		default:
+		}
+	}
+
+	// SQLite reads generate NOTE_ATTRIB/CHMOD on macOS even though the
+	// database's inode, modification time, and size did not move.
+	for i := 0; i < 32; i++ {
+		w.handleFsnotifyFileEvent(runGeneration, fsnotify.Chmod)
+	}
+	requireQuiet("unchanged CHMOD burst")
+
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w.handleFsnotifyFileEvent(runGeneration, fsnotify.Chmod)
+	requireQuiet("permission-only CHMOD")
+
+	// kqueue reports truncation as CHMOD too; size changes must still notify.
+	if err := os.Truncate(path, 3); err != nil {
+		t.Fatal(err)
+	}
+	w.handleFsnotifyFileEvent(runGeneration, fsnotify.Chmod)
+	select {
+	case <-w.Changed():
+	case <-time.After(time.Second):
+		t.Fatal("CHMOD-only truncation did not trigger a reload")
+	}
+
+	// The debouncer's callback may still be returning after it publishes to
+	// Changed; allow it to finish before asserting that later events are quiet.
+	deadline := time.Now().Add(time.Second)
+	for w.debouncer.hasPending() {
+		if time.Now().After(deadline) {
+			t.Fatal("truncation reload callback did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	for i := 0; i < 32; i++ {
+		w.handleFsnotifyFileEvent(runGeneration, fsnotify.Chmod)
+	}
+	requireQuiet("unchanged CHMOD after truncation")
+
+	// A Write/Create/Rename is meaningful even if the stat sample appears
+	// unchanged (e.g. same-size writes within the filesystem timestamp tick).
+	for _, op := range []fsnotify.Op{
+		fsnotify.Write,
+		fsnotify.Create,
+		fsnotify.Rename,
+		fsnotify.Write | fsnotify.Chmod,
+	} {
+		w.handleFsnotifyFileEvent(runGeneration, op)
+		select {
+		case <-w.Changed():
+		case <-time.After(time.Second):
+			t.Fatalf("%s event with unchanged stat did not trigger a reload", op)
+		}
+	}
+}
+
 func TestWatcher_FsnotifyRunUsesCapturedChannels(t *testing.T) {
 	tmpFile := filepath.Join(t.TempDir(), "test.jsonl")
 	if err := os.WriteFile(tmpFile, []byte("initial"), 0o644); err != nil {

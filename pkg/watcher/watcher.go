@@ -808,8 +808,15 @@ func (w *Watcher) handleFsnotifyFileEvent(runGeneration uint64, op fsnotify.Op) 
 		return
 	}
 
-	_, withheld, active := w.observePathSample(runGeneration, info, endsWithNewline, false)
+	changed, withheld, active := w.observePathSample(runGeneration, info, endsWithNewline, false)
 	if !active || withheld {
+		return
+	}
+	// SQLite reads can emit CHMOD-only (kqueue NOTE_ATTRIB) events without
+	// changing the database. Only report those when the stat fingerprint moved,
+	// as with os.Truncate. Keep Write/Create/Rename notifications even when a
+	// same-size rewrite falls within one filesystem mtime tick.
+	if op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) == 0 && !changed {
 		return
 	}
 	w.scheduleChange(runGeneration)
