@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/beads_viewer/pkg/model"
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func newTreeTestTheme() Theme {
@@ -2217,5 +2219,317 @@ func TestTreeModeBlockingBFSMinimumDepthSharedRefJumpAndCollapsedSelect(t *testi
 	}
 	if !tree.issueMap["P2"].Expanded || !tree.issueMap["A"].Expanded || !tree.issueMap["B"].Expanded {
 		t.Fatal("expected SelectByID(C) to expand collapsed ancestors P2, A, and B")
+	}
+}
+
+func TestTreeDetailPaneToggleCursorScrollAndResponsiveLayout(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	longDesc := strings.Builder{}
+	for i := 1; i <= 40; i++ {
+		fmt.Fprintf(&longDesc, "Detail paragraph line %02d for root epic verification.\n\n", i)
+	}
+	issues := []model.Issue{
+		{
+			ID:          "EPIC-1",
+			Title:       "Root Epic Alpha",
+			Description: longDesc.String(),
+			Status:      model.StatusOpen,
+			Priority:    1,
+			IssueType:   model.TypeEpic,
+			Assignee:    "alice",
+			Labels:      []string{"backend", "core"},
+			CreatedAt:   now.Add(-48 * time.Hour),
+			UpdatedAt:   now.Add(-2 * time.Hour),
+		},
+		{
+			ID:          "TASK-2",
+			Title:       "Child Task Beta",
+			Description: "Child task specific body text.",
+			Status:      model.StatusInProgress,
+			Priority:    2,
+			IssueType:   model.TypeTask,
+			Assignee:    "bob",
+			Labels:      []string{"ui"},
+			CreatedAt:   now.Add(-24 * time.Hour),
+			UpdatedAt:   now.Add(-1 * time.Hour),
+			Dependencies: []*model.Dependency{
+				{IssueID: "TASK-2", DependsOnID: "EPIC-1", Type: model.DepParentChild},
+			},
+		},
+	}
+
+	tree := NewTreeModel(newTreeTestTheme())
+	tree.SetReferenceTime(now)
+	tree.SetSize(120, 30)
+	tree.Build(issues)
+
+	// Default is hidden (preserves classic full-width tree rendering).
+	if tree.IsDetailShown() {
+		t.Fatal("expected tree details pane hidden by default")
+	}
+	defaultView := ansi.Strip(tree.View())
+	if strings.Contains(defaultView, "DETAILS") || strings.Contains(defaultView, "Detail paragraph line 01") {
+		t.Fatalf("default tree view should not render details pane:\n%s", defaultView)
+	}
+
+	// Toggle on at wide size -> side-by-side split showing EPIC-1 details.
+	tree.ToggleDetail()
+	if !tree.IsDetailShown() {
+		t.Fatal("expected tree details pane shown after ToggleDetail")
+	}
+	mode, _, _, _, _ := tree.detailLayout()
+	if mode != treeDetailSideBySide {
+		t.Fatalf("expected side-by-side detail layout at 120x30, got %v", mode)
+	}
+	wideOut := tree.View()
+	widePlain := ansi.Strip(wideOut)
+	if !strings.Contains(widePlain, "DETAILS") || !strings.Contains(widePlain, "Detail paragraph line 01") || !strings.Contains(widePlain, "EPIC-1") {
+		t.Fatalf("expected wide tree view to show EPIC-1 details:\n%s", widePlain)
+	}
+	if !strings.Contains(widePlain, "Subtree:") || !strings.Contains(widePlain, "@alice") {
+		t.Fatalf("expected subtree rollup and assignee in tree details:\n%s", widePlain)
+	}
+	if gotH := len(strings.Split(wideOut, "\n")); gotH > 30 {
+		t.Fatalf("wide split height %d exceeded 30", gotH)
+	}
+	for i, ln := range strings.Split(wideOut, "\n") {
+		if w := ansi.StringWidth(ln); w > 120 {
+			t.Fatalf("wide split line %d width %d exceeded 120: %q", i, w, ansi.Strip(ln))
+		}
+	}
+
+	// Scroll details down and verify offset advances, then scroll back up.
+	tree.DetailScrollDown(6)
+	if tree.DetailYOffset() <= 0 {
+		t.Fatalf("expected DetailScrollDown to advance YOffset, got %d", tree.DetailYOffset())
+	}
+	scrolledY := tree.DetailYOffset()
+	tree.DetailScrollUp(3)
+	if tree.DetailYOffset() >= scrolledY {
+		t.Fatalf("expected DetailScrollUp to decrease YOffset from %d, got %d", scrolledY, tree.DetailYOffset())
+	}
+
+	// Moving cursor to child updates displayed details and resets detail scroll to top.
+	tree.MoveDown()
+	if gotID := tree.GetSelectedID(); gotID != "TASK-2" {
+		t.Fatalf("expected cursor on TASK-2, got %q", gotID)
+	}
+	childPlain := ansi.Strip(tree.View())
+	if !strings.Contains(childPlain, "Child task specific body text.") || !strings.Contains(childPlain, "Parent:") {
+		t.Fatalf("expected details pane to update to TASK-2 with parent context:\n%s", childPlain)
+	}
+	if strings.Contains(childPlain, "Detail paragraph line 01") {
+		t.Fatalf("stale EPIC-1 description remained after moving to TASK-2:\n%s", childPlain)
+	}
+	if tree.DetailYOffset() != 0 {
+		t.Fatalf("expected detail scroll reset to 0 on selection change, got %d", tree.DetailYOffset())
+	}
+
+	// Reload with updated description must invalidate detail cache (no stale content).
+	updatedIssues := append([]model.Issue(nil), issues...)
+	updatedIssues[1].Description = "Reloaded child description after refresh."
+	tree.BuildFromIssues(updatedIssues)
+	reloadedPlain := ansi.Strip(tree.View())
+	if !strings.Contains(reloadedPlain, "Reloaded child description after refresh.") || strings.Contains(reloadedPlain, "Child task specific body text.") {
+		t.Fatalf("expected BuildFromIssues to refresh details content:\n%s", reloadedPlain)
+	}
+
+	// Responsive fallback checks across wide, stacked narrow, and ultra-narrow/short sizes.
+	sizeCases := []struct {
+		name     string
+		w, h     int
+		wantMode treeDetailLayoutMode
+	}{
+		{"ultra_wide", 220, 60, treeDetailSideBySide},
+		{"min_wide", 100, 30, treeDetailSideBySide},
+		{"narrow_stacked_80x24", 80, 24, treeDetailStacked},
+		{"narrow_stacked_60x20", 60, 20, treeDetailStacked},
+		{"too_narrow_35x20", 35, 20, treeDetailHidden},
+		{"too_short_80x12", 80, 12, treeDetailHidden},
+	}
+	for _, tc := range sizeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tree.SetSize(tc.w, tc.h)
+			gotMode, _, _, _, _ := tree.detailLayout()
+			if gotMode != tc.wantMode {
+				t.Fatalf("size %dx%d: detailLayout mode=%v, want %v", tc.w, tc.h, gotMode, tc.wantMode)
+			}
+			out := tree.View()
+			lines := strings.Split(out, "\n")
+			if len(lines) > tc.h {
+				t.Fatalf("size %dx%d: rendered %d lines, want <= %d", tc.w, tc.h, len(lines), tc.h)
+			}
+			for i, ln := range lines {
+				if w := ansi.StringWidth(ln); w > tc.w {
+					t.Fatalf("size %dx%d: line %d width %d > %d: %q", tc.w, tc.h, i, w, tc.w, ansi.Strip(ln))
+				}
+			}
+			plain := ansi.Strip(out)
+			if tc.wantMode == treeDetailHidden {
+				if strings.Contains(plain, "DETAILS") {
+					t.Fatalf("size %dx%d: auto-hidden narrow view should not render DETAILS box:\n%s", tc.w, tc.h, plain)
+				}
+			} else {
+				if !strings.Contains(plain, "DETAILS") || !strings.Contains(plain, "TASK-2") || !strings.Contains(plain, "Child Task Beta") {
+					t.Fatalf("size %dx%d: expected DETAILS box with current issue header:\n%s", tc.w, tc.h, plain)
+				}
+				if tc.wantMode == treeDetailSideBySide && !strings.Contains(plain, "Reloaded child description") {
+					t.Fatalf("size %dx%d: expected side-by-side DETAILS box to show description:\n%s", tc.w, tc.h, plain)
+				}
+				if tc.wantMode == treeDetailStacked {
+					tree.DetailScrollDown(10)
+					scrolledPlain := ansi.Strip(tree.View())
+					if !strings.Contains(scrolledPlain, "Reloaded child description") {
+						t.Fatalf("size %dx%d: expected scrolling stacked DETAILS box to reveal description:\n%s", tc.w, tc.h, scrolledPlain)
+					}
+					tree.DetailScrollUp(10)
+				}
+			}
+		})
+	}
+
+	// Toggle off restores full-width tree without details.
+	tree.SetSize(120, 30)
+	tree.ToggleDetail()
+	if tree.IsDetailShown() {
+		t.Fatal("expected second ToggleDetail to hide details pane")
+	}
+	if strings.Contains(ansi.Strip(tree.View()), "DETAILS") {
+		t.Fatal("DETAILS box still rendered after hiding")
+	}
+}
+
+func TestModelTreeDetailPaneKeysAndDecoupledListState(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	longDesc := strings.Repeat("Long tree issue description line for ctrl+j/k scrolling.\n\n", 25)
+	issues := []model.Issue{
+		{
+			ID:          "T-ROOT",
+			Title:       "Tree Root Issue",
+			Description: longDesc,
+			Status:      model.StatusOpen,
+			Priority:    1,
+			IssueType:   model.TypeEpic,
+			CreatedAt:   now.Add(-48 * time.Hour),
+			UpdatedAt:   now.Add(-2 * time.Hour),
+		},
+		{
+			ID:          "T-CHILD",
+			Title:       "Tree Child Issue",
+			Description: "Unique child detail content marker.",
+			Status:      model.StatusOpen,
+			Priority:    2,
+			IssueType:   model.TypeTask,
+			CreatedAt:   now.Add(-24 * time.Hour),
+			UpdatedAt:   now.Add(-1 * time.Hour),
+			Dependencies: []*model.Dependency{
+				{IssueID: "T-CHILD", DependsOnID: "T-ROOT", Type: model.DepParentChild},
+			},
+		},
+	}
+
+	m := NewModel(issues, nil, "")
+	u, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 36})
+	m = u.(*Model)
+
+	// Record main flat-list split state before entering Tree View.
+	origSplit := m.isSplitView
+	origFilter := m.currentFilter
+
+	// Enter Tree View via 'E' -> details start hidden.
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
+	m = u.(*Model)
+	if m.focused != focusTree {
+		t.Fatalf("expected focusTree after 'E', got %v", m.focused)
+	}
+	if m.tree.IsDetailShown() {
+		t.Fatal("expected tree details hidden on entering Tree View")
+	}
+
+	// Footer advertises d/\ details alongside expand/mode/close.
+	footerPlain := ansi.Strip(m.renderFooter())
+	if !strings.Contains(footerPlain, "details") || !strings.Contains(footerPlain, "expand") {
+		t.Fatalf("expected tree footer to include details and expand hints, got: %q", footerPlain)
+	}
+
+	// Toggle inline details with 'd' while staying in focusTree.
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("d")})
+	m = u.(*Model)
+	if m.focused != focusTree || !m.tree.IsDetailShown() {
+		t.Fatalf("expected 'd' to open details inside focusTree, got focused=%v shown=%v", m.focused, m.tree.IsDetailShown())
+	}
+	viewWithRoot := ansi.Strip(m.View())
+	if !strings.Contains(viewWithRoot, "DETAILS") || !strings.Contains(viewWithRoot, "Long tree issue description line") {
+		t.Fatalf("expected Tree View render to include T-ROOT details:\n%s", viewWithRoot)
+	}
+
+	// ctrl+j / ctrl+k scrolls tree details even when shortcuts sidebar is open.
+	m.showShortcutsSidebar = true
+	if m.canScrollShortcutsSidebar("ctrl+j") || m.canScrollShortcutsSidebar("ctrl+k") {
+		t.Fatal("shortcuts sidebar must not steal ctrl+j/ctrl+k when tree details pane is open")
+	}
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlJ})
+	m = u.(*Model)
+	if m.tree.DetailYOffset() <= 0 {
+		t.Fatalf("expected ctrl+j to scroll tree details down, got YOffset=%d", m.tree.DetailYOffset())
+	}
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlK})
+	m = u.(*Model)
+	if m.tree.DetailYOffset() != 0 {
+		t.Fatalf("expected ctrl+k to scroll tree details back to 0, got YOffset=%d", m.tree.DetailYOffset())
+	}
+	m.showShortcutsSidebar = false
+
+	// Navigate down with 'j' -> details update to T-CHILD while staying in focusTree.
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+	m = u.(*Model)
+	if m.focused != focusTree || m.tree.GetSelectedID() != "T-CHILD" {
+		t.Fatalf("expected cursor on T-CHILD in focusTree, got focused=%v id=%q", m.focused, m.tree.GetSelectedID())
+	}
+	viewWithChild := ansi.Strip(m.View())
+	if !strings.Contains(viewWithChild, "Unique child detail content marker.") {
+		t.Fatalf("expected details pane to follow cursor to T-CHILD:\n%s", viewWithChild)
+	}
+
+	// Toggle off with '\' and back on with '\' (zero collision with list split state).
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("\\")})
+	m = u.(*Model)
+	if m.focused != focusTree || m.tree.IsDetailShown() {
+		t.Fatalf("expected '\\' to hide tree details inside focusTree, got focused=%v shown=%v", m.focused, m.tree.IsDetailShown())
+	}
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("\\")})
+	m = u.(*Model)
+	if m.focused != focusTree || !m.tree.IsDetailShown() {
+		t.Fatalf("expected second '\\' to reopen tree details inside focusTree, got focused=%v shown=%v", m.focused, m.tree.IsDetailShown())
+	}
+
+	// Exiting Tree View via 'E' hides tree details and leaves flat list state untouched.
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
+	m = u.(*Model)
+	if m.focused != focusList || m.tree.IsDetailShown() {
+		t.Fatalf("expected 'E' to exit to focusList and hide tree details, got focused=%v shown=%v", m.focused, m.tree.IsDetailShown())
+	}
+	if m.isSplitView != origSplit || m.currentFilter != origFilter {
+		t.Fatalf("flat list state mutated after tree details session: split=%v (want %v) filter=%q (want %q)",
+			m.isSplitView, origSplit, m.currentFilter, origFilter)
+	}
+
+	// Re-entering Tree View via 'E' starts with details hidden; Tab still jumps to focusDetail cleanly.
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
+	m = u.(*Model)
+	if m.focused != focusTree || m.tree.IsDetailShown() {
+		t.Fatalf("expected clean tree-only re-entry, got focused=%v shown=%v", m.focused, m.tree.IsDetailShown())
+	}
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = u.(*Model)
+	if m.focused != focusDetail {
+		t.Fatalf("expected Tab in tree to preserve full-detail jump (focusDetail), got %v", m.focused)
+	}
+
+	// Verify keybindings registry documents new Tree keys cleanly.
+	for _, key := range []string{"d", "\\", "ctrl+j", "ctrl+k", "tab"} {
+		if !m.keyRegistry.HasBinding(focusTree, key) {
+			t.Errorf("expected keyRegistry to document focusTree binding %q", key)
+		}
 	}
 }

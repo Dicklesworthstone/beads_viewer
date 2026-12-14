@@ -9658,6 +9658,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 					"j", "k", "left", "right", "up", "down",
 					"home", "G", "end", "o", "X", "Z", "E", "esc",
 					"b", "m",
+					"d", "\\", "|", "ctrl+j", "ctrl+k",
 					"enter", " ", "tab",
 					"ctrl+d", "ctrl+u", "pgup", "pgdown":
 					// Cancel any pending combo when pressing other keys
@@ -12083,12 +12084,33 @@ func (m *Model) handleTreeKeys(msg tea.KeyMsg) *Model {
 		m.tree.CycleMode()
 		m.statusMsg = "🌳 Tree mode: " + m.tree.ModeName()
 		m.statusIsError = false
+	case "d", "\\", "|":
+		m.tree.ToggleDetail()
+		if m.tree.IsDetailShown() {
+			detailMode, _, _, _, _ := m.tree.detailLayout()
+			if detailMode == treeDetailHidden {
+				m.statusMsg = "🌳 Tree details enabled (widen terminal to display)"
+			} else {
+				m.statusMsg = "🌳 Tree details shown (d/\\ hide • ctrl+j/k scroll)"
+			}
+		} else {
+			m.statusMsg = "🌳 Tree details hidden"
+		}
+		m.statusIsError = false
+	case "ctrl+j":
+		if m.tree.IsDetailShown() {
+			m.tree.DetailScrollDown(3)
+		}
+	case "ctrl+k":
+		if m.tree.IsDetailShown() {
+			m.tree.DetailScrollUp(3)
+		}
 	case "ctrl+d", "pgdown":
 		m.tree.PageDown()
 	case "ctrl+u", "pgup":
 		m.tree.PageUp()
 	case "E":
-		m.tree.ClearWhatIfBatch()
+		m.exitTreeView()
 		m.focused = focusList
 	case "esc":
 		if m.tree.HasWhatIfBatch() {
@@ -12098,6 +12120,7 @@ func (m *Model) handleTreeKeys(msg tea.KeyMsg) *Model {
 			return m
 		}
 		// Return to list view
+		m.exitTreeView()
 		m.focused = focusList
 	case "tab":
 		// Toggle detail panel (sync selection and jump to detail)
@@ -13818,6 +13841,7 @@ func (m *Model) exitActionableView() {
 
 func (m *Model) exitTreeView() {
 	m.tree.ClearWhatIfBatch()
+	m.tree.HideDetail()
 }
 
 func (m *Model) exitHistoryView() {
@@ -14353,6 +14377,7 @@ func (m *Model) renderMainView() (body string, overlay bool) {
 			m.tree.SetPriorityHints(m.activeScopePriorityHints(), m.showPriorityHints)
 			m.tree.SetTelemetry(scopeAn, scopeStats, scopeETA)
 			m.tree.SetRiskByID(m.activeScopeRiskMap())
+			m.tree.SetReferenceTime(m.analysisReferenceTime())
 			m.tree.SetSize(bodyWidth, max(bodyHeight, 1))
 			body = m.tree.View()
 		case m.isGraphView:
@@ -16168,7 +16193,7 @@ func (m *Model) renderFooter() string {
 			keyHints = []string{keyStyle.Render("j/k") + " scroll", keyStyle.Render("esc") + " relationships"}
 		}
 	} else if m.focused == focusTree {
-		keyHints = append(keyHints, keyStyle.Render("j/k")+" nav", keyStyle.Render("⏎")+" expand", keyStyle.Render("b/m")+" mode", keyStyle.Render("E")+" close")
+		keyHints = append(keyHints, keyStyle.Render("j/k")+" nav", keyStyle.Render("⏎")+" expand", keyStyle.Render("d/\\")+" details", keyStyle.Render("b/m")+" mode", keyStyle.Render("E")+" close")
 	} else if m.isSprintView || m.focused == focusSprint {
 		keyHints = append(keyHints, keyStyle.Render("j/k")+" sprint", keyStyle.Render("ctrl+d/u")+" scroll", keyStyle.Render("⏎")+" jump", keyStyle.Render("P/esc")+" close")
 	} else if m.showVelocityComparison || m.focused == focusVelocityComparison {
@@ -22288,6 +22313,9 @@ func (m *Model) canScrollShortcutsSidebar(key string) bool {
 	switch key {
 	case "ctrl+j", "ctrl+k":
 		if m.focused == focusBoard && m.board.IsDetailShown() {
+			return false
+		}
+		if m.focused == focusTree && m.tree.IsDetailShown() {
 			return false
 		}
 		if m.focused == focusInsights && m.insightsPanel.showDetailPanel {

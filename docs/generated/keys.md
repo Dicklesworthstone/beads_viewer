@@ -100,7 +100,11 @@
 |  | `o` | Expand all nodes |
 |  | `X` | Expand all nodes |
 |  | `Z` | Collapse all nodes |
-|  | `tab` | Toggle detail pane |
+|  | `d` | Toggle inline details pane |
+|  | `\` | Toggle inline details pane |
+|  | `ctrl+j` | Scroll details pane down |
+|  | `ctrl+k` | Scroll details pane up |
+|  | `tab` | Open full details (exit tree) |
 |  | `PgUp` | Page up |
 |  | `PgDn` | Page down |
 |  | `b` | Toggle hierarchy / blocking tree mode |

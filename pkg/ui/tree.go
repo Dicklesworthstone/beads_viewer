@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Dicklesworthstone/beads_viewer/pkg/analysis"
 	"github.com/Dicklesworthstone/beads_viewer/pkg/debug"
 	"github.com/Dicklesworthstone/beads_viewer/pkg/model"
+	"github.com/charmbracelet/bubbles/viewport"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -355,6 +358,40 @@ type TreeModel struct {
 	whatIfBatchIDs    []string
 	whatIfBatchSet    map[string]bool
 	whatIfBatchResult *analysis.WhatIfBatchResult
+
+	// Toggleable inline issue details pane (#218)
+	showDetail       bool
+	detailVP         viewport.Model
+	mdRenderer       *MarkdownRenderer
+	detailCache      *treeDetailCache
+	lastDetailID     string
+	lastDetailWidth  int
+	lastDetailDark   bool
+	lastDetailPhase2 bool
+	referenceTime    time.Time
+}
+
+type treeDetailLayoutMode int
+
+const (
+	treeDetailHidden treeDetailLayoutMode = iota
+	treeDetailSideBySide
+	treeDetailStacked
+)
+
+const (
+	treeDetailMinSplitWidth  = 100
+	treeDetailMinSplitHeight = 8
+	treeDetailMinStackWidth  = 40
+	treeDetailMinStackHeight = 16
+)
+
+type treeDetailCache struct {
+	issueID     string
+	width       int
+	darkMode    bool
+	phase2Ready bool
+	rendered    string
 }
 
 // ToggleWhatIfBatch adds or removes an issue ID from the Tree Batch What-If selection.
@@ -451,11 +488,13 @@ func (t *TreeModel) SetWorkspaceMode(enabled bool) {
 func (t *TreeModel) SetPriorityHints(hints map[string]*analysis.PriorityRecommendation, show bool) {
 	t.priorityHints = hints
 	t.showPriorityHints = show
+	t.invalidateDetailCache()
 }
 
 // SetRiskByID injects scoped operational risk signals for compact high-risk row badges (W33-5).
 func (t *TreeModel) SetRiskByID(risk map[string]analysis.RiskSignals) {
 	t.riskByID = risk
+	t.invalidateDetailCache()
 }
 
 // SetTelemetry injects scoped graph analyzer, stats, and ETA context for tree badges.
@@ -465,15 +504,40 @@ func (t *TreeModel) SetTelemetry(analyzer *analysis.Analyzer, stats *analysis.Gr
 		t.analysis = stats
 		t.etaCtx = etaCtx
 		t.telemetryCache = nil
+		t.invalidateDetailCache()
+	}
+}
+
+// SetReferenceTime sets the reference clock used for relative timestamps in tree details.
+func (t *TreeModel) SetReferenceTime(ts time.Time) {
+	if !t.referenceTime.Equal(ts) {
+		t.referenceTime = ts
+		t.invalidateDetailCache()
+	}
+}
+
+// SetTheme updates the tree view's theme and refreshes its detail markdown renderer.
+func (t *TreeModel) SetTheme(theme Theme) {
+	t.theme = theme
+	t.lastDetailWidth = 0
+	t.invalidateDetailCache()
+	if t.mdRenderer != nil {
+		w := max(t.mdRenderer.width, 20)
+		wantDark := boardDarkMode(theme)
+		t.mdRenderer = NewMarkdownRendererWithTheme(w, theme)
+		t.mdRenderer.isDark = wantDark
+		t.mdRenderer.SetWidthWithTheme(w, theme)
 	}
 }
 
 // NewTreeModel creates an empty tree model
 func NewTreeModel(theme Theme) TreeModel {
 	return TreeModel{
-		theme:    theme,
-		mode:     TreeModeHierarchy,
-		issueMap: make(map[string]*IssueTreeNode),
+		theme:       theme,
+		mode:        TreeModeHierarchy,
+		issueMap:    make(map[string]*IssueTreeNode),
+		detailVP:    viewport.New(40, 15),
+		detailCache: &treeDetailCache{},
 	}
 }
 
@@ -908,6 +972,10 @@ func buildIssueTreeNodes(issues []model.Issue) ([]*IssueTreeNode, map[string]*Is
 func (t *TreeModel) SetSize(width, height int) {
 	t.width = width
 	t.height = height
+	t.syncDetailViewportSize()
+	if t.showDetail {
+		t.syncDetailContent()
+	}
 	t.ensureCursorVisible()
 }
 
@@ -920,6 +988,7 @@ func (t *TreeModel) Build(issues []model.Issue) {
 	t.issueMap = make(map[string]*IssueTreeNode)
 	t.rollupCache = nil
 	t.telemetryCache = nil
+	t.invalidateDetailCache()
 	t.cursor = 0
 	t.viewportOffset = 0
 	t.lastHash = ""
@@ -1002,6 +1071,7 @@ func (t *TreeModel) BuildFromSnapshot(snapshot *DataSnapshot) {
 	t.roots, t.issueMap = deepCopyTree(snapshot.TreeRoots, snapshot.TreeNodeMap, snapshot.IssueMap)
 	t.rollupCache = nil
 	t.telemetryCache = nil
+	t.invalidateDetailCache()
 	if len(t.roots) > 0 && len(t.issueMap) == 0 {
 		t.issueMap = make(map[string]*IssueTreeNode)
 		var indexCopied func([]*IssueTreeNode)
@@ -1150,11 +1220,458 @@ func issueTypeOrder(t model.IssueType) int {
 	}
 }
 
+// detailLayout computes responsive geometry for the tree and optional details pane.
+// Wide terminals split side-by-side; medium narrow terminals stack vertically;
+// very narrow or short terminals auto-hide details to keep the tree usable.
+func (t *TreeModel) detailLayout() (mode treeDetailLayoutMode, treeWidth, treeHeight, detailOuterWidth, detailOuterHeight int) {
+	treeWidth = t.width
+	treeHeight = t.height
+	if !t.showDetail || t.width <= 0 || t.height <= 0 {
+		return treeDetailHidden, treeWidth, treeHeight, 0, 0
+	}
+	if t.width >= treeDetailMinSplitWidth && t.height >= treeDetailMinSplitHeight {
+		detailOuterWidth = t.width * 40 / 100
+		if detailOuterWidth < 38 {
+			detailOuterWidth = 38
+		}
+		if detailOuterWidth > 82 {
+			detailOuterWidth = 82
+		}
+		const minTreeWidth = 40
+		if t.width-detailOuterWidth-1 < minTreeWidth {
+			detailOuterWidth = t.width - minTreeWidth - 1
+		}
+		if detailOuterWidth >= 24 {
+			treeWidth = t.width - detailOuterWidth - 1
+			return treeDetailSideBySide, treeWidth, t.height, detailOuterWidth, t.height
+		}
+	}
+	if t.width >= treeDetailMinStackWidth && t.height >= treeDetailMinStackHeight {
+		treeHeight = t.height / 2
+		if treeHeight < 6 {
+			treeHeight = 6
+		}
+		detailOuterHeight = t.height - treeHeight
+		if detailOuterHeight >= 8 {
+			return treeDetailStacked, t.width, treeHeight, t.width, detailOuterHeight
+		}
+	}
+	return treeDetailHidden, t.width, t.height, 0, 0
+}
+
+func (t *TreeModel) treePaneWidth() int {
+	_, treeWidth, _, _, _ := t.detailLayout()
+	return treeWidth
+}
+
+func (t *TreeModel) treePaneHeight() int {
+	_, _, treeHeight, _, _ := t.detailLayout()
+	return treeHeight
+}
+
+// ToggleDetail toggles the inline issue details pane inside Tree View.
+func (t *TreeModel) ToggleDetail() {
+	t.showDetail = !t.showDetail
+	if t.showDetail {
+		t.syncDetailViewportSize()
+		t.syncDetailContent()
+	}
+	t.ensureCursorVisible()
+}
+
+// ShowDetail opens the inline issue details pane inside Tree View.
+func (t *TreeModel) ShowDetail() {
+	t.showDetail = true
+	t.syncDetailViewportSize()
+	t.syncDetailContent()
+	t.ensureCursorVisible()
+}
+
+// HideDetail closes the inline issue details pane inside Tree View.
+func (t *TreeModel) HideDetail() {
+	t.showDetail = false
+	t.ensureCursorVisible()
+}
+
+// IsDetailShown reports whether the user has toggled the inline details pane on.
+func (t *TreeModel) IsDetailShown() bool {
+	return t.showDetail
+}
+
+// DetailScrollDown scrolls the inline details pane down by lines.
+func (t *TreeModel) DetailScrollDown(lines int) {
+	if !t.showDetail {
+		return
+	}
+	t.syncDetailViewportSize()
+	t.syncDetailContent()
+	t.detailVP.LineDown(lines)
+}
+
+// DetailScrollUp scrolls the inline details pane up by lines.
+func (t *TreeModel) DetailScrollUp(lines int) {
+	if !t.showDetail {
+		return
+	}
+	t.syncDetailViewportSize()
+	t.syncDetailContent()
+	t.detailVP.LineUp(lines)
+}
+
+// DetailYOffset returns the current vertical scroll offset of the inline details pane.
+func (t *TreeModel) DetailYOffset() int {
+	return t.detailVP.YOffset
+}
+
+func (t *TreeModel) invalidateDetailCache() {
+	t.lastDetailID = ""
+	if t.detailCache != nil {
+		t.detailCache.issueID = ""
+	}
+}
+
+func (t *TreeModel) effectiveNow() time.Time {
+	if !t.referenceTime.IsZero() {
+		return t.referenceTime
+	}
+	return time.Now()
+}
+
+func (t *TreeModel) detailViewportDims(outerWidth, outerHeight int) (contentWidth, contentHeight, vpWidth, vpHeight int, showFooter bool) {
+	contentWidth = max(outerWidth-2, 4)
+	contentHeight = max(outerHeight-2, 2)
+	vpWidth = max(contentWidth-2, 4)
+	if contentHeight >= 4 {
+		showFooter = true
+		vpHeight = max(contentHeight-2, 1)
+	} else {
+		vpHeight = max(contentHeight-1, 1)
+	}
+	return contentWidth, contentHeight, vpWidth, vpHeight, showFooter
+}
+
+func (t *TreeModel) syncDetailViewportSize() {
+	mode, _, _, detailOuterWidth, detailOuterHeight := t.detailLayout()
+	if mode == treeDetailHidden || detailOuterWidth <= 0 || detailOuterHeight <= 0 {
+		return
+	}
+	_, _, vpWidth, vpHeight, _ := t.detailViewportDims(detailOuterWidth, detailOuterHeight)
+	t.detailVP.Width = vpWidth
+	t.detailVP.Height = vpHeight
+	wantDark := boardDarkMode(t.theme)
+	if t.mdRenderer == nil || t.mdRenderer.IsDarkMode() != wantDark {
+		t.mdRenderer = NewMarkdownRendererWithTheme(vpWidth, t.theme)
+		t.mdRenderer.isDark = wantDark
+		t.mdRenderer.SetWidthWithTheme(vpWidth, t.theme)
+		t.lastDetailWidth = 0
+	} else if t.mdRenderer.width != vpWidth {
+		t.mdRenderer.SetWidthWithTheme(vpWidth, t.theme)
+		t.lastDetailWidth = 0
+	}
+}
+
+func (t *TreeModel) syncDetailContent() {
+	if t.detailCache == nil {
+		t.detailCache = &treeDetailCache{}
+	}
+	prevID := t.lastDetailID
+	prevYOffset := t.detailVP.YOffset
+	curWidth := max(t.detailVP.Width, 16)
+	wantDark := boardDarkMode(t.theme)
+	phase2Ready := t.analysis != nil && t.analysis.IsPhase2Ready()
+
+	node := t.SelectedNode()
+	var issue *model.Issue
+	if node != nil {
+		issue = node.Issue
+	}
+	if issue == nil {
+		if prevID == "_none_" && t.lastDetailWidth == curWidth && t.lastDetailDark == wantDark {
+			return
+		}
+		t.lastDetailID = "_none_"
+		t.lastDetailWidth = curWidth
+		t.lastDetailDark = wantDark
+		rendered := "## No Selection\n\nNavigate with **j/k** to view issue details.\n\nPress **d** or **\\** to hide this panel."
+		if t.mdRenderer != nil {
+			if md, err := t.mdRenderer.Render(rendered); err == nil {
+				rendered = boardStripANSIForTheme(t.theme, md)
+			}
+		}
+		t.detailCache.issueID = "_none_"
+		t.detailCache.width = curWidth
+		t.detailCache.darkMode = wantDark
+		t.detailCache.rendered = rendered
+		t.detailVP.SetContent(rendered)
+		if prevID != "_none_" {
+			t.detailVP.GotoTop()
+		} else {
+			maxY := max(0, t.detailVP.TotalLineCount()-t.detailVP.Height)
+			t.detailVP.SetYOffset(min(prevYOffset, maxY))
+		}
+		return
+	}
+
+	if prevID == issue.ID && t.lastDetailWidth == curWidth &&
+		t.lastDetailDark == wantDark && t.lastDetailPhase2 == phase2Ready {
+		return
+	}
+	t.lastDetailID = issue.ID
+	t.lastDetailWidth = curWidth
+	t.lastDetailDark = wantDark
+	t.lastDetailPhase2 = phase2Ready
+
+	if t.detailCache.issueID == issue.ID && t.detailCache.width == curWidth &&
+		t.detailCache.darkMode == wantDark && t.detailCache.phase2Ready == phase2Ready {
+		t.detailVP.SetContent(t.detailCache.rendered)
+		if prevID != issue.ID {
+			t.detailVP.GotoTop()
+		} else {
+			maxY := max(0, t.detailVP.TotalLineCount()-t.detailVP.Height)
+			t.detailVP.SetYOffset(min(prevYOffset, maxY))
+		}
+		return
+	}
+
+	var content strings.Builder
+	icon, _ := t.theme.GetTypeIcon(string(issue.IssueType))
+	content.WriteString(fmt.Sprintf("## %s %s\n\n", icon, issue.ID))
+	content.WriteString(fmt.Sprintf("**%s**\n\n", issue.Title))
+
+	statusIcon := GetStatusIcon(string(issue.Status))
+	prioIcon := GetPriorityIcon(issue.Priority)
+	content.WriteString(fmt.Sprintf("%s %s  %s P%d\n\n",
+		statusIcon, issue.Status, prioIcon, issue.Priority))
+
+	// Tree relationship context (parent / children rollup)
+	if node.Parent != nil && node.Parent.Issue != nil {
+		content.WriteString(fmt.Sprintf("**Parent:** %s — %s\n\n", node.Parent.Issue.ID, node.Parent.Issue.Title))
+	}
+	if len(node.Children) > 0 {
+		closedCnt, totalCnt := t.subtreeRollup(node)
+		if totalCnt > 0 {
+			content.WriteString(fmt.Sprintf("**Subtree:** %d/%d closed (%d direct)\n\n", closedCnt, totalCnt, len(node.Children)))
+		}
+	}
+
+	if issue.Assignee != "" {
+		content.WriteString(fmt.Sprintf("**Assignee:** @%s\n\n", issue.Assignee))
+	}
+	if strings.TrimSpace(issue.SourceRepo) != "" {
+		content.WriteString(fmt.Sprintf("**Repo:** `%s`\n\n", strings.TrimSpace(issue.SourceRepo)))
+	}
+	if issue.EstimatedMinutes != nil && *issue.EstimatedMinutes > 0 {
+		content.WriteString(fmt.Sprintf("**Estimate:** %s\n\n", formatEstimateDuration(*issue.EstimatedMinutes)))
+	}
+	if strings.TrimSpace(issue.CreatedBy) != "" {
+		content.WriteString(fmt.Sprintf("**Created By:** @%s\n\n", strings.TrimSpace(issue.CreatedBy)))
+	}
+	if issue.DueDate != nil {
+		content.WriteString(fmt.Sprintf("**Due:** %s\n\n", issue.DueDate.Format("2006-01-02")))
+	}
+	if issue.DeferUntil != nil {
+		content.WriteString(fmt.Sprintf("**Deferred Until:** %s\n\n", issue.DeferUntil.Format("2006-01-02")))
+	}
+	if issue.ExternalRef != nil && *issue.ExternalRef != "" {
+		content.WriteString(fmt.Sprintf("**External Ref:** `%s`\n\n", *issue.ExternalRef))
+	}
+	if strings.TrimSpace(issue.CloseReason) != "" {
+		content.WriteString(fmt.Sprintf("**Close Reason:** %s\n\n", strings.TrimSpace(issue.CloseReason)))
+	}
+	if len(issue.Labels) > 0 {
+		content.WriteString(fmt.Sprintf("**Labels:** %s\n\n", strings.Join(issue.Labels, ", ")))
+	}
+
+	isActive := !isClosedLikeStatus(issue.Status) && !issue.Status.IsTombstone()
+	if isActive && !issue.IsTemplate && !issue.Pinned && issue.Status != model.StatusPinned && t.etaCtx != nil {
+		eta := t.etaCtx.EstimateForIssue(*issue, 1)
+		if eta.EstimatedDays > 0 && !eta.ETADate.IsZero() {
+			content.WriteString(fmt.Sprintf("**ETA Forecast:** ~%.1fd (est. %s, %.0f%% conf)\n\n",
+				eta.EstimatedDays, eta.ETADate.UTC().Format("2006-01-02"), eta.Confidence*100))
+		}
+	}
+
+	if isActive && t.analysis != nil {
+		var metricParts []string
+		if pr := t.analysis.GetPageRankScore(issue.ID); pr > 0 {
+			metricParts = append(metricParts, fmt.Sprintf("PR %.3f", pr))
+		}
+		if kcore := t.analysis.ActiveCoreNumber()[issue.ID]; kcore > 0 {
+			metricParts = append(metricParts, fmt.Sprintf("K-Core k=%d", kcore))
+		}
+		if len(t.analysis.Cycles()) == 0 {
+			if slackMap := t.analysis.ActiveSlack(); slackMap != nil {
+				if slack, ok := slackMap[issue.ID]; ok {
+					if slack == 0 {
+						metricParts = append(metricParts, "Slack 0 (Crit)")
+					} else {
+						metricParts = append(metricParts, fmt.Sprintf("Slack %.0f", slack))
+					}
+				}
+			}
+		}
+		if slices.Contains(t.analysis.ActiveArticulationPoints(), issue.ID) {
+			metricParts = append(metricParts, "🔗 Cut Vertex")
+		}
+		if len(metricParts) > 0 {
+			content.WriteString(fmt.Sprintf("**Graph:** %s\n\n", strings.Join(metricParts, " • ")))
+		}
+	}
+
+	if isActive && !issue.IsTemplate && !issue.Pinned && issue.Status != model.StatusPinned && !issue.Ephemeral {
+		if t.analyzer != nil && t.analyzer.Readiness() != nil && t.analyzer.Readiness().IsNotReady(issue.ID) {
+			content.WriteString("**Readiness:** [not-ready] _(withheld by `BV_ROBOT_NOT_READY_LABELS`)_\n\n")
+		}
+		if sig, ok := t.riskByID[issue.ID]; ok && sig.CompositeRisk >= 0.35 {
+			riskIcon := "🟡"
+			if sig.CompositeRisk >= 0.60 {
+				riskIcon = "🔴"
+			}
+			if expl := strings.TrimSpace(sig.Explanation); expl != "" {
+				content.WriteString(fmt.Sprintf("**Operational Risk:** %s %.0f%% — %s\n\n", riskIcon, sig.CompositeRisk*100, expl))
+			} else {
+				content.WriteString(fmt.Sprintf("**Operational Risk:** %s %.0f%%\n\n", riskIcon, sig.CompositeRisk*100))
+			}
+		}
+		if hint := t.priorityHints[issue.ID]; hint != nil && hint.SuggestedPriority != issue.Priority {
+			arrow := "↓"
+			if hint.Direction == "increase" {
+				arrow = "↑"
+			}
+			reasonSuffix := ""
+			if len(hint.Reasoning) > 0 && strings.TrimSpace(hint.Reasoning[0]) != "" {
+				reasonSuffix = " — " + strings.TrimSpace(hint.Reasoning[0])
+			}
+			content.WriteString(fmt.Sprintf("**Priority Alignment:** %s P%d → P%d (%.0f%% conf)%s\n\n",
+				arrow, hint.CurrentPriority, hint.SuggestedPriority, hint.Confidence*100, reasonSuffix))
+		}
+	}
+
+	// Blocking dependencies
+	var blockingDeps []*model.Dependency
+	for _, dep := range issue.Dependencies {
+		if dep != nil && dep.Type.IsBlocking() {
+			blockingDeps = append(blockingDeps, dep)
+		}
+	}
+	if len(blockingDeps) > 0 {
+		content.WriteString("**Blocked by:**\n")
+		for _, dep := range blockingDeps {
+			if blkNode, ok := t.issueMap[dep.DependsOnID]; ok && blkNode != nil && blkNode.Issue != nil {
+				content.WriteString(fmt.Sprintf("- %s: %s (%s)\n", dep.DependsOnID, blkNode.Issue.Title, blkNode.Issue.Status))
+			} else {
+				content.WriteString(fmt.Sprintf("- %s\n", dep.DependsOnID))
+			}
+		}
+		content.WriteString("\n")
+	}
+
+	if isActive && t.analyzer != nil {
+		if delta, err := t.analyzer.ComputeWhatIfDeltaFromStats(issue.ID, t.analysis); err == nil && delta != nil && (delta.DirectUnblocks > 0 || delta.TransitiveUnblocks > 0) {
+			daysHint := ""
+			if delta.EstimatedDaysSaved >= 0.1 {
+				daysHint = fmt.Sprintf(" (~%.1fd saved)", delta.EstimatedDaysSaved)
+			}
+			content.WriteString(fmt.Sprintf("💡 **What-If Close:** Unblocks %d direct / %d total%s\n\n",
+				delta.DirectUnblocks, delta.TransitiveUnblocks, daysHint))
+		}
+	}
+
+	if issue.Description != "" {
+		content.WriteString("---\n\n")
+		content.WriteString(issue.Description)
+		content.WriteString("\n")
+	}
+
+	if !issue.CreatedAt.IsZero() || !issue.UpdatedAt.IsZero() {
+		now := t.effectiveNow()
+		content.WriteString("\n---\n\n")
+		if !issue.CreatedAt.IsZero() {
+			content.WriteString(fmt.Sprintf("*Created: %s*\n", FormatTimeRelAt(issue.CreatedAt, now)))
+		}
+		if !issue.UpdatedAt.IsZero() {
+			content.WriteString(fmt.Sprintf("*Updated: %s*\n", FormatTimeRelAt(issue.UpdatedAt, now)))
+		}
+	}
+
+	rendered := content.String()
+	if t.mdRenderer != nil {
+		if md, err := t.mdRenderer.Render(rendered); err == nil {
+			rendered = boardStripANSIForTheme(t.theme, md)
+		}
+	}
+	t.detailCache.issueID = issue.ID
+	t.detailCache.width = curWidth
+	t.detailCache.darkMode = wantDark
+	t.detailCache.phase2Ready = phase2Ready
+	t.detailCache.rendered = rendered
+	t.detailVP.SetContent(rendered)
+	if prevID != issue.ID {
+		t.detailVP.GotoTop()
+	} else {
+		maxY := max(0, t.detailVP.TotalLineCount()-t.detailVP.Height)
+		t.detailVP.SetYOffset(min(prevYOffset, maxY))
+	}
+}
+
+func (t *TreeModel) renderDetailPanel(outerWidth, outerHeight int) string {
+	contentWidth, contentHeight, vpWidth, vpHeight, showFooter := t.detailViewportDims(outerWidth, outerHeight)
+	t.detailVP.Width = vpWidth
+	t.detailVP.Height = vpHeight
+
+	wantDark := boardDarkMode(t.theme)
+	if t.mdRenderer == nil || t.mdRenderer.IsDarkMode() != wantDark {
+		t.mdRenderer = NewMarkdownRendererWithTheme(vpWidth, t.theme)
+		t.mdRenderer.isDark = wantDark
+		t.mdRenderer.SetWidthWithTheme(vpWidth, t.theme)
+		t.lastDetailWidth = 0
+	} else if t.mdRenderer.width != vpWidth {
+		t.mdRenderer.SetWidthWithTheme(vpWidth, t.theme)
+		t.lastDetailWidth = 0
+	}
+
+	t.syncDetailContent()
+
+	titleBar := t.theme.Renderer.NewStyle().
+		Bold(true).
+		Foreground(t.theme.Primary).
+		Width(vpWidth).
+		Align(lipgloss.Center).
+		Render("DETAILS")
+
+	bodyParts := []string{titleBar, fitBlock(t.detailVP.View(), vpWidth, vpHeight)}
+	if showFooter {
+		scrollPct := int(t.detailVP.ScrollPercent() * 100)
+		var footerText string
+		if t.detailVP.TotalLineCount() > t.detailVP.Height {
+			footerText = fmt.Sprintf("─ %d%% ─ ctrl+j/k scroll • d/\\ hide", scrollPct)
+		} else {
+			footerText = "d/\\: hide • Tab: full details"
+		}
+		footerLine := t.theme.Renderer.NewStyle().
+			Foreground(t.theme.Secondary).
+			Italic(true).
+			Render(ansi.Truncate(footerText, vpWidth, "…"))
+		bodyParts = append(bodyParts, footerLine)
+	}
+
+	panelStyle := t.theme.Renderer.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(t.theme.Primary).
+		Width(contentWidth).
+		Height(contentHeight).
+		MaxWidth(outerWidth).
+		MaxHeight(outerHeight).
+		Padding(0, 1)
+
+	return panelStyle.Render(lipgloss.JoinVertical(lipgloss.Left, bodyParts...))
+}
+
 // treeViewportLayout returns (headerLines, visibleNodeCount, showFooter) so that
-// View() never exceeds t.height lines (accounting for both the mode header line
-// and the [start-end of total] scroll indicator footer).
+// View() never exceeds the active tree pane height (accounting for both the mode
+// header line and the [start-end of total] scroll indicator footer).
 func (t *TreeModel) treeViewportLayout() (headerLines, visibleCount int, showFooter bool) {
-	totalHeight := t.height
+	totalHeight := t.treePaneHeight()
 	if totalHeight <= 0 {
 		totalHeight = 20
 	}
@@ -1197,12 +1714,13 @@ func (t *TreeModel) renderWhatIfBatchBanner() string {
 			syn)
 	}
 	line := r.NewStyle().Foreground(t.theme.Open).Bold(true).Render(summary)
-	if t.width > 0 && lipgloss.Width(line) > t.width {
+	paneWidth := t.treePaneWidth()
+	if paneWidth > 0 && lipgloss.Width(line) > paneWidth {
 		tail := "…"
-		if t.width <= 1 {
+		if paneWidth <= 1 {
 			tail = ""
 		}
-		line = ansi.Truncate(line, t.width, tail)
+		line = ansi.Truncate(line, paneWidth, tail)
 	}
 	return line
 }
@@ -1212,18 +1730,28 @@ func (t *TreeModel) renderHeader() string {
 	badgeStyle := r.NewStyle().Foreground(t.theme.Primary).Bold(true)
 	hintStyle := r.NewStyle().Foreground(t.theme.Muted)
 
+	detailMode, paneWidth, _, _, _ := t.detailLayout()
+	detailHint := " • d/\\: details"
+	if t.showDetail {
+		if detailMode == treeDetailHidden {
+			detailHint = " • details hidden (narrow)"
+		} else {
+			detailHint = " • d/\\: hide • ^j/^k: scroll"
+		}
+	}
+
 	var header string
 	if t.mode == TreeModeBlocking {
-		header = badgeStyle.Render("Tree [Blocking Chain]") + hintStyle.Render(" — b/m: Hierarchy • W: batch What-If")
+		header = badgeStyle.Render("Tree [Blocking Chain]") + hintStyle.Render(" — b/m: Hierarchy"+detailHint+" • W: batch What-If")
 	} else {
-		hint := " — b/m: Blocking Tree • W: batch What-If"
+		hint := " — b/m: Blocking Tree" + detailHint + " • W: batch What-If"
 		if !t.hasParentChildEdges && len(t.issues) > 0 {
-			hint = " — no parent-child deps (press b/m for Blocking Tree mode • W: batch)"
+			hint = " — no parent-child deps (press b/m for Blocking Tree mode" + detailHint + ")"
 		}
 		header = badgeStyle.Render("Tree [Hierarchy]") + hintStyle.Render(hint)
 	}
-	if t.width > 0 {
-		header = ansi.Truncate(header, t.width, "…")
+	if paneWidth > 0 {
+		header = ansi.Truncate(header, paneWidth, "…")
 	}
 	return header
 }
@@ -1237,6 +1765,7 @@ func (t *TreeModel) View() string {
 		return t.renderEmptyState()
 	}
 
+	detailMode, paneWidth, paneHeight, detailOuterWidth, detailOuterHeight := t.detailLayout()
 	headerLines, _, showFooter := t.treeViewportLayout()
 	start, end := t.visibleRange()
 
@@ -1262,12 +1791,12 @@ func (t *TreeModel) View() string {
 			// Highlight selected row using theme's Selected style
 			line = t.theme.Selected.Render(line)
 		}
-		if t.width > 0 && lipgloss.Width(line) > t.width {
+		if paneWidth > 0 && lipgloss.Width(line) > paneWidth {
 			tail := "…"
-			if t.width <= 1 {
+			if paneWidth <= 1 {
 				tail = ""
 			}
-			line = ansi.Truncate(line, t.width, tail)
+			line = ansi.Truncate(line, paneWidth, tail)
 		}
 
 		lines = append(lines, line)
@@ -1278,7 +1807,20 @@ func (t *TreeModel) View() string {
 		lines = append(lines, t.renderPositionIndicator(start, end))
 	}
 
-	return strings.Join(lines, "\n")
+	treeStr := strings.Join(lines, "\n")
+	switch detailMode {
+	case treeDetailSideBySide:
+		left := fitBlock(treeStr, paneWidth, paneHeight)
+		gap := fitBlock("", 1, paneHeight)
+		right := t.renderDetailPanel(detailOuterWidth, detailOuterHeight)
+		return lipgloss.JoinHorizontal(lipgloss.Top, left, gap, right)
+	case treeDetailStacked:
+		top := fitBlock(treeStr, paneWidth, paneHeight)
+		bottom := t.renderDetailPanel(detailOuterWidth, detailOuterHeight)
+		return lipgloss.JoinVertical(lipgloss.Left, top, bottom)
+	default:
+		return treeStr
+	}
 }
 
 // renderPositionIndicator renders the scroll position indicator (bv-2nax).
@@ -1294,12 +1836,13 @@ func (t *TreeModel) renderPositionIndicator(start, end int) string {
 	rendered := t.theme.Renderer.NewStyle().
 		Foreground(t.theme.Muted).
 		Render(indicator)
-	if t.width > 0 && lipgloss.Width(rendered) > t.width {
+	paneWidth := t.treePaneWidth()
+	if paneWidth > 0 && lipgloss.Width(rendered) > paneWidth {
 		tail := "…"
-		if t.width <= 1 {
+		if paneWidth <= 1 {
 			tail = ""
 		}
-		rendered = ansi.Truncate(rendered, t.width, tail)
+		rendered = ansi.Truncate(rendered, paneWidth, tail)
 	}
 	return rendered
 }
@@ -1543,12 +2086,13 @@ func (t *TreeModel) renderNode(node *IssueTreeNode, isSelected bool) string {
 	// Compute cell-width budget from actual rendered node chrome (using node.Depth
 	// prefix width + selected row border/padding chrome, with zero minimum floor).
 	title := issue.Title
-	if t.width > 0 {
+	paneWidth := t.treePaneWidth()
+	if paneWidth > 0 {
 		selectedChrome := 0
 		if isSelected {
 			selectedChrome = lipgloss.Width(t.theme.Selected.Render(""))
 		}
-		availRowWidth := t.width - selectedChrome
+		availRowWidth := paneWidth - selectedChrome
 		if availRowWidth <= 0 {
 			return ""
 		}
@@ -1931,7 +2475,7 @@ func (t *TreeModel) CollapseOrJumpToParent() {
 
 // PageDown moves cursor down by half a viewport.
 func (t *TreeModel) PageDown() {
-	pageSize := t.height / 2
+	pageSize := t.treePaneHeight() / 2
 	if pageSize < 1 {
 		pageSize = 5
 	}
@@ -1947,7 +2491,7 @@ func (t *TreeModel) PageDown() {
 
 // PageUp moves cursor up by half a viewport.
 func (t *TreeModel) PageUp() {
-	pageSize := t.height / 2
+	pageSize := t.treePaneHeight() / 2
 	if pageSize < 1 {
 		pageSize = 5
 	}
