@@ -2,7 +2,7 @@
 
 All notable changes to **Beads Viewer (`bv`)** are documented here. Versions are listed newest-first, with GitHub Releases distinguished from tag-only versions.
 
-Scope window: this update covers `v0.29.0..v0.29.1` (the flashing "Priority Hint" fix for #217, gate self-test artifacts kept under `TMPDIR`, and `rust-src` named as a graph-WASM rebuild prerequisite) on top of `v0.28.0..v0.29.0` (the 47th robot command `--robot-check-dep`, batch what-if, scoped plans and historical diffs, History causality and Risk/ETA sorts in the TUI, decision intel and diff summaries in Pages exports, two Pages viewer regressions fixed before release, and release-gate tooling preflight) on top of `v0.27.0..v0.28.0` (time-travel clusters, orphan-commit audit, one-pass export companions, operational risk and collateral-aware cycle cuts, Darwin/ARM64 parity, and `modernc.org/sqlite` v1.63.0) on top of `v0.26.0..v0.27.0` (Go 1.26.11 and `x/net`
+Scope window: this update covers `v0.29.1..v0.30.0` (macOS SQLite unchanged-CHMOD reload loop fix #220, toggleable Tree View inline details pane, Wave 39–42 robot/TUI/Pages/Standalone HTML readiness and action parity, universal TUI `Y` verified tracker copy, and Pass 35–40 audit hardening) on top of `v0.29.0..v0.29.1` (the flashing "Priority Hint" fix for #217, gate self-test artifacts kept under `TMPDIR`, and `rust-src` named as a graph-WASM rebuild prerequisite) on top of `v0.28.0..v0.29.0` (the 47th robot command `--robot-check-dep`, batch what-if, scoped plans and historical diffs, History causality and Risk/ETA sorts in the TUI, decision intel and diff summaries in Pages exports, two Pages viewer regressions fixed before release, and release-gate tooling preflight) on top of `v0.27.0..v0.28.0` (time-travel clusters, orphan-commit audit, one-pass export companions, operational risk and collateral-aware cycle cuts, Darwin/ARM64 parity, and `modernc.org/sqlite` v1.63.0) on top of `v0.26.0..v0.27.0` (Go 1.26.11 and `x/net`
 v0.63.0 security toolchain, 11-stage source+binary `govulncheck` release gate,
 Wave 18–21 reality-check fixes across analysis, correlation, TUI, WASM, and the
 46-command robot CLI, and refreshed Go dependencies) on top of `v0.25.2..v0.26.0`
@@ -24,6 +24,7 @@ the latest tag, including installer changes usable with already released binarie
 
 | Version | Date | Publication | Orientation |
 |---|---|---|---|
+| [`v0.30.0`](https://github.com/Dicklesworthstone/beads_viewer/releases/tag/v0.30.0) | 2026-12-14 | GitHub Release | macOS SQLite unchanged-CHMOD reload loop fix (#220), toggleable inline details pane in Tree View (`d`/`\`), Wave 39–42 robot/TUI/Pages/Standalone HTML readiness and verified tracker actions parity, universal TUI `Y` copy, and Pass 35–40 hardening. |
 | [`v0.29.1`](https://github.com/Dicklesworthstone/beads_viewer/releases/tag/v0.29.1) | 2026-11-28 | GitHub Release | The detail pane's "Priority Hint" line no longer flashes when the beads data is written (#217); gate self-tests keep their artifacts under `TMPDIR`. |
 | [`v0.29.0`](https://github.com/Dicklesworthstone/beads_viewer/releases/tag/v0.29.0) | 2026-11-25 | GitHub Release | `--robot-check-dep` (47th robot command), batch `--robot-whatif`, plans that respect not-ready labels, scoped historical diffs, History causality and Risk/ETA sorts, decision intel and diff summaries in Pages exports, and a release-gate preflight that names every missing tool. |
 | [`v0.28.0`](https://github.com/Dicklesworthstone/beads_viewer/releases/tag/v0.28.0) | 2026-11-23 | GitHub Release | Orphan-commit audit, time-travel clusters, one-pass export companions, operational risk & collateral-aware cycle cuts, Darwin kqueue/ARM64 parity, and `modernc.org/sqlite` v1.63.0. |
@@ -43,6 +44,16 @@ the latest tag, including installer changes usable with already released binarie
 ---
 
 ## Unreleased
+
+---
+
+## v0.30.0 — 2026-12-14
+
+macOS SQLite watcher stability (#220), toggleable inline details pane inside Tree View, full Wave 39–42 readiness/action/cycle-cut parity across robot JSON, reports, Standalone HTML, Static Pages, and TUI views (including universal `Y` verified tracker copy and History Hotspots), and Pass 35–40 audit hardening.
+
+### Bug Fixes & TUI Enhancements
+- **Ignore unchanged `CHMOD` watcher events on macOS SQLite (#220):** skip pure `fsnotify.Chmod` events whose file metadata/content fingerprint did not change, preventing spurious reload loops when macOS tools or SQLite metadata probes touch `beads.db` (`4bd0957a`).
+- **Toggleable inline details pane in Tree View:** press `d` or `\` in Tree View (`E`) to open or hide a scrollable inline detail pane (`ctrl+j`/`ctrl+k` to scroll) with responsive side-by-side split on wide terminals, vertical stack on narrower panes, and automatic hiding when space is too tight, synced across keybinding documentation and help overlays (`dbd242d5`).
 
 ### CLI, Robot Protocol, and Analysis
 - **Pre-flight dependency validation (`--robot-check-dep`):** add the 47th registered robot command (`--robot-check-dep [remove:]fromID:toID[,...]`, intent alias `check-dep`) to validate proposed blocking edge additions and removals (`remove:fromID:toID`) against the full issue graph for cycles, readiness impact, cross-repo links, newly unblocked items, `cycles_truncated` cap disclosure, and writable same-origin command emission (`1b29841b`, `5bee30dc`, `eb4fab38`), and expose full removal `key_fields` plus `high_risk`/`cross_repo_flow` in `--robot-docs`/`--robot-capabilities`.
@@ -2380,7 +2391,8 @@ Initial release of Beads Viewer -- a keyboard-driven terminal interface for the 
 
 ---
 
-[Unreleased]: https://github.com/Dicklesworthstone/beads_viewer/compare/v0.29.1...HEAD
+[Unreleased]: https://github.com/Dicklesworthstone/beads_viewer/compare/v0.30.0...HEAD
+[v0.30.0]: https://github.com/Dicklesworthstone/beads_viewer/compare/v0.29.1...v0.30.0
 [v0.29.1]: https://github.com/Dicklesworthstone/beads_viewer/compare/v0.29.0...v0.29.1
 [v0.29.0]: https://github.com/Dicklesworthstone/beads_viewer/compare/v0.28.0...v0.29.0
 [v0.28.0]: https://github.com/Dicklesworthstone/beads_viewer/compare/v0.27.0...v0.28.0
