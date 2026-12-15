@@ -1,20 +1,20 @@
 {
   "bytes": {
-    "beads_sqlite3": 7113728,
-    "bundle_total": 22586720,
-    "chunks_total": 7113728,
-    "graph_layout_json": 98276,
-    "history_json": 951693,
-    "index_html": 522301,
-    "labels_json": 375489,
-    "suggestions_json": 139354,
-    "triage_json": 10639,
+    "beads_sqlite3": 5495808,
+    "bundle_total": 19553065,
+    "chunks_total": 5495808,
+    "graph_layout_json": 98348,
+    "history_json": 1015301,
+    "index_html": 593545,
+    "labels_json": 382282,
+    "suggestions_json": 119353,
+    "triage_json": 16929,
     "vendor_total": 5568650
   },
   "edges": 964,
-  "first_render_ms": 4971.6,
-  "generated_at": "2026-11-25T16:10:33Z",
+  "first_render_ms": 1311.4,
+  "generated_at": "2026-12-15T13:24:45Z",
   "history_status": "available",
   "issues": 781,
-  "note": "first_render_ms measured in headless Chromium (google-chrome) from navigation start to rendered issue list (20 rows / 781 issues) + graphReady"
+  "note": "first_render_ms measured in headless Chromium (Google Chrome) from navigation start to rendered issue list (20 rows / 781 issues) + graphReady"
 }

@@ -261,16 +261,15 @@ func CreateMaterializedViews(db *sql.DB) error {
 	}
 	defer tx.Rollback()
 
-	// Issue overview materialized view - denormalized for fast list queries
+	// Issue overview materialized view - denormalized metadata & metrics for fast
+	// list/filter/sort queries. Long prose columns (description, design,
+	// acceptance_criteria, notes) remain solely in `issues` and are joined by
+	// primary key on demand to avoid storing every issue's prose twice (#204).
 	overviewSQL := `
 		CREATE TABLE IF NOT EXISTS issue_overview_mv AS
 		SELECT
 			i.id,
 			i.title,
-			i.description,
-			i.design,
-			i.acceptance_criteria,
-			i.notes,
 			i.status,
 			i.priority,
 			i.issue_type,
@@ -378,8 +377,10 @@ func CreateMaterializedViews(db *sql.DB) error {
 		return fmt.Errorf("create issue_overview_mv: %w", err)
 	}
 
-	// Create index on the materialized view
+	// Create index on the materialized view (including unique id index for
+	// O(log N) PK joins with `issues`, `issues_fts`, and export updates).
 	mvIndexes := []string{
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_mv_id ON issue_overview_mv(id)`,
 		`CREATE INDEX IF NOT EXISTS idx_mv_status ON issue_overview_mv(status)`,
 		`CREATE INDEX IF NOT EXISTS idx_mv_priority ON issue_overview_mv(priority)`,
 		`CREATE INDEX IF NOT EXISTS idx_mv_score ON issue_overview_mv(triage_score DESC)`,

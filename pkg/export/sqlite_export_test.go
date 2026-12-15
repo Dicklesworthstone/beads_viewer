@@ -775,11 +775,9 @@ func TestExport_MaterializedView(t *testing.T) {
 
 // TestExport_RichTextFieldsRoundTrip guards against the #170 regression where
 // notes (and the sibling design / acceptance_criteria fields) were silently
-// dropped from the static-site export — they were never written to the issues
-// table nor surfaced in issue_overview_mv, so the web UI could never display
-// them. The web viewer reads a single issue via `SELECT * FROM issue_overview_mv`,
-// so we assert these fields round-trip through the materialized view (not just
-// the base table).
+// dropped from the static-site export, while also enforcing #204 so the four
+// prose columns are stored once in `issues` (joined by indexed id on demand)
+// rather than duplicated in `issue_overview_mv`.
 func TestExport_RichTextFieldsRoundTrip(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -811,17 +809,53 @@ func TestExport_RichTextFieldsRoundTrip(t *testing.T) {
 	}
 	defer db.Close()
 
-	// The web UI's getIssue() runs `SELECT * FROM issue_overview_mv`, so the
-	// rich-text fields must be present in the materialized view to be displayed.
-	var design, acceptance, notes string
-	err = db.QueryRow(
-		`SELECT design, acceptance_criteria, notes FROM issue_overview_mv WHERE id = ?`,
-		"rich-1",
-	).Scan(&design, &acceptance, &notes)
+	// #204: issue_overview_mv must not duplicate the four prose columns stored in issues,
+	// and must expose an index on id for fast primary-key hydration joins.
+	mvCols := make(map[string]bool)
+	rows, err := db.Query(`PRAGMA table_info(issue_overview_mv)`)
 	if err != nil {
-		t.Fatalf("Query rich-text fields from materialized view failed: %v", err)
+		t.Fatalf("PRAGMA table_info(issue_overview_mv) failed: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt any
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			t.Fatalf("scan table_info: %v", err)
+		}
+		mvCols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("table_info rows error: %v", err)
+	}
+	for _, proseCol := range []string{"description", "design", "acceptance_criteria", "notes"} {
+		if mvCols[proseCol] {
+			t.Errorf("issue_overview_mv duplicates prose column %q (#204)", proseCol)
+		}
+	}
+	var idxName string
+	if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_mv_id'`).Scan(&idxName); err != nil {
+		t.Fatalf("missing idx_mv_id on issue_overview_mv: %v", err)
 	}
 
+	// The web UI's getIssue() joins issue_overview_mv with issues on id, so
+	// rich-text fields must round-trip cleanly through that exact join.
+	var description, design, acceptance, notes string
+	err = db.QueryRow(
+		`SELECT i.description, i.design, i.acceptance_criteria, i.notes
+		 FROM issue_overview_mv mv
+		 JOIN issues i ON i.id = mv.id
+		 WHERE mv.id = ?`,
+		"rich-1",
+	).Scan(&description, &design, &acceptance, &notes)
+	if err != nil {
+		t.Fatalf("Query rich-text fields via issue_overview_mv/issues join failed: %v", err)
+	}
+
+	if description != "The description." {
+		t.Errorf("description not exported: got %q", description)
+	}
 	if design != "The design notes." {
 		t.Errorf("design not exported: got %q", design)
 	}

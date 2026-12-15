@@ -637,7 +637,7 @@ func TestSQLiteExporter_EigenvectorBreakdownFTSAndHybridWasmMeta(t *testing.T) {
 	}
 	// Underscore-only query returns "" from buildFTSMatchQueryForTest and triggers escaped LIKE fallback matching only "foo___bar".
 	var likeMatchedIDs string
-	if err := db.QueryRow(`SELECT COALESCE(GROUP_CONCAT(id), '') FROM issue_overview_mv WHERE COALESCE(notes, '') LIKE ? ESCAPE '\'`, "%"+escapeSQLiteLikeForTest("___")+"%").Scan(&likeMatchedIDs); err != nil {
+	if err := db.QueryRow(`SELECT COALESCE(GROUP_CONCAT(mv.id), '') FROM issue_overview_mv mv LEFT JOIN issues i ON i.id = mv.id WHERE COALESCE(i.notes, '') LIKE ? ESCAPE '\'`, "%"+escapeSQLiteLikeForTest("___")+"%").Scan(&likeMatchedIDs); err != nil {
 		t.Fatalf("Underscore LIKE fallback query failed: %v", err)
 	}
 	if likeMatchedIDs != "rel" {

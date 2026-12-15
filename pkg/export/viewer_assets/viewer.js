@@ -2531,6 +2531,61 @@ function hasSourceRepoColumn() {
   return getOverviewColumnSet().has('source_repo');
 }
 
+function overviewHasProseColumns() {
+  const cols = getOverviewColumnSet();
+  return (
+    cols.has('description') &&
+    cols.has('design') &&
+    cols.has('acceptance_criteria') &&
+    cols.has('notes')
+  );
+}
+
+/**
+ * Hydrate prose fields (description, design, acceptance_criteria, notes) from
+ * the authoritative `issues` table for slim issue_overview_mv bundles (#204).
+ * Preserves input row order and stays a no-op on legacy bundles whose
+ * issue_overview_mv still carries the prose columns.
+ */
+function hydrateIssueProseRows(rows) {
+  if (!Array.isArray(rows) || rows.length === 0 || overviewHasProseColumns()) {
+    return rows;
+  }
+  const ids = [];
+  const seen = new Set();
+  for (const row of rows) {
+    if (row && row.id != null && !seen.has(row.id)) {
+      seen.add(row.id);
+      ids.push(row.id);
+    }
+  }
+  if (ids.length === 0) return rows;
+  const proseById = new Map();
+  const CHUNK = 500;
+  for (let start = 0; start < ids.length; start += CHUNK) {
+    const slice = ids.slice(start, start + CHUNK);
+    const placeholders = slice.map(() => '?').join(', ');
+    const proseRows = execQuery(
+      `SELECT id, description, design, acceptance_criteria, notes FROM issues WHERE id IN (${placeholders})`,
+      slice
+    );
+    for (const p of proseRows) {
+      proseById.set(p.id, p);
+    }
+  }
+  return rows.map(row => {
+    const p = proseById.get(row.id);
+    if (!p) return row;
+    return {
+      ...row,
+      description: row.description !== undefined ? row.description : p.description,
+      design: row.design !== undefined ? row.design : p.design,
+      acceptance_criteria: row.acceptance_criteria !== undefined ? row.acceptance_criteria : p.acceptance_criteria,
+      notes: row.notes !== undefined ? row.notes : p.notes,
+    };
+  });
+}
+
 function getFtsColumnList() {
   if (!DB_STATE.db || !supportsFTS5()) return [];
   if (DB_STATE.ftsColsDb === DB_STATE.db && Array.isArray(DB_STATE.ftsCols)) {
@@ -3279,10 +3334,11 @@ function extractSearchWordParts(raw) {
 /**
  * Build WHERE clauses from filters (shared between query and count)
  */
-function buildFilterClauses(filters = {}, tableAlias = '') {
+function buildFilterClauses(filters = {}, tableAlias = '', proseAlias = '') {
   const clauses = [];
   const params = [];
   const col = (name) => (tableAlias ? `${tableAlias}.${name}` : name);
+  const proseCol = (name) => (proseAlias ? `${proseAlias}.${name}` : col(name));
 
   // Status filter (supports array for multi-select)
   if (filters.status?.length) {
@@ -3482,13 +3538,13 @@ function buildFilterClauses(filters = {}, tableAlias = '') {
     const searchParts = normalizeSearchText(filters.search).trim().split(/\s+/).filter(Boolean);
     const searchCols = [
       col('title'),
-      col('description'),
+      `COALESCE(${proseCol('description')}, '')`,
       col('id'),
       `COALESCE(${col('labels')}, '')`,
       `COALESCE(${col('assignee')}, '')`,
-      `COALESCE(${col('notes')}, '')`,
-      `COALESCE(${col('design')}, '')`,
-      `COALESCE(${col('acceptance_criteria')}, '')`,
+      `COALESCE(${proseCol('notes')}, '')`,
+      `COALESCE(${proseCol('design')}, '')`,
+      `COALESCE(${proseCol('acceptance_criteria')}, '')`,
       `COALESCE(${col('external_ref')}, '')`,
       ...(hasSourceRepoColumn() ? [`COALESCE(${col('source_repo')}, '')`] : []),
     ];
@@ -3517,9 +3573,15 @@ function buildFilterClauses(filters = {}, tableAlias = '') {
  * Query issues with filters, sorting, and pagination
  */
 function queryIssues(filters = {}, sort = 'priority', limit = 50, offset = 0) {
-  const { clauses, params } = buildFilterClauses(filters);
+  const slimMV = !overviewHasProseColumns();
+  const needsProseJoin = Boolean(filters.search) && slimMV;
+  const alias = needsProseJoin ? 'mv' : '';
+  const { clauses, params } = buildFilterClauses(filters, alias, needsProseJoin ? 'i_prose' : '');
+  const c = (name) => (alias ? `${alias}.${name}` : name);
 
-  let sql = `SELECT * FROM issue_overview_mv`;
+  let sql = needsProseJoin
+    ? `SELECT mv.*, i_prose.description, i_prose.design, i_prose.acceptance_criteria, i_prose.notes FROM issue_overview_mv mv LEFT JOIN issues i_prose ON i_prose.id = mv.id`
+    : `SELECT * FROM issue_overview_mv`;
   if (clauses.length > 0) {
     sql += ` WHERE ${clauses.join(' AND ')}`;
   }
@@ -3527,32 +3589,32 @@ function queryIssues(filters = {}, sort = 'priority', limit = 50, offset = 0) {
   // Sorting (strictly whitelisted ORDER BY expressions)
   const mvCols = getOverviewColumnSet();
   const sortMap = {
-    'priority': 'priority ASC, COALESCE(triage_score, 0) DESC',
-    'updated': 'updated_at DESC',
-    'score': 'COALESCE(triage_score, 0) DESC',
-    'blocks': 'blocks_count DESC',
-    'pagerank': 'COALESCE(pagerank, 0) DESC, priority ASC',
-    'betweenness': 'COALESCE(betweenness, 0) DESC, priority ASC',
+    'priority': `${c('priority')} ASC, COALESCE(${c('triage_score')}, 0) DESC`,
+    'updated': `${c('updated_at')} DESC`,
+    'score': `COALESCE(${c('triage_score')}, 0) DESC`,
+    'blocks': `${c('blocks_count')} DESC`,
+    'pagerank': `COALESCE(${c('pagerank')}, 0) DESC, ${c('priority')} ASC`,
+    'betweenness': `COALESCE(${c('betweenness')}, 0) DESC, ${c('priority')} ASC`,
     'due': mvCols.has('due_date')
-      ? 'CASE WHEN julianday(due_date) IS NULL THEN 1 ELSE 0 END ASC, julianday(due_date) ASC, priority ASC'
-      : 'priority ASC',
+      ? `CASE WHEN julianday(${c('due_date')}) IS NULL THEN 1 ELSE 0 END ASC, julianday(${c('due_date')}) ASC, ${c('priority')} ASC`
+      : `${c('priority')} ASC`,
     'estimate': mvCols.has('estimated_minutes')
-      ? 'CASE WHEN estimated_minutes IS NULL OR estimated_minutes <= 0 THEN 1 ELSE 0 END ASC, estimated_minutes ASC, priority ASC'
-      : 'priority ASC',
+      ? `CASE WHEN ${c('estimated_minutes')} IS NULL OR ${c('estimated_minutes')} <= 0 THEN 1 ELSE 0 END ASC, ${c('estimated_minutes')} ASC, ${c('priority')} ASC`
+      : `${c('priority')} ASC`,
     'eta': mvCols.has('eta_days')
-      ? "CASE WHEN LOWER(status) IN ('closed', 'tombstone') OR eta_days IS NULL OR typeof(eta_days) NOT IN ('integer', 'real') OR eta_days < 0 THEN 1 ELSE 0 END ASC, CASE WHEN LOWER(status) IN ('closed', 'tombstone') OR eta_days IS NULL OR typeof(eta_days) NOT IN ('integer', 'real') OR eta_days < 0 THEN NULL ELSE eta_days END ASC, priority ASC"
-      : 'priority ASC',
+      ? `CASE WHEN LOWER(${c('status')}) IN ('closed', 'tombstone') OR ${c('eta_days')} IS NULL OR typeof(${c('eta_days')}) NOT IN ('integer', 'real') OR ${c('eta_days')} < 0 THEN 1 ELSE 0 END ASC, CASE WHEN LOWER(${c('status')}) IN ('closed', 'tombstone') OR ${c('eta_days')} IS NULL OR typeof(${c('eta_days')}) NOT IN ('integer', 'real') OR ${c('eta_days')} < 0 THEN NULL ELSE ${c('eta_days')} END ASC, ${c('priority')} ASC`
+      : `${c('priority')} ASC`,
     'risk': mvCols.has('risk_score')
-      ? "CASE WHEN LOWER(status) IN ('closed', 'tombstone') OR risk_score IS NULL OR typeof(risk_score) NOT IN ('integer', 'real') OR risk_score < 0 THEN 1 ELSE 0 END ASC, CASE WHEN LOWER(status) IN ('closed', 'tombstone') OR risk_score IS NULL OR typeof(risk_score) NOT IN ('integer', 'real') OR risk_score < 0 THEN NULL ELSE risk_score END DESC, priority ASC"
-      : 'priority ASC',
-    'created': 'created_at DESC',
-    'title': 'title ASC',
-    'id': 'id ASC',
+      ? `CASE WHEN LOWER(${c('status')}) IN ('closed', 'tombstone') OR ${c('risk_score')} IS NULL OR typeof(${c('risk_score')}) NOT IN ('integer', 'real') OR ${c('risk_score')} < 0 THEN 1 ELSE 0 END ASC, CASE WHEN LOWER(${c('status')}) IN ('closed', 'tombstone') OR ${c('risk_score')} IS NULL OR typeof(${c('risk_score')}) NOT IN ('integer', 'real') OR ${c('risk_score')} < 0 THEN NULL ELSE ${c('risk_score')} END DESC, ${c('priority')} ASC`
+      : `${c('priority')} ASC`,
+    'created': `${c('created_at')} DESC`,
+    'title': `${c('title')} ASC`,
+    'id': `${c('id')} ASC`,
   };
   const rawSearch = typeof filters.search === 'string' ? normalizeSearchText(filters.search).trim() : '';
   if (rawSearch && sort === 'score') {
     const likeTerm = `%${escapeLikePattern(rawSearch)}%`;
-    sql += ` ORDER BY CASE WHEN LOWER(id) = LOWER(?) THEN 3 WHEN LOWER(title) LIKE LOWER(?) ESCAPE '\\' THEN 2 ELSE 1 END DESC, COALESCE(triage_score, 0) DESC`;
+    sql += ` ORDER BY CASE WHEN LOWER(${c('id')}) = LOWER(?) THEN 3 WHEN LOWER(${c('title')}) LIKE LOWER(?) ESCAPE '\\' THEN 2 ELSE 1 END DESC, COALESCE(${c('triage_score')}, 0) DESC`;
     params.push(rawSearch, likeTerm);
   } else {
     sql += ` ORDER BY ${sortMap[sort] || sortMap.priority}`;
@@ -3560,16 +3622,20 @@ function queryIssues(filters = {}, sort = 'priority', limit = 50, offset = 0) {
   sql += ` LIMIT ? OFFSET ?`;
   params.push(limit, offset);
 
-  return execQuery(sql, params);
+  const rows = execQuery(sql, params);
+  return needsProseJoin ? rows : hydrateIssueProseRows(rows);
 }
 
 /**
  * Count issues matching filters
  */
 function countIssues(filters = {}) {
-  const { clauses, params } = buildFilterClauses(filters);
+  const needsProseJoin = Boolean(filters.search) && !overviewHasProseColumns();
+  const { clauses, params } = buildFilterClauses(filters, needsProseJoin ? 'mv' : '', needsProseJoin ? 'i_prose' : '');
 
-  let sql = `SELECT COUNT(*) as count FROM issue_overview_mv`;
+  let sql = needsProseJoin
+    ? `SELECT COUNT(*) as count FROM issue_overview_mv mv LEFT JOIN issues i_prose ON i_prose.id = mv.id`
+    : `SELECT COUNT(*) as count FROM issue_overview_mv`;
   if (clauses.length > 0) {
     sql += ` WHERE ${clauses.join(' AND ')}`;
   }
@@ -3890,7 +3956,15 @@ function getTriageRecommendation(id) {
  * Get a single issue by ID
  */
 function getIssue(id) {
-  const results = execQuery(`SELECT * FROM issue_overview_mv WHERE id = ?`, [id]);
+  const results = overviewHasProseColumns()
+    ? execQuery(`SELECT * FROM issue_overview_mv WHERE id = ?`, [id])
+    : execQuery(
+        `SELECT mv.*, i_prose.description, i_prose.design, i_prose.acceptance_criteria, i_prose.notes
+         FROM issue_overview_mv mv
+         LEFT JOIN issues i_prose ON i_prose.id = mv.id
+         WHERE mv.id = ?`,
+        [id]
+      );
   const issue = results[0] || null;
   if (issue) {
     issue.comments = getIssueComments(id);
@@ -4011,12 +4085,21 @@ function getGraphViewData() {
     'is_claimable',
     'actions_json',
   ].filter(c => mvCols.has(c));
-  const extraSelect = extraCols.length > 0 ? `, ${extraCols.join(', ')}` : '';
-  const issues = execQuery(`
+  const hasProse = overviewHasProseColumns();
+  const extraSelect = extraCols.length > 0
+    ? `, ${extraCols.map(colName => (hasProse ? colName : `mv.${colName}`)).join(', ')}`
+    : '';
+  const issues = execQuery(hasProse ? `
     SELECT id, title, description, status, priority, issue_type, assignee, labels,
            created_at, updated_at, closed_at, blocker_count, dependent_count,
            dependency_state, is_actionable${extraSelect}
     FROM issue_overview_mv
+  ` : `
+    SELECT mv.id, mv.title, i_prose.description, mv.status, mv.priority, mv.issue_type, mv.assignee, mv.labels,
+           mv.created_at, mv.updated_at, mv.closed_at, mv.blocker_count, mv.dependent_count,
+           mv.dependency_state, mv.is_actionable${extraSelect}
+    FROM issue_overview_mv mv
+    LEFT JOIN issues i_prose ON i_prose.id = mv.id
   `).map(row => ({
     id: row.id,
     title: row.title || '',
@@ -4199,12 +4282,18 @@ function searchIssues(term, options = {}) {
   let usedFTS = false;
   if (supportsFTS5() && ftsQuery) {
     const bm25Expr = getBM25Expr();
+    const proseJoin = overviewHasProseColumns()
+      ? ''
+      : '\n      LEFT JOIN issues i_prose ON i_prose.id = i.id';
+    const proseSelect = overviewHasProseColumns()
+      ? ''
+      : ',\n             i_prose.description, i_prose.design, i_prose.acceptance_criteria, i_prose.notes';
     let sql = `
-      SELECT i.*,
+      SELECT i.*${proseSelect},
              snippet(issues_fts, -1, '<mark>', '</mark>', '...', 32) as snippet,
              ${bm25Expr} as bm25_score
       FROM issues_fts
-      JOIN issue_overview_mv i ON issues_fts.id = i.id
+      JOIN issue_overview_mv i ON issues_fts.id = i.id${proseJoin}
       WHERE issues_fts MATCH ?
     `;
     const queryParams = [ftsQuery];

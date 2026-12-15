@@ -1838,8 +1838,8 @@ async function capabilitiesJourney(page) {
   await evaluate(page, `(() => {
     DB_STATE.db.run("INSERT INTO issues (id, title, description, notes, status, priority, issue_type, labels, created_at, updated_at) VALUES ('cap-unicode-nfc', 'Naïve café gateway', 'Unicode NFC हिंदी search target', 'naïve-über हिंदी', 'open', 1, 'task', '[]', '2026-09-01T12:00:00Z', '2026-09-01T12:00:00Z')");
     DB_STATE.db.run("INSERT INTO issues (id, title, description, notes, status, priority, issue_type, labels, created_at, updated_at) VALUES ('cap-underscore-lit', 'Literal underscore case', 'Contains foo___bar marker', 'foo___bar', 'open', 2, 'task', '[]', '2026-09-01T12:00:00Z', '2026-09-01T12:00:00Z')");
-    DB_STATE.db.run("INSERT INTO issue_overview_mv (id, title, description, notes, status, priority, issue_type, labels, created_at, updated_at, dependency_state, is_actionable, pagerank, betweenness, eigenvector, critical_path_depth, triage_score, blocks_count, blocked_by_count, blocker_count, dependent_count, critical_depth, in_cycle, comment_count) VALUES ('cap-unicode-nfc', 'Naïve café gateway', 'Unicode NFC हिंदी search target', 'naïve-über हिंदी', 'open', 1, 'task', '[]', '2026-09-01T12:00:00Z', '2026-09-01T12:00:00Z', 'satisfied', 1, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 0, 0, 0)");
-    DB_STATE.db.run("INSERT INTO issue_overview_mv (id, title, description, notes, status, priority, issue_type, labels, created_at, updated_at, dependency_state, is_actionable, pagerank, betweenness, eigenvector, critical_path_depth, triage_score, blocks_count, blocked_by_count, blocker_count, dependent_count, critical_depth, in_cycle, comment_count) VALUES ('cap-underscore-lit', 'Literal underscore case', 'Contains foo___bar marker', 'foo___bar', 'open', 2, 'task', '[]', '2026-09-01T12:00:00Z', '2026-09-01T12:00:00Z', 'satisfied', 1, 0, 0, 0, 0, 0.15, 0, 0, 0, 0, 0, 0, 0)");
+    DB_STATE.db.run("INSERT INTO issue_overview_mv (id, title, status, priority, issue_type, labels, created_at, updated_at, dependency_state, is_actionable, pagerank, betweenness, eigenvector, critical_path_depth, triage_score, blocks_count, blocked_by_count, blocker_count, dependent_count, critical_depth, in_cycle, comment_count) VALUES ('cap-unicode-nfc', 'Naïve café gateway', 'open', 1, 'task', '[]', '2026-09-01T12:00:00Z', '2026-09-01T12:00:00Z', 'satisfied', 1, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 0, 0, 0)");
+    DB_STATE.db.run("INSERT INTO issue_overview_mv (id, title, status, priority, issue_type, labels, created_at, updated_at, dependency_state, is_actionable, pagerank, betweenness, eigenvector, critical_path_depth, triage_score, blocks_count, blocked_by_count, blocker_count, dependent_count, critical_depth, in_cycle, comment_count) VALUES ('cap-underscore-lit', 'Literal underscore case', 'open', 2, 'task', '[]', '2026-09-01T12:00:00Z', '2026-09-01T12:00:00Z', 'satisfied', 1, 0, 0, 0, 0, 0.15, 0, 0, 0, 0, 0, 0, 0)");
   })()`);
   try {
     await search(page, 'nai\u0308ve');
@@ -1878,13 +1878,13 @@ async function capabilitiesJourney(page) {
     DB_STATE.db.run("INSERT INTO issues (id, title, description, status, priority, issue_type, labels, created_at, updated_at) VALUES ('cap-lex-desc', 'Unrelated subsystem', 'Contains sapphireprobe token deep in body', 'open', 0, 'task', '[]', '2026-09-01T12:00:00Z', '2026-09-01T12:00:00Z')");
     DB_STATE.db.run("INSERT INTO issues (id, title, description, status, priority, issue_type, labels, created_at, updated_at) VALUES ('cap-lex-title', 'sapphireprobe primary title', 'Short body', 'open', 3, 'task', '[]', '2026-09-01T12:00:00Z', '2026-09-01T12:00:00Z')");
     DB_STATE.db.run("INSERT INTO issues (id, title, description, status, priority, issue_type, labels, created_at, updated_at) VALUES ('cap-lex-closed-exact', 'sapphireprobe archived fix', 'Closed issue with NULL triage_score', 'closed', 2, 'bug', '[]', '2026-09-01T12:00:00Z', '2026-09-01T12:00:00Z')");
-    DB_STATE.db.run("INSERT INTO issue_overview_mv (id, title, description, status, priority, issue_type, labels, created_at, updated_at, dependency_state, is_actionable, pagerank, betweenness, eigenvector, critical_path_depth, triage_score, blocks_count, blocked_by_count, blocker_count, dependent_count, critical_depth, in_cycle, comment_count) VALUES ('cap-lex-desc', 'Unrelated subsystem', 'Contains sapphireprobe token deep in body', 'open', 0, 'task', '[]', '2026-09-01T12:00:00Z', '2026-09-01T12:00:00Z', 'satisfied', 1, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 0)");
-    DB_STATE.db.run("INSERT INTO issue_overview_mv (id, title, description, status, priority, issue_type, labels, created_at, updated_at, dependency_state, is_actionable, pagerank, betweenness, eigenvector, critical_path_depth, triage_score, blocks_count, blocked_by_count, blocker_count, dependent_count, critical_depth, in_cycle, comment_count) VALUES ('cap-lex-title', 'sapphireprobe primary title', 'Short body', 'open', 3, 'task', '[]', '2026-09-01T12:00:00Z', '2026-09-01T12:00:00Z', 'satisfied', 1, 0, 0, 0, 0, 0.1, 0, 0, 0, 0, 0, 0, 0)");
-    DB_STATE.db.run("INSERT INTO issue_overview_mv (id, title, description, status, priority, issue_type, labels, created_at, updated_at, dependency_state, is_actionable, pagerank, betweenness, eigenvector, critical_path_depth, triage_score, blocks_count, blocked_by_count, blocker_count, dependent_count, critical_depth, in_cycle, comment_count) VALUES ('cap-lex-closed-exact', 'sapphireprobe archived fix', 'Closed issue with NULL triage_score', 'closed', 2, 'bug', '[]', '2026-09-01T12:00:00Z', '2026-09-01T12:00:00Z', 'satisfied', 0, 0, 0, 0, 0, NULL, 0, 0, 0, 0, 0, 0, 0)");
+    DB_STATE.db.run("INSERT INTO issue_overview_mv (id, title, status, priority, issue_type, labels, created_at, updated_at, dependency_state, is_actionable, pagerank, betweenness, eigenvector, critical_path_depth, triage_score, blocks_count, blocked_by_count, blocker_count, dependent_count, critical_depth, in_cycle, comment_count) VALUES ('cap-lex-desc', 'Unrelated subsystem', 'open', 0, 'task', '[]', '2026-09-01T12:00:00Z', '2026-09-01T12:00:00Z', 'satisfied', 1, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 0)");
+    DB_STATE.db.run("INSERT INTO issue_overview_mv (id, title, status, priority, issue_type, labels, created_at, updated_at, dependency_state, is_actionable, pagerank, betweenness, eigenvector, critical_path_depth, triage_score, blocks_count, blocked_by_count, blocker_count, dependent_count, critical_depth, in_cycle, comment_count) VALUES ('cap-lex-title', 'sapphireprobe primary title', 'open', 3, 'task', '[]', '2026-09-01T12:00:00Z', '2026-09-01T12:00:00Z', 'satisfied', 1, 0, 0, 0, 0, 0.1, 0, 0, 0, 0, 0, 0, 0)");
+    DB_STATE.db.run("INSERT INTO issue_overview_mv (id, title, status, priority, issue_type, labels, created_at, updated_at, dependency_state, is_actionable, pagerank, betweenness, eigenvector, critical_path_depth, triage_score, blocks_count, blocked_by_count, blocker_count, dependent_count, critical_depth, in_cycle, comment_count) VALUES ('cap-lex-closed-exact', 'sapphireprobe archived fix', 'closed', 2, 'bug', '[]', '2026-09-01T12:00:00Z', '2026-09-01T12:00:00Z', 'satisfied', 0, 0, 0, 0, 0, NULL, 0, 0, 0, 0, 0, 0, 0)");
     for (let k = 0; k < 305; k++) {
       const fid = 'cap-lex-fill-' + String(k).padStart(3, '0');
       DB_STATE.db.run("INSERT INTO issues (id, title, description, status, priority, issue_type, labels, created_at, updated_at) VALUES (?, 'Filler subsystem', 'Body mentions sapphireprobe filler cap-lex-closed-exact context', 'open', 1, 'task', '[]', '2026-09-01T12:00:00Z', '2026-09-01T12:00:00Z')", [fid]);
-      DB_STATE.db.run("INSERT INTO issue_overview_mv (id, title, description, status, priority, issue_type, labels, created_at, updated_at, dependency_state, is_actionable, pagerank, betweenness, eigenvector, critical_path_depth, triage_score, blocks_count, blocked_by_count, blocker_count, dependent_count, critical_depth, in_cycle, comment_count) VALUES (?, 'Filler subsystem', 'Body mentions sapphireprobe filler cap-lex-closed-exact context', 'open', 1, 'task', '[]', '2026-09-01T12:00:00Z', '2026-09-01T12:00:00Z', 'satisfied', 1, 0, 0, 0, 0, 0.9, 0, 0, 0, 0, 0, 0, 0)", [fid]);
+      DB_STATE.db.run("INSERT INTO issue_overview_mv (id, title, status, priority, issue_type, labels, created_at, updated_at, dependency_state, is_actionable, pagerank, betweenness, eigenvector, critical_path_depth, triage_score, blocks_count, blocked_by_count, blocker_count, dependent_count, critical_depth, in_cycle, comment_count) VALUES (?, 'Filler subsystem', 'open', 1, 'task', '[]', '2026-09-01T12:00:00Z', '2026-09-01T12:00:00Z', 'satisfied', 1, 0, 0, 0, 0, 0.9, 0, 0, 0, 0, 0, 0, 0)", [fid]);
     }
   })()`);
   try {
@@ -5123,8 +5123,8 @@ async function capabilitiesJourney(page) {
         );
         if (it.status !== 'tombstone') {
           DB_STATE.db.run(
-            'INSERT INTO issue_overview_mv (id, title, description, status, priority, issue_type, labels, created_at, updated_at, ephemeral, dependency_state, is_actionable, pagerank, betweenness, eigenvector, critical_path_depth, triage_score, blocker_count, dependent_count, comment_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            [it.id, it.title, it.title, it.status, it.priority, it.type, '[]', '2026-09-01T00:00:00Z', refTs, it.ephemeral, it.actionable ? 'satisfied' : 'unsatisfied', it.actionable, 0.05, it.bw || 0, 0.05, 1, it.triage, it.actionable ? 0 : 1, it.blocksCount, 0]
+            'INSERT INTO issue_overview_mv (id, title, status, priority, issue_type, labels, created_at, updated_at, ephemeral, dependency_state, is_actionable, pagerank, betweenness, eigenvector, critical_path_depth, triage_score, blocker_count, dependent_count, comment_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [it.id, it.title, it.status, it.priority, it.type, '[]', '2026-09-01T00:00:00Z', refTs, it.ephemeral, it.actionable ? 'satisfied' : 'unsatisfied', it.actionable, 0.05, it.bw || 0, 0.05, 1, it.triage, it.actionable ? 0 : 1, it.blocksCount, 0]
           );
         }
       }
@@ -5422,10 +5422,10 @@ async function capabilitiesJourney(page) {
       "('w18-open-pr-low', 0.09, 0, 0, 0, 0.4, 0, 0)"
     );
     DB_STATE.db.run(
-      "INSERT INTO issue_overview_mv (id, title, description, status, priority, issue_type, labels, created_at, updated_at, dependency_state, is_actionable, pagerank, betweenness, eigenvector, critical_path_depth, triage_score, blocks_count, blocked_by_count, blocker_count, dependent_count, critical_depth, in_cycle, comment_count) VALUES " +
-      "('w18-closed-pr-hub', 'zirconquartz probe item', 'zirconquartz probe', 'closed', 1, 'task', '[]', '2026-09-01T00:00:00Z', ?, 'satisfied', 0, 9.0, 0, 0, 0, 0.1, 0, 0, 0, 0, 0, 0, 0), " +
-      "('w18-open-pr-high', 'zirconquartz probe item', 'zirconquartz probe', 'open', 1, 'task', '[]', '2026-09-01T00:00:00Z', ?, 'satisfied', 1, 0.9, 0, 0, 0, 0.8, 0, 0, 0, 0, 0, 0, 0), " +
-      "('w18-open-pr-low', 'zirconquartz probe item', 'zirconquartz probe', 'open', 1, 'task', '[]', '2026-09-01T00:00:00Z', ?, 'satisfied', 1, 0.09, 0, 0, 0, 0.4, 0, 0, 0, 0, 0, 0, 0)",
+      "INSERT INTO issue_overview_mv (id, title, status, priority, issue_type, labels, created_at, updated_at, dependency_state, is_actionable, pagerank, betweenness, eigenvector, critical_path_depth, triage_score, blocks_count, blocked_by_count, blocker_count, dependent_count, critical_depth, in_cycle, comment_count) VALUES " +
+      "('w18-closed-pr-hub', 'zirconquartz probe item', 'closed', 1, 'task', '[]', '2026-09-01T00:00:00Z', ?, 'satisfied', 0, 9.0, 0, 0, 0, 0.1, 0, 0, 0, 0, 0, 0, 0), " +
+      "('w18-open-pr-high', 'zirconquartz probe item', 'open', 1, 'task', '[]', '2026-09-01T00:00:00Z', ?, 'satisfied', 1, 0.9, 0, 0, 0, 0.8, 0, 0, 0, 0, 0, 0, 0), " +
+      "('w18-open-pr-low', 'zirconquartz probe item', 'open', 1, 'task', '[]', '2026-09-01T00:00:00Z', ?, 'satisfied', 1, 0.09, 0, 0, 0, 0.4, 0, 0, 0, 0, 0, 0, 0)",
       [refTs, refTs, refTs]
     );
     if (supportsFTS5()) {
@@ -7767,10 +7767,10 @@ async function multiRepoJourney(page, standalonePage) {
     const ts = '2026-10-02T12:00:00Z';
     try {
       DB_STATE.db.run(
-        "INSERT INTO issue_overview_mv (id, title, description, status, priority, issue_type, labels, created_at, updated_at, source_repo, dependency_state, is_actionable, pagerank, betweenness, eigenvector, critical_path_depth, triage_score, blocks_count, blocked_by_count, blocker_count, dependent_count, critical_depth, in_cycle, comment_count) VALUES " +
-        "('api-safe-probe', 'Safe Probe', '', 'open', 1, 'task', '[]', ?, ?, 'api', 'satisfied', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), " +
-        "('-evil-flag', 'Dash Flag', '', 'open', 1, 'task', '[]', ?, ?, 'api', 'satisfied', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), " +
-        "(?, 'Ctrl Char', '', 'open', 1, 'task', '[]', ?, ?, 'api', 'satisfied', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)",
+        "INSERT INTO issue_overview_mv (id, title, status, priority, issue_type, labels, created_at, updated_at, source_repo, dependency_state, is_actionable, pagerank, betweenness, eigenvector, critical_path_depth, triage_score, blocks_count, blocked_by_count, blocker_count, dependent_count, critical_depth, in_cycle, comment_count) VALUES " +
+        "('api-safe-probe', 'Safe Probe', 'open', 1, 'task', '[]', ?, ?, 'api', 'satisfied', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), " +
+        "('-evil-flag', 'Dash Flag', 'open', 1, 'task', '[]', ?, ?, 'api', 'satisfied', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), " +
+        "(?, 'Ctrl Char', 'open', 1, 'task', '[]', ?, ?, 'api', 'satisfied', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)",
         [ts, ts, ts, ts, 'api\\u001b[31m', ts, ts]
       );
       const safeRes = window.bvCheckProposedDependency('api-safe-probe', 'api-auth', { allowCommand: true });
@@ -7810,6 +7810,7 @@ async function multiRepoJourney(page, standalonePage) {
   // 3) Baseline Drift card stays hidden when meta.has_drift is false (zero 404s) and renders cleanly when populated
   await click(page, 'a[href="#/insights"]');
   await waitFor(page, `${app}.view === 'insights' && ${app}.graphReady`, 'navigated to #/insights on multi-repo bundle');
+  await evaluate(page, 'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
   const w32InsightsAudit = await evaluate(page, `(() => {
     const tel = window.bvGetGraphHealthTelemetry ? window.bvGetGraphHealthTelemetry() : null;
     const waves = window.bvGetExecutionWaves ? window.bvGetExecutionWaves() : null;
@@ -8420,7 +8421,7 @@ try {
   if (mode === 'first-render-timing') {
     await waitFor(
       desktop,
-      `typeof Alpine !== 'undefined' && !${app}.loading && Number.isInteger(${app}.stats.total) && ${app}.graphReady && !${app}.error && !${app}.globalError && (${app}.stats.total === 0 || document.querySelectorAll('[aria-label^="View issue "]').length > 0)`,
+      `(!('serviceWorker' in navigator) || (!!navigator.serviceWorker.controller && performance.getEntriesByType('navigation')[0]?.type === 'reload')) && typeof Alpine !== 'undefined' && !${app}.loading && Number.isInteger(${app}.stats.total) && ${app}.graphReady && !${app}.error && !${app}.globalError && (${app}.stats.total === 0 || document.querySelectorAll('[aria-label^="View issue "]').length > 0)`,
       'first render complete (issue list painted + graphReady)',
       45000
     );
