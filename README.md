@@ -3024,17 +3024,17 @@ If the `wasm/` assets are missing, the viewer automatically falls back to the JS
 
 ```
 ./bv-pages/
-├── index.html              # Main dashboard with Alpine.js + Tailwind (522 KB)
+├── index.html              # Main dashboard with Alpine.js + Tailwind (594 KB)
 ├── .nojekyll               # Prevents Jekyll asset stripping on static hosts
 ├── .github/workflows/      # Optional static Pages bundle deployment template (static.yml)
-├── beads.sqlite3           # Full SQLite database (7.1 MB for this repository's 781 issues, plus 1 MiB chunk files above the 5 MiB threshold)
+├── beads.sqlite3           # Full SQLite database (5.5 MB for this repository's 781 issues, plus 1 MiB chunk files above the 5 MiB threshold)
 ├── data/
 │   ├── graph_layout.json   # Pre-computed positions + metrics (98 KB for 781 issues / 964 edges)
 │   ├── meta.json           # Export metadata
-│   ├── triage.json         # Triage recommendations (11 KB)
-│   ├── labels.json         # Label health, cross-label flow, and blockage cascades (375 KB)
-│   ├── suggestions.json    # Hygiene suggestions (139 KB)
-│   └── history.json        # Recorded issue lifecycle & deduplicated correlation catalogs for graph time travel (952 KB)
+│   ├── triage.json         # Triage recommendations (17 KB)
+│   ├── labels.json         # Label health, cross-label flow, and blockage cascades (382 KB)
+│   ├── suggestions.json    # Hygiene suggestions (119 KB)
+│   └── history.json        # Recorded issue lifecycle & deduplicated correlation catalogs for graph time travel (1015 KB)
 └── vendor/
     ├── d3.v7.min.js        # Visualization library
     ├── force-graph.min.js  # Graph rendering
@@ -3070,13 +3070,13 @@ The export includes both graph-layout data and a SQLite database:
 | Component | Size | Purpose |
 |-----------|------|---------|
 | `graph_layout.json` | 98 KB for 781 issues / 964 edges | Pre-computed node positions + graph metrics |
-| `beads.sqlite3` | 7.1 MB for 781 issues | Full issue data for detail pane, search, tables |
+| `beads.sqlite3` | 5.5 MB for 781 issues | Full issue data for detail pane, search, tables |
 
-Sizes are measured, not estimated: `tests/e2e/export_pages_test.go` re-exports this repository on every e2e run and checks the bundle against `tests/artifacts/perf/pages_load.json` (whole bundle 22.6 MB, of which 5.6 MB is the vendored viewer libraries; crossing the 5 MiB SQLite chunking threshold adds 1 MiB chunk files alongside `beads.sqlite3`); the record is rewritten only when the test runs with `BV_RECORD_PERF=1`, and a bundle that grows by more than a quarter fails the run.
+Sizes are measured, not estimated: `tests/e2e/export_pages_test.go` re-exports this repository on every e2e run and checks the bundle against `tests/artifacts/perf/pages_load.json` (whole bundle 19.6 MB, of which 5.6 MB is the vendored viewer libraries; crossing the 5 MiB SQLite chunking threshold adds 1 MiB chunk files alongside `beads.sqlite3`); the record is rewritten only when the test runs with `BV_RECORD_PERF=1`, and a bundle that grows by more than a quarter fails the run.
 
 **Current viewer behavior:** `viewer.js` waits for SQLite to load, then uses exported coordinates to seed live force simulation if every node and directed blocking edge matches the database. Missing, malformed, or mismatched layouts fall back to ordinary force initialization. Nodes remain movable, and the browser computes its own metrics, including critical path and cycles. The layout does not make the graph render before the database or bypass simulation.
 
-The sizes and `first_render_ms` (`4971.6 ms` from navigation start to rendered issue table plus `graphReady` in headless Chromium) above are from the retained November 25, 2026 export in `tests/artifacts/perf/pages_load.json` on the shared host; when `BV_HEADLESS_BROWSER` is unset, `TestExportPages_RecordsLoadSizes` records `first_render_ms: null`.
+The sizes and `first_render_ms` (`1311.4 ms` from navigation start to rendered issue table plus `graphReady` in headless Chromium) above are from the retained December 15, 2026 export in `tests/artifacts/perf/pages_load.json`; when `BV_HEADLESS_BROWSER` is unset, `TestExportPages_RecordsLoadSizes` records `first_render_ms: null`.
 
 ### Detail Pane
 
