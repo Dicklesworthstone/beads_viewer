@@ -467,7 +467,11 @@ func (s *SemanticSearch) computeSemanticResults(term string) ([]list.Rank, map[s
 		return nil, nil, nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	timeout := 500 * time.Millisecond
+	if snap.Embedder.Provider() != search.ProviderHash {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	vecs, err := snap.Embedder.Embed(ctx, []string{term})
@@ -634,6 +638,7 @@ type SemanticIndexReadyMsg struct {
 	DataGeneration  uint64
 	BuildGeneration uint64
 	Embedder        search.Embedder
+	Identity        search.EmbedderIdentity
 	Index           *search.VectorIndex
 	IndexPath       string
 	Loaded          bool
@@ -797,10 +802,6 @@ func semanticIndexScopeKey(workDir, beadsPath string, isExplicitDB bool) string 
 func BuildSemanticIndexCmd(issues []model.Issue, dataGen, buildGen uint64, workDir ...string) tea.Cmd {
 	return func() tea.Msg {
 		cfg := search.EmbeddingConfigFromEnv()
-		embedder, err := search.NewEmbedderFromConfig(cfg)
-		if err != nil {
-			return SemanticIndexReadyMsg{DataGeneration: dataGen, BuildGeneration: buildGen, Error: err}
-		}
 
 		projectDir := ""
 		if len(workDir) > 0 {
@@ -811,52 +812,44 @@ func BuildSemanticIndexCmd(issues []model.Issue, dataGen, buildGen uint64, workD
 			scopeKey = strings.TrimSpace(workDir[1])
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-
-		docs := search.DocumentsFromIssues(issues)
-
-		// Read-only / historical mode (no project directory): build an in-memory
-		// index without reading or overwriting .bv/semantic/ on disk.
-		if projectDir == "" {
-			idx := search.NewVectorIndex(embedder.Dim())
-			stats, err := search.SyncVectorIndex(ctx, idx, embedder, docs, 64)
-			if err != nil {
-				return SemanticIndexReadyMsg{DataGeneration: dataGen, BuildGeneration: buildGen, Error: err}
-			}
-			return SemanticIndexReadyMsg{
-				DataGeneration:  dataGen,
-				BuildGeneration: buildGen,
-				Embedder:        embedder,
-				Index:           idx,
-				IndexPath:       "",
-				Loaded:          false,
-				NeedsSave:       false,
-				Stats:           stats,
-			}
+		indexPath := ""
+		if projectDir != "" {
+			indexPath = search.IndexPathForScope(projectDir, cfg, scopeKey)
 		}
+		return buildSemanticIndexAtPath(issues, dataGen, buildGen, cfg, indexPath)
+	}
+}
 
-		indexPath := search.IndexPathForScope(projectDir, cfg, scopeKey)
-		idx, loaded, err := search.LoadOrNewVectorIndex(indexPath, embedder.Dim())
-		if err != nil {
-			return SemanticIndexReadyMsg{DataGeneration: dataGen, BuildGeneration: buildGen, Error: err}
-		}
+// BuildSemanticIndexAtPathCmd builds or updates a semantic index at an explicit
+// on-disk path (or in-memory when indexPath is empty) using the shared provider
+// construction, identity validation, and incompatible-vector invalidation path.
+func BuildSemanticIndexAtPathCmd(issues []model.Issue, dataGen, buildGen uint64, cfg search.EmbeddingConfig, indexPath string) tea.Cmd {
+	return func() tea.Msg {
+		return buildSemanticIndexAtPath(issues, dataGen, buildGen, cfg, indexPath)
+	}
+}
 
-		stats, err := search.SyncVectorIndex(ctx, idx, embedder, docs, 64)
-		if err != nil {
-			return SemanticIndexReadyMsg{DataGeneration: dataGen, BuildGeneration: buildGen, Error: err}
-		}
+func buildSemanticIndexAtPath(issues []model.Issue, dataGen, buildGen uint64, cfg search.EmbeddingConfig, indexPath string) tea.Msg {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 
-		return SemanticIndexReadyMsg{
-			DataGeneration:  dataGen,
-			BuildGeneration: buildGen,
-			Embedder:        embedder,
-			Index:           idx,
-			IndexPath:       indexPath,
-			Loaded:          loaded,
-			NeedsSave:       !loaded || stats.Changed(),
-			Stats:           stats,
-		}
+	docs := search.DocumentsFromIssues(issues)
+	skipDisk := strings.TrimSpace(indexPath) == ""
+	session, err := search.OpenAndSyncSemanticIndex(ctx, cfg, indexPath, skipDisk, docs, 64)
+	if err != nil {
+		return SemanticIndexReadyMsg{DataGeneration: dataGen, BuildGeneration: buildGen, Error: err}
+	}
+
+	return SemanticIndexReadyMsg{
+		DataGeneration:  dataGen,
+		BuildGeneration: buildGen,
+		Embedder:        session.Embedder,
+		Identity:        session.Identity,
+		Index:           session.Index,
+		IndexPath:       session.IndexPath,
+		Loaded:          session.Loaded,
+		NeedsSave:       !skipDisk && (!session.Loaded || session.Stats.Changed()),
+		Stats:           session.Stats,
 	}
 }
 

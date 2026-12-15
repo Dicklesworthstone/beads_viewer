@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -21,7 +22,9 @@ import (
 const (
 	vectorIndexMagic        = "BVVI"
 	vectorIndexVersion      = uint16(1)
+	vectorIndexVersionV2    = uint16(2)
 	vectorIndexHeaderSize   = int64(16)
+	maxVectorIndexMetaSize  = uint16(4096)
 	maxVectorIndexDimension = uint32(1 << 20) // 4 MiB per float32 vector
 	maxVectorIndexEntries   = uint32(1 << 20)
 	maxVectorIndexFileSize  = int64(512 << 20)
@@ -57,7 +60,8 @@ type VectorEntry struct {
 }
 
 type VectorIndex struct {
-	Dim int
+	Dim      int
+	Identity EmbedderIdentity
 
 	mu       sync.RWMutex
 	entries  map[string]VectorEntry
@@ -75,6 +79,33 @@ func NewVectorIndex(dim int) *VectorIndex {
 		entries:  make(map[string]VectorEntry),
 		idsDirty: true,
 	}
+}
+
+// NewVectorIndexWithIdentity constructs a VectorIndex bound to a specific
+// provider, model, dimension, and preprocessing identity. Saving an identified
+// index writes BVVI version 2 so incompatible vectors cannot be reused even at
+// equal dimension.
+func NewVectorIndexWithIdentity(dim int, identity EmbedderIdentity) *VectorIndex {
+	if dim <= 0 {
+		if identity.Dim > 0 {
+			dim = identity.Dim
+		} else {
+			dim = DefaultEmbeddingDim
+		}
+	}
+	identity = identity.Normalized()
+	if !identity.IsZero() {
+		identity.Dim = dim
+	}
+	idx := NewVectorIndex(dim)
+	idx.Identity = identity
+	return idx
+}
+
+type vectorIndexV2Meta struct {
+	Provider      Provider `json:"provider"`
+	Model         string   `json:"model,omitempty"`
+	Preprocessing string   `json:"preprocessing"`
 }
 
 func LoadVectorIndex(path string) (*VectorIndex, error) {
@@ -109,7 +140,7 @@ func LoadVectorIndex(path string) (*VectorIndex, error) {
 	if err := binary.Read(r, binary.LittleEndian, &version); err != nil {
 		return nil, fmt.Errorf("read version: %w", err)
 	}
-	if version != vectorIndexVersion {
+	if version != vectorIndexVersion && version != vectorIndexVersionV2 {
 		return nil, fmt.Errorf("unsupported version %d", version)
 	}
 
@@ -136,15 +167,46 @@ func LoadVectorIndex(path string) (*VectorIndex, error) {
 	if count > maxVectorIndexEntries {
 		return nil, fmt.Errorf("vector entry count %d exceeds maximum %d", count, maxVectorIndexEntries)
 	}
+
+	headerBytes := vectorIndexHeaderSize
+	var loadedIdentity EmbedderIdentity
+	if version == vectorIndexVersionV2 {
+		var metaLen uint16
+		if err := binary.Read(r, binary.LittleEndian, &metaLen); err != nil {
+			return nil, fmt.Errorf("read v2 metadata length: %w", err)
+		}
+		if metaLen == 0 || metaLen > maxVectorIndexMetaSize {
+			return nil, fmt.Errorf("invalid v2 metadata length %d", metaLen)
+		}
+		metaBytes := make([]byte, metaLen)
+		if _, err := io.ReadFull(r, metaBytes); err != nil {
+			return nil, fmt.Errorf("read v2 metadata: %w", err)
+		}
+		var meta vectorIndexV2Meta
+		if err := json.Unmarshal(metaBytes, &meta); err != nil {
+			return nil, fmt.Errorf("decode v2 metadata: %w", err)
+		}
+		loadedIdentity = EmbedderIdentity{
+			Provider:      meta.Provider,
+			Model:         meta.Model,
+			Dim:           int(dimU32),
+			Preprocessing: meta.Preprocessing,
+		}.Normalized()
+		if err := loadedIdentity.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid v2 metadata: %w", err)
+		}
+		headerBytes += 2 + int64(metaLen)
+	}
+
 	if count > 0 {
 		minEntrySize := minVectorEntryOverhead + int64(dimU32)*4
-		available := info.Size() - vectorIndexHeaderSize
-		if int64(count) > available/minEntrySize {
-			return nil, fmt.Errorf("vector index header declares %d entries but file can contain at most %d", count, available/minEntrySize)
+		available := info.Size() - headerBytes
+		if available < 0 || int64(count) > available/minEntrySize {
+			return nil, fmt.Errorf("vector index header declares %d entries but file can contain at most %d", count, max(int64(0), available)/minEntrySize)
 		}
 	}
 
-	idx := NewVectorIndex(int(dimU32))
+	idx := NewVectorIndexWithIdentity(int(dimU32), loadedIdentity)
 	// The validated dimension bounds this reusable buffer to 4 MiB. Read one
 	// vector at a time: scalar binary.Read allocates for every component.
 	var vectorBytes []byte
@@ -228,7 +290,33 @@ func (idx *VectorIndex) Save(path string) error {
 		return fmt.Errorf("vector entry count %d exceeds maximum %d", len(ids), maxVectorIndexEntries)
 	}
 
+	writeVersion := vectorIndexVersion
+	var metaBytes []byte
+	if !idx.Identity.IsZero() {
+		normID := idx.Identity.Normalized()
+		normID.Dim = idx.Dim
+		if err := normID.Validate(); err != nil {
+			return fmt.Errorf("invalid vector index identity: %w", err)
+		}
+		var err error
+		metaBytes, err = json.Marshal(vectorIndexV2Meta{
+			Provider:      normID.Provider,
+			Model:         normID.Model,
+			Preprocessing: normID.Preprocessing,
+		})
+		if err != nil {
+			return fmt.Errorf("encode v2 metadata: %w", err)
+		}
+		if len(metaBytes) == 0 || len(metaBytes) > int(maxVectorIndexMetaSize) {
+			return fmt.Errorf("v2 metadata length %d exceeds supported range 1..%d", len(metaBytes), maxVectorIndexMetaSize)
+		}
+		writeVersion = vectorIndexVersionV2
+	}
+
 	encodedSize := vectorIndexHeaderSize
+	if writeVersion == vectorIndexVersionV2 {
+		encodedSize += 2 + int64(len(metaBytes))
+	}
 	for _, issueID := range ids {
 		entry, ok := idx.entries[issueID]
 		if !ok {
@@ -266,7 +354,7 @@ func (idx *VectorIndex) Save(path string) error {
 	if _, err := w.WriteString(vectorIndexMagic); err != nil {
 		return fmt.Errorf("write magic: %w", err)
 	}
-	if err := binary.Write(w, binary.LittleEndian, vectorIndexVersion); err != nil {
+	if err := binary.Write(w, binary.LittleEndian, writeVersion); err != nil {
 		return fmt.Errorf("write version: %w", err)
 	}
 	if err := binary.Write(w, binary.LittleEndian, uint16(0)); err != nil {
@@ -278,6 +366,14 @@ func (idx *VectorIndex) Save(path string) error {
 
 	if err := binary.Write(w, binary.LittleEndian, uint32(len(ids))); err != nil {
 		return fmt.Errorf("write count: %w", err)
+	}
+	if writeVersion == vectorIndexVersionV2 {
+		if err := binary.Write(w, binary.LittleEndian, uint16(len(metaBytes))); err != nil {
+			return fmt.Errorf("write v2 metadata length: %w", err)
+		}
+		if _, err := w.Write(metaBytes); err != nil {
+			return fmt.Errorf("write v2 metadata: %w", err)
+		}
 	}
 
 	var vectorBytes []byte

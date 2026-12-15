@@ -2870,6 +2870,8 @@ type Model struct {
 	sortMode                       SortMode // bv-3ita: current sort mode
 	semanticSearchEnabled          bool
 	semanticIndexBuilding          bool
+	semanticSearchIdentity         search.EmbedderIdentity
+	semanticQueryFailed            bool
 	semanticDataGeneration         uint64
 	semanticIndexBuildGen          uint64
 	semanticIndexBuildData         uint64
@@ -3261,6 +3263,8 @@ func (m *Model) beginSemanticDatasetUpdate() {
 	m.semanticIndexBuilding = false
 	m.semanticIndexBuildGen++
 	m.semanticIndexBuildData = 0
+	m.semanticSearchIdentity = search.EmbedderIdentity{}
+	m.semanticQueryFailed = false
 	// A save that has not started yet is obsolete as soon as its dataset is.
 	// An active save cannot be cancelled safely; serialization ensures a later
 	// accepted generation will be persisted after it completes.
@@ -6195,8 +6199,14 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.semanticIndexBuilding = false
 		m.semanticIndexBuildData = 0
 		if msg.Error != nil {
-			// If indexing fails, revert to fuzzy mode for predictable behavior.
+			// If indexing fails, revert to fuzzy mode and clear any prior ready
+			// backend so a failed model selection is never labeled semantic.
 			m.semanticSearchEnabled = false
+			m.semanticSearchIdentity = search.EmbedderIdentity{}
+			m.semanticQueryFailed = false
+			if m.semanticSearch != nil {
+				m.semanticSearch.SetIndex(nil, nil)
+			}
 			m.list.Filter = list.DefaultFilter
 			m.invalidateSemanticFilter()
 			filterState := m.list.FilterState()
@@ -6212,6 +6222,11 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.NeedsSave || mustSaveAfterActive {
 			if msg.Index == nil || msg.IndexPath == "" {
 				m.semanticSearchEnabled = false
+				m.semanticSearchIdentity = search.EmbedderIdentity{}
+				m.semanticQueryFailed = false
+				if m.semanticSearch != nil {
+					m.semanticSearch.SetIndex(nil, nil)
+				}
 				m.list.Filter = list.DefaultFilter
 				m.invalidateSemanticFilter()
 				filterState := m.list.FilterState()
@@ -6232,16 +6247,26 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, saveCmd)
 			}
 		}
+		identity := msg.Identity
+		if identity.IsZero() && msg.Embedder != nil {
+			identity = search.IdentityOf(msg.Embedder)
+		}
+		m.semanticSearchIdentity = identity
+		m.semanticQueryFailed = false
 		if m.semanticSearch != nil {
 			m.semanticSearch.SetIndex(msg.Index, msg.Embedder)
 		}
 		m.invalidateSemanticFilter()
+		backendTag := ""
+		if !identity.IsZero() {
+			backendTag = fmt.Sprintf(" [%s]", identity.String())
+		}
 		if !msg.Loaded {
-			m.statusMsg = fmt.Sprintf("Semantic index built (%d embedded)", msg.Stats.Embedded)
+			m.statusMsg = fmt.Sprintf("Semantic index built%s (%d embedded)", backendTag, msg.Stats.Embedded)
 		} else if msg.Stats.Changed() {
-			m.statusMsg = fmt.Sprintf("Semantic index updated (+%d ~%d -%d)", msg.Stats.Added, msg.Stats.Updated, msg.Stats.Removed)
+			m.statusMsg = fmt.Sprintf("Semantic index updated%s (+%d ~%d -%d)", backendTag, msg.Stats.Added, msg.Stats.Updated, msg.Stats.Removed)
 		} else {
-			m.statusMsg = "Semantic index up to date"
+			m.statusMsg = fmt.Sprintf("Semantic index up to date%s", backendTag)
 		}
 		m.statusIsError = false
 
@@ -6330,10 +6355,12 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.semanticSearch != nil {
 				m.semanticSearch.ClearPending()
 			}
+			m.semanticQueryFailed = true
 			m.statusMsg = fmt.Sprintf("Semantic search query failed: %v", msg.Error)
 			m.statusIsError = true
 			break
 		}
+		m.semanticQueryFailed = false
 		// Async semantic filter results arrived - cache and refresh list
 		if m.semanticSearch != nil && msg.Results != nil {
 			m.semanticSearch.SetScores(msg.Term, msg.Scores)
@@ -15744,15 +15771,23 @@ func (m *Model) renderFooter() string {
 	if m.list.FilterState() != list.Unfiltered {
 		mode := "fuzzy"
 		if m.semanticSearchEnabled {
-			mode = "semantic"
-			if m.semanticIndexBuilding {
-				mode = "semantic (indexing)"
+			backendSuffix := ""
+			if !m.semanticSearchIdentity.IsZero() {
+				backendSuffix = " [" + m.semanticSearchIdentity.Label() + "]"
 			}
-			if m.semanticHybridEnabled {
-				label := m.semanticHybridLabel()
-				mode = fmt.Sprintf("hybrid/%s", label)
-				if m.semanticHybridBuilding {
-					mode = fmt.Sprintf("hybrid/%s (metrics)", label)
+			if m.semanticQueryFailed {
+				mode = "fuzzy (semantic error)"
+			} else {
+				mode = "semantic" + backendSuffix
+				if m.semanticIndexBuilding {
+					mode = "semantic (indexing)"
+				}
+				if m.semanticHybridEnabled {
+					label := m.semanticHybridLabel()
+					mode = fmt.Sprintf("hybrid/%s%s", label, backendSuffix)
+					if m.semanticHybridBuilding {
+						mode = fmt.Sprintf("hybrid/%s (metrics)", label)
+					}
 				}
 			}
 		}
@@ -16213,9 +16248,16 @@ func (m *Model) renderFooter() string {
 	} else if m.list.FilterState() == list.Filtering {
 		mode := "fuzzy"
 		if m.semanticSearchEnabled {
-			mode = "semantic"
-			if m.semanticIndexBuilding {
-				mode = "semantic (indexing)"
+			if m.semanticQueryFailed {
+				mode = "fuzzy (err)"
+			} else {
+				mode = "semantic"
+				if !m.semanticSearchIdentity.IsZero() {
+					mode = "semantic/" + m.semanticSearchIdentity.Label()
+				}
+				if m.semanticIndexBuilding {
+					mode = "semantic (indexing)"
+				}
 			}
 		}
 		keyHints = append(keyHints, keyStyle.Render("esc")+" cancel", keyStyle.Render("ctrl+s")+" "+mode, keyStyle.Render("⏎")+" select")

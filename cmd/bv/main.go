@@ -3674,12 +3674,6 @@ func main() {
 				exitCLI(1)
 			}
 
-			embedder, err := search.NewEmbedderFromConfig(embedCfg)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				exitCLI(1)
-			}
-
 			searchScopeKey := ""
 			switch {
 			case *asOf != "" || asOfResolved != "":
@@ -3715,33 +3709,25 @@ func main() {
 				scopedHist := search.IndexPathForScope(projectDir, embedCfg, "historical:"+*asOf)
 				indexPath = filepath.Join(filepath.Dir(scopedHist), "historical-"+filepath.Base(scopedHist))
 			}
-			var (
-				idx    *search.VectorIndex
-				loaded bool
-			)
-			if skipDiskIndex {
-				indexPath = ""
-				idx = search.NewVectorIndex(embedder.Dim())
-			} else {
-				idx, loaded, err = search.LoadOrNewVectorIndex(indexPath, embedder.Dim())
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-					exitCLI(1)
-				}
-			}
 
 			docs := search.DocumentsFromIssues(issuesForSearch)
-			if !*robotSearch && !loaded && !skipDiskIndex {
-				fmt.Fprintf(os.Stderr, "Building semantic index (%d issues)...\n", len(docs))
-			}
-
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 
-			syncStats, err := search.SyncVectorIndex(ctx, idx, embedder, docs, 64)
+			session, err := search.OpenAndSyncSemanticIndex(ctx, embedCfg, indexPath, skipDiskIndex, docs, 64)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error building semantic index: %v\n", err)
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 				exitCLI(1)
+			}
+			embedder := session.Embedder
+			embedIdentity := session.Identity
+			idx := session.Index
+			loaded := session.Loaded
+			syncStats := session.Stats
+			indexPath = session.IndexPath
+
+			if !*robotSearch && !loaded && !skipDiskIndex {
+				fmt.Fprintf(os.Stderr, "Building semantic index (%d issues, %s)...\n", len(docs), embedIdentity.String())
 			}
 			if !skipDiskIndex && (!loaded || syncStats.Changed()) {
 				if err := idx.Save(indexPath); err != nil {
@@ -3865,9 +3851,10 @@ func main() {
 					RankingTime:   rankingTime,
 					MinScore:      minScore,
 					Query:         *semanticQuery,
-					Provider:      embedCfg.Provider,
-					Model:         embedCfg.Model,
-					Dim:           embedder.Dim(),
+					Provider:      embedIdentity.Provider,
+					Model:         embedIdentity.Model,
+					Dim:           embedIdentity.Dim,
+					Preprocessing: embedIdentity.Preprocessing,
 					IndexPath:     indexPath,
 					Index:         syncStats,
 					Loaded:        loaded,
@@ -3980,6 +3967,7 @@ func main() {
 			}
 
 			// Human-readable output
+			fmt.Fprintf(os.Stderr, "Backend: %s\n", embedIdentity.String())
 			if indexPath != "" && (!loaded || syncStats.Changed()) {
 				fmt.Fprintf(os.Stderr, "Index: +%d ~%d -%d (%d total) → %s\n", syncStats.Added, syncStats.Updated, syncStats.Removed, idx.Size(), indexPath)
 			}

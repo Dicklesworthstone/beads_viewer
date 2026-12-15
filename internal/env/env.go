@@ -200,6 +200,12 @@ var (
 		Default:     "`json`",
 	})
 
+	OpenAIAPIKey = register(Var{
+		Name:        "OPENAI_API_KEY",
+		Description: "Fallback API key for `BV_SEMANTIC_EMBEDDER=openai` when `BV_OPENAI_API_KEY` is unset (never read unless `openai` is selected).",
+		Default:     "(unset)",
+	})
+
 	Phase2TimeoutS = register(Var{
 		Name:        "BV_PHASE2_TIMEOUT_S",
 		Description: "Override per-metric Phase 2 timeouts (seconds).",
@@ -254,22 +260,46 @@ var (
 		Default:     "(preset)",
 	})
 
+	SemanticAllowNetwork = register(Var{
+		Name:        "BV_SEMANTIC_ALLOW_NETWORK",
+		Description: "Explicitly opt in (`1`/`true`) to outbound network requests for semantic search providers (`openai` API calls or non-cached `python-sentence-transformers` model downloads).",
+		Default:     "`0` (offline)",
+	})
+
 	SemanticDim = register(Var{
 		Name:        "BV_SEMANTIC_DIM",
-		Description: "Embedding dimension for the hashed search index.",
+		Description: "Embedding dimension for semantic search (`384` default for `hash` and `python-sentence-transformers`; `1536` default for `openai` `text-embedding-3-small`).",
 		Default:     "`384`",
 	})
 
 	SemanticEmbedder = register(Var{
 		Name:        "BV_SEMANTIC_EMBEDDER",
-		Description: "Embedding provider for `bv --search` and TUI search. Only `hash` (FNV-1a keyword feature hashing) is implemented; `python-sentence-transformers` and `openai` are reserved names that fail with \"not implemented\".",
+		Description: "Embedding provider for `bv --search` and TUI search: `hash` (offline deterministic FNV-1a keyword feature hashing), `python-sentence-transformers` (local Python subprocess), or `openai` (opt-in HTTP API).",
 		Default:     "`hash`",
 	})
 
 	SemanticModel = register(Var{
 		Name:        "BV_SEMANTIC_MODEL",
-		Description: "Model identifier folded into the `hash` embedder's FNV-1a token seed and search index cache filename (and reserved for future non-hash providers).",
+		Description: "Model identifier folded into the `hash` embedder's FNV-1a token seed and search index cache filename, or selecting the model for `python-sentence-transformers` (`all-MiniLM-L6-v2`) and `openai` (`text-embedding-3-small`).",
 		Default:     "(empty)",
+	})
+
+	SemanticOpenAIAPIKey = register(Var{
+		Name:        "BV_OPENAI_API_KEY",
+		Description: "API key for `BV_SEMANTIC_EMBEDDER=openai` (overrides `OPENAI_API_KEY`; never read unless `openai` is selected).",
+		Default:     "(unset)",
+	})
+
+	SemanticOpenAIBaseURL = register(Var{
+		Name:        "BV_OPENAI_BASE_URL",
+		Description: "Base URL for `BV_SEMANTIC_EMBEDDER=openai` (OpenAI-compatible `/embeddings` endpoint).",
+		Default:     "`https://api.openai.com/v1`",
+	})
+
+	SemanticPython = register(Var{
+		Name:        "BV_SEMANTIC_PYTHON",
+		Description: "Python interpreter path used by `BV_SEMANTIC_EMBEDDER=python-sentence-transformers`.",
+		Default:     "`python3`",
 	})
 
 	SkipPhase2 = register(Var{

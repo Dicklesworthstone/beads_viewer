@@ -45,6 +45,7 @@ type robotSearchOutput struct {
 	Provider      search.Provider       `json:"provider"`
 	Model         string                `json:"model,omitempty"`
 	Dim           int                   `json:"dim"`
+	Preprocessing string                `json:"preprocessing,omitempty"`
 	IndexPath     string                `json:"index_path"`
 	Index         search.IndexSyncStats `json:"index"`
 	Loaded        bool                  `json:"loaded"`
@@ -63,7 +64,8 @@ func searchRankingHash(out robotSearchOutput) (string, error) {
 		"as_of_commit": out.AsOfCommit, "query": out.Query, "mode": out.Mode,
 		"preset": out.Preset, "weights": out.Weights, "min_score": out.MinScore,
 		"limit": out.Limit, "provider": out.Provider, "model": out.Model, "dim": out.Dim,
-		"ranking_time": out.RankingTime,
+		"preprocessing": out.Preprocessing,
+		"ranking_time":  out.RankingTime,
 	}
 	encoded, err := json.Marshal(identity)
 	if err != nil {

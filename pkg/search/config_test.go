@@ -455,16 +455,46 @@ func TestNewEmbedderFromConfig(t *testing.T) {
 			},
 		},
 		{
-			name:        "python-sentence-transformers not implemented",
-			cfg:         EmbeddingConfig{Provider: ProviderPythonSentenceTransformers, Dim: 384},
+			name:        "python-sentence-transformers missing interpreter fails explicitly",
+			cfg:         EmbeddingConfig{Provider: ProviderPythonSentenceTransformers, Dim: 384, PythonBin: "bv-nonexistent-python-binary-9999"},
 			wantErr:     true,
-			errContains: "not implemented",
+			errContains: "not found",
 		},
 		{
-			name:        "openai not implemented",
-			cfg:         EmbeddingConfig{Provider: ProviderOpenAI, Dim: 1536},
+			name:        "openai requires explicit network opt-in",
+			cfg:         EmbeddingConfig{Provider: ProviderOpenAI, Dim: 1536, APIKey: "test-key"},
 			wantErr:     true,
-			errContains: "not implemented",
+			errContains: EnvSemanticAllowNetwork,
+		},
+		{
+			name:        "openai requires credentials when network opted in",
+			cfg:         EmbeddingConfig{Provider: ProviderOpenAI, Dim: 1536, AllowNetwork: true},
+			wantErr:     true,
+			errContains: EnvSemanticOpenAIAPIKey,
+		},
+		{
+			name: "openai constructs when opted in with credentials",
+			cfg: EmbeddingConfig{
+				Provider:     ProviderOpenAI,
+				Model:        "text-embedding-3-small",
+				Dim:          1536,
+				AllowNetwork: true,
+				APIKey:       "test-key",
+				BaseURL:      "http://127.0.0.1:8080/v1",
+			},
+			wantErr: false,
+			checkEmbed: func(t *testing.T, e Embedder) {
+				if e.Provider() != ProviderOpenAI {
+					t.Errorf("Provider() = %q, want %q", e.Provider(), ProviderOpenAI)
+				}
+				if e.Dim() != 1536 {
+					t.Errorf("Dim() = %d, want 1536", e.Dim())
+				}
+				id := IdentityOf(e)
+				if id.Model != "text-embedding-3-small" || id.Preprocessing != PreprocessingOpenAIEmbeddingsV1 {
+					t.Errorf("unexpected identity: %+v", id)
+				}
+			},
 		},
 		{
 			name:        "unknown provider error",

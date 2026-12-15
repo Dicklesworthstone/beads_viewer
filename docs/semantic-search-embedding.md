@@ -1,5 +1,5 @@
-> **Status (2026-09-02): partially implemented design**
-> Only the hash (FNV-1a keyword feature) embedder exists; the Python sentence-transformers and OpenAI providers described here are reserved names that fail with "not implemented" (decision recorded in tracker item I3). README "Semantic Search" describes what ships.
+> **Status: implemented**
+> `hash` (deterministic offline FNV-1a keyword feature hashing) is the default provider. `python-sentence-transformers` (local Python subprocess, offline-by-default) and `openai` (explicit opt-in network via `BV_SEMANTIC_ALLOW_NETWORK=1` and API credentials) are implemented and share vector isolation (`.bvvi` v2 identity headers) and backend reporting across `--search` / `--robot-search` and the TUI. See README "Semantic Search".
 
 # Semantic Search — Embedding Approach (bv-9gf.1)
 

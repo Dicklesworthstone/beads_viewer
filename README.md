@@ -3703,9 +3703,14 @@ bv --search "login oauth" --search-mode hybrid \
   --search-weights '{"text":0.4,"pagerank":0.2,"status":0.15,"impact":0.1,"priority":0.1,"recency":0.05}'
 ```
 
-"Semantic" search builds a lightweight vector index from a weighted issue document (ID and title repeated, labels and description included). The vectors are **hashed keyword features** (FNV-1a feature hashing, `pkg/search/hash_embedder.go`), not a learned language model: two issues score as similar when they share words, not when they share meaning. That keeps the index dependency-free and instant to build, and it is the only embedder that ships; `BV_SEMANTIC_EMBEDDER` accepts `hash` only, and the `python-sentence-transformers` / `openai` provider names are reserved placeholders that fail with "not implemented".
+"Semantic" search builds a vector index from a weighted issue document (ID and title repeated, labels and description included) shared across `--search` / `--robot-search` and the TUI. By default (`BV_SEMANTIC_EMBEDDER=hash`), vectors are **deterministic offline hashed keyword features** (FNV-1a feature hashing, `pkg/search/hash_embedder.go`, zero network calls). You can also explicitly select learned embedding providers:
 
-Hybrid mode first retrieves candidates by hashed keyword similarity and literal prefix evidence, then re-ranks them using graph signals (PageRank, status, impact, priority, recency). It combines textual matches with project importance; learned embeddings and synonym understanding are not implemented.
+- `BV_SEMANTIC_EMBEDDER=python-sentence-transformers` runs a local Python subprocess (`BV_SEMANTIC_PYTHON`, default `python3`) using `sentence_transformers` (`BV_SEMANTIC_MODEL`, default `all-MiniLM-L6-v2`, offline `local_files_only=True` unless `BV_SEMANTIC_ALLOW_NETWORK=1`).
+- `BV_SEMANTIC_EMBEDDER=openai` calls an OpenAI-compatible `/embeddings` endpoint (`BV_OPENAI_BASE_URL`, default `https://api.openai.com/v1`; `BV_SEMANTIC_MODEL`, default `text-embedding-3-small`) and requires both explicit network opt-in (`BV_SEMANTIC_ALLOW_NETWORK=1`) and API credentials (`BV_OPENAI_API_KEY` or `OPENAI_API_KEY`).
+
+Persisted `.bvvi` indexes (format v2) bind `(provider, model, dim, preprocessing)` inside the file header and isolate filenames per provider/model, automatically invalidating incompatible vectors even at equal dimension. Both `--robot-search` and the TUI report the resolved backend identity and refuse to label a failed model selection as successful semantic retrieval.
+
+Hybrid mode retrieves candidates from the active vector backend plus literal prefix evidence, then re-ranks them using graph signals (PageRank, status, impact, priority, recency).
 
 Short, intent-heavy queries (e.g., “benchmarks”, “oauth”) are treated differently on purpose. In hybrid mode bv widens the candidate pool and raises the text weight so quick lookups behave like a precise search, and longer descriptive queries lean more on graph signals for smart tie‑breaking and prioritization. In the default text mode only the literal-match boost applies: the candidate pool stays at `--search-limit` and the weights are never consulted.
 
@@ -4496,6 +4501,8 @@ bv has a comprehensive built-in help system:
 | `BV_NO_GITIGNORE` | Disable automatic ignore-file management for `.bv/` entirely (any non-empty value). See [Automatic `.bv/` ignore handling](#automatic-bv-ignore-handling). | (enabled) |
 | `BV_NO_SAVED_CONFIG` | Any non-empty value disables saved deployment configuration (`--pages`), user-level saved preferences, and user recipe defaults unless explicitly specified. | (unset) |
 | `BV_NO_UPDATE_CHECK` | Skip the TUI's startup release check with `1`/`true`/`yes`/`on`; `0`/`false`/`no`/`off` enables it. Nonempty values override `updates.check` in user config (case-insensitive, trimmed); invalid values skip the check, and empty values preserve config. Explicit `--check-update` / `--update` still work. | (check on) |
+| `BV_OPENAI_API_KEY` | API key for `BV_SEMANTIC_EMBEDDER=openai` (overrides `OPENAI_API_KEY`; never read unless `openai` is selected). | (unset) |
+| `BV_OPENAI_BASE_URL` | Base URL for `BV_SEMANTIC_EMBEDDER=openai` (OpenAI-compatible `/embeddings` endpoint). | `https://api.openai.com/v1` |
 | `BV_OUTPUT_FORMAT` | Default robot output format: `json` or `toon` (overridden by `--format`). | `json` |
 | `BV_PHASE2_TIMEOUT_S` | Override per-metric Phase 2 timeouts (seconds). | (size-based) |
 | `BV_POLL_INTERVAL` | Polling interval for fallback/forced-polling file watching (Go duration like `500ms`/`2s` or integer milliseconds). | `2s` |
@@ -4506,9 +4513,11 @@ bv has a comprehensive built-in help system:
 | `BV_SEARCH_MODE` | Default search mode: `text` or `hybrid` (`--search-mode` overrides). | `text` |
 | `BV_SEARCH_PRESET` | Default hybrid preset: `default`, `bug-hunting`, `sprint-planning`, `impact-first`, `text-only`; setting one implies hybrid mode. | `default` |
 | `BV_SEARCH_WEIGHTS` | JSON weight map for hybrid search; overrides the preset. | (preset) |
-| `BV_SEMANTIC_DIM` | Embedding dimension for the hashed search index. | `384` |
-| `BV_SEMANTIC_EMBEDDER` | Embedding provider for `bv --search` and TUI search. Only `hash` (FNV-1a keyword feature hashing) is implemented; `python-sentence-transformers` and `openai` are reserved names that fail with "not implemented". | `hash` |
-| `BV_SEMANTIC_MODEL` | Model identifier folded into the `hash` embedder's FNV-1a token seed and search index cache filename (and reserved for future non-hash providers). | (empty) |
+| `BV_SEMANTIC_ALLOW_NETWORK` | Explicitly opt in (`1`/`true`) to outbound network requests for semantic search providers (`openai` API calls or non-cached `python-sentence-transformers` model downloads). | `0` (offline) |
+| `BV_SEMANTIC_DIM` | Embedding dimension for semantic search (`384` default for `hash` and `python-sentence-transformers`; `1536` default for `openai` `text-embedding-3-small`). | `384` |
+| `BV_SEMANTIC_EMBEDDER` | Embedding provider for `bv --search` and TUI search: `hash` (offline deterministic FNV-1a keyword feature hashing), `python-sentence-transformers` (local Python subprocess), or `openai` (opt-in HTTP API). | `hash` |
+| `BV_SEMANTIC_MODEL` | Model identifier folded into the `hash` embedder's FNV-1a token seed and search index cache filename, or selecting the model for `python-sentence-transformers` (`all-MiniLM-L6-v2`) and `openai` (`text-embedding-3-small`). | (empty) |
+| `BV_SEMANTIC_PYTHON` | Python interpreter path used by `BV_SEMANTIC_EMBEDDER=python-sentence-transformers`. | `python3` |
 | `BV_SKIP_PHASE2` | Skip all Phase 2 graph metrics (centrality, cycles, critical path, k-core, articulation points, slack) (`1`/`0`). | (disabled) |
 | `BV_TEST_MODE` | Any value: test harness mode; suppresses browser opening, terminal capability queries, and the background worker's idle GC tuning. | (unset) |
 | `BV_THEME` | Pin the TUI palette: `light` or `dark` (overridden by `--theme`). | (auto-detect) |
@@ -4518,6 +4527,7 @@ bv has a comprehensive built-in help system:
 | `BV_WORKER_LOG_LEVEL` | Log level for the background snapshot worker (`none`, `error`, `warn`, `info`, `debug`, `trace`). | `none` |
 | `BV_WORKER_METRICS` | Truthy value: the background worker records its own metrics. | (off) |
 | `BV_WORKER_TRACE` | Path to a trace file the background worker appends to. | (off) |
+| `OPENAI_API_KEY` | Fallback API key for `BV_SEMANTIC_EMBEDDER=openai` when `BV_OPENAI_API_KEY` is unset (never read unless `openai` is selected). | (unset) |
 | `SOURCE_DATE_EPOCH` | Unix epoch timestamp (seconds) pinning robot report timestamps and running timeout-raced metrics to deterministic completion. | (unset) |
 | `TOON_DEFAULT_FORMAT` | Fallback robot output format (`json` or `toon`) when `--format` and `BV_OUTPUT_FORMAT` are unset. | (unset) |
 | `TOON_INDENT` | Indentation width (0–16) passed to TOON encoding. | (default) |

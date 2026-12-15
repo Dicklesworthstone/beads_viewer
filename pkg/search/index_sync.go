@@ -14,19 +14,23 @@ import (
 )
 
 // DefaultIndexPath returns the default semantic index path under the given project directory.
-// The filename is keyed by provider(+model)+dim to avoid mixing incompatible embeddings.
+// The filename is keyed by provider, model, preprocessing, and dim to isolate persisted vectors.
 func DefaultIndexPath(projectDir string, cfg EmbeddingConfig) string {
-	cfg = cfg.Normalized()
-	provider := cfg.Provider
-	if provider == "" {
-		provider = ProviderHash
+	identity := cfg.ResolvedIdentity()
+	safeProvider := sanitizeFilenameSlug(string(identity.Provider), "hash")
+	if identity.Provider == ProviderHash {
+		if identity.Model == "" {
+			return filepath.Join(projectDir, ".bv", "semantic", fmt.Sprintf("index-%s-%d.bvvi", safeProvider, identity.Dim))
+		}
+		safeModel := sanitizeModelFilenameSlug(identity.Model)
+		return filepath.Join(projectDir, ".bv", "semantic", fmt.Sprintf("index-%s-%s-%d.bvvi", safeProvider, safeModel, identity.Dim))
 	}
-	safeProvider := sanitizeFilenameSlug(string(provider), "hash")
-	if cfg.Model == "" {
-		return filepath.Join(projectDir, ".bv", "semantic", fmt.Sprintf("index-%s-%d.bvvi", safeProvider, cfg.Dim))
+	safeModel := sanitizeModelFilenameSlug(identity.Model)
+	if safeModel == "" {
+		safeModel = "default"
 	}
-	safeModel := sanitizeModelFilenameSlug(cfg.Model)
-	return filepath.Join(projectDir, ".bv", "semantic", fmt.Sprintf("index-%s-%s-%d.bvvi", safeProvider, safeModel, cfg.Dim))
+	return filepath.Join(projectDir, ".bv", "semantic",
+		fmt.Sprintf("index-%s-%s-%s-%d.bvvi", safeProvider, safeModel, identity.ShortDigest(), identity.Dim))
 }
 
 // IndexPathForScope returns the semantic index path for an optional scopeKey
@@ -141,6 +145,99 @@ func LoadOrNewVectorIndex(path string, dim int) (*VectorIndex, bool, error) {
 
 	// If rename failed (e.g. permissions), we return the original error
 	return nil, false, fmt.Errorf("load vector index (and backup failed): %w", err)
+}
+
+// LoadOrNewVectorIndexForIdentity loads an existing vector index only when its
+// stored dimension AND full EmbedderIdentity (provider, model, preprocessing)
+// match expected. Any mismatch — including a different model at equal dimension
+// or a legacy v1 file without stored identity — invalidates the incompatible
+// file (backing it up before rebuild) and returns a fresh identified index.
+func LoadOrNewVectorIndexForIdentity(path string, expected EmbedderIdentity) (*VectorIndex, bool, error) {
+	expected = expected.Normalized()
+	if err := expected.Validate(); err != nil {
+		return nil, false, err
+	}
+	idx, err := LoadVectorIndex(path)
+	if err == nil && idx.Dim == expected.Dim && idx.Identity.Equals(expected) {
+		metrics.SearchCache.Hit()
+		return idx, true, nil
+	}
+	mismatch := false
+	if err == nil {
+		mismatch = true
+		if idx.Dim != expected.Dim {
+			err = fmt.Errorf("index dim %d does not match requested dim %d", idx.Dim, expected.Dim)
+		} else {
+			err = fmt.Errorf("index identity %q does not match requested identity %q", idx.Identity.String(), expected.String())
+		}
+	}
+	metrics.SearchCache.Miss()
+
+	if os.IsNotExist(err) {
+		return NewVectorIndexWithIdentity(expected.Dim, expected), false, nil
+	}
+
+	suffix := ".corrupt-"
+	if mismatch {
+		suffix = ".incompatible-"
+	}
+	backupPath := path + suffix + fmt.Sprintf("%d", time.Now().UnixNano())
+	if renameErr := os.Rename(path, backupPath); renameErr == nil {
+		return NewVectorIndexWithIdentity(expected.Dim, expected), false, nil
+	}
+	return nil, false, fmt.Errorf("load vector index (and backup failed): %w", err)
+}
+
+// SemanticIndexSession captures the shared result of constructing an embedder,
+// opening/validating its isolated persisted index, and synchronizing documents.
+// Both robot search and the TUI use OpenAndSyncSemanticIndex so provider
+// validation, invalidation, and backend identity reporting stay identical.
+type SemanticIndexSession struct {
+	Embedder  Embedder
+	Identity  EmbedderIdentity
+	Index     *VectorIndex
+	IndexPath string
+	Loaded    bool
+	Stats     IndexSyncStats
+}
+
+// OpenAndSyncSemanticIndex resolves the configured embedder, opens or creates
+// an identity-bound VectorIndex (invalidating incompatible vectors on model,
+// provider, preprocessing, or dimension mismatch), and syncs docs into it.
+func OpenAndSyncSemanticIndex(ctx context.Context, cfg EmbeddingConfig, indexPath string, skipDisk bool, docs map[string]string, batchSize int) (SemanticIndexSession, error) {
+	embedder, err := NewEmbedderFromConfig(cfg)
+	if err != nil {
+		return SemanticIndexSession{}, err
+	}
+	identity := IdentityOf(embedder)
+
+	var (
+		idx    *VectorIndex
+		loaded bool
+	)
+	if skipDisk || strings.TrimSpace(indexPath) == "" {
+		indexPath = ""
+		idx = NewVectorIndexWithIdentity(identity.Dim, identity)
+	} else {
+		idx, loaded, err = LoadOrNewVectorIndexForIdentity(indexPath, identity)
+		if err != nil {
+			return SemanticIndexSession{}, err
+		}
+	}
+
+	stats, err := SyncVectorIndex(ctx, idx, embedder, docs, batchSize)
+	if err != nil {
+		return SemanticIndexSession{}, err
+	}
+
+	return SemanticIndexSession{
+		Embedder:  embedder,
+		Identity:  identity,
+		Index:     idx,
+		IndexPath: indexPath,
+		Loaded:    loaded,
+		Stats:     stats,
+	}, nil
 }
 
 // SyncVectorIndex updates idx to match docs using embedder, incrementally embedding only changed items.

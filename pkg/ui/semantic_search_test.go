@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -2037,5 +2038,124 @@ func BenchmarkDotFloat32(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = dotFloat32(a, bVec)
+	}
+}
+
+func TestTUISemanticBackendIdentityInvalidationAndFailureLabeling(t *testing.T) {
+	issues := []model.Issue{
+		{ID: "AUTH-1", Title: "Fix OAuth login redirect", Status: model.StatusOpen},
+		{ID: "DB-1", Title: "Optimize SQLite checkpoint", Status: model.StatusOpen},
+	}
+
+	sharedPath := filepath.Join(t.TempDir(), "tui-shared.bvvi")
+	cfgAlpha := search.EmbeddingConfig{Provider: search.ProviderHash, Model: "model-alpha", Dim: 16}
+	cfgBeta := search.EmbeddingConfig{Provider: search.ProviderHash, Model: "model-beta", Dim: 16}
+
+	m := NewModel(issues, nil, "")
+	m.width = 140
+	m.height = 40
+	m.semanticSearchEnabled = true
+	m.list.Filter = m.semanticSearch.Filter
+	m.list.SetFilterText("oauth")
+	m.list.SetFilterState(list.FilterApplied)
+
+	// 1. Build with model-alpha and save to sharedPath.
+	m.semanticIndexBuilding = true
+	m.semanticIndexBuildGen = 1
+	m.semanticIndexBuildData = m.semanticDataGeneration
+	rawAlpha := BuildSemanticIndexAtPathCmd(issues, m.semanticDataGeneration, 1, cfgAlpha, sharedPath)()
+	msgAlpha, ok := rawAlpha.(SemanticIndexReadyMsg)
+	if !ok || msgAlpha.Error != nil {
+		t.Fatalf("model-alpha build failed: %T %+v", rawAlpha, rawAlpha)
+	}
+	if err := msgAlpha.Index.Save(sharedPath); err != nil {
+		t.Fatalf("Save(model-alpha): %v", err)
+	}
+	updated, _ := m.Update(msgAlpha)
+	m = updated.(*Model)
+	if !strings.Contains(m.statusMsg, "hash/model-alpha") {
+		t.Fatalf("statusMsg %q did not identify backend hash/model-alpha", m.statusMsg)
+	}
+	m.statusMsg = ""
+	footerAlpha := m.renderFooter()
+	if !strings.Contains(footerAlpha, "hash/model-alpha") {
+		t.Fatalf("footer badge did not identify backend hash/model-alpha: %q", footerAlpha)
+	}
+
+	// 2. Reopen exact same index path with model-beta at EQUAL dimension (16):
+	//    must invalidate incompatible model-alpha vectors and identify model-beta.
+	m.semanticIndexBuilding = true
+	m.semanticIndexBuildGen = 2
+	m.semanticIndexBuildData = m.semanticDataGeneration
+	rawBeta := BuildSemanticIndexAtPathCmd(issues, m.semanticDataGeneration, 2, cfgBeta, sharedPath)()
+	msgBeta, ok := rawBeta.(SemanticIndexReadyMsg)
+	if !ok || msgBeta.Error != nil {
+		t.Fatalf("model-beta build failed: %T %+v", rawBeta, rawBeta)
+	}
+	if msgBeta.Loaded {
+		t.Fatal("TUI failed to invalidate incompatible model-alpha vectors at equal dimension")
+	}
+	if msgBeta.Stats.Embedded != len(issues) {
+		t.Fatalf("TUI embedded = %d, want %d after invalidation", msgBeta.Stats.Embedded, len(issues))
+	}
+	if msgBeta.Identity.Model != "model-beta" {
+		t.Fatalf("TUI identity model = %q, want model-beta", msgBeta.Identity.Model)
+	}
+	updated, _ = m.Update(msgBeta)
+	m = updated.(*Model)
+	if !strings.Contains(m.statusMsg, "hash/model-beta") {
+		t.Fatalf("statusMsg %q did not identify backend hash/model-beta", m.statusMsg)
+	}
+	m.statusMsg = ""
+	footerBeta := m.renderFooter()
+	if !strings.Contains(footerBeta, "hash/model-beta") {
+		t.Fatalf("footer badge did not identify backend hash/model-beta: %q", footerBeta)
+	}
+
+	// 3. Failed model selection must NOT be labeled successful semantic retrieval.
+	t.Setenv(search.EnvSemanticEmbedder, string(search.ProviderOpenAI))
+	t.Setenv(search.EnvSemanticAllowNetwork, "")
+	m.semanticIndexBuilding = true
+	m.semanticIndexBuildGen = 3
+	m.semanticIndexBuildData = m.semanticDataGeneration
+	rawFail := BuildSemanticIndexCmd(issues, m.semanticDataGeneration, 3)()
+	msgFail, ok := rawFail.(SemanticIndexReadyMsg)
+	if !ok || msgFail.Error == nil {
+		t.Fatalf("expected failed OpenAI selection without network opt-in, got %+v", rawFail)
+	}
+	updated, _ = m.Update(msgFail)
+	m = updated.(*Model)
+	if m.semanticSearchEnabled {
+		t.Fatal("failed model selection left semanticSearchEnabled=true")
+	}
+	if !m.statusIsError {
+		t.Fatal("failed model selection did not set statusIsError=true")
+	}
+	if m.semanticSearch.Snapshot().Ready {
+		t.Fatal("failed model selection left stale ready semantic index active")
+	}
+	m.statusMsg = ""
+	footerFailed := m.renderFooter()
+	if strings.Contains(footerFailed, "semantic") {
+		t.Fatalf("failed model selection still rendered semantic badge: %q", footerFailed)
+	}
+
+	// 4. Query-time embedder failure must NOT display a successful semantic badge.
+	m.semanticSearchEnabled = true
+	m.semanticSearchIdentity = cfgBeta.ResolvedIdentity()
+	m.semanticFilterBuilding = true
+	m.semanticFilterDataGen = m.semanticDataGeneration
+	m.semanticFilterQueryGen = m.semanticQueryGeneration
+	updated, _ = m.Update(SemanticFilterResultMsg{
+		DataGeneration:  m.semanticDataGeneration,
+		QueryGeneration: m.semanticQueryGeneration,
+		Term:            "oauth",
+		Error:           context.DeadlineExceeded,
+	})
+	m = updated.(*Model)
+	m.statusMsg = ""
+	footerQueryErr := m.renderFooter()
+	if !strings.Contains(footerQueryErr, "fuzzy (semantic error)") {
+		t.Fatalf("failed semantic query did not mark error badge, got: %q", footerQueryErr)
 	}
 }

@@ -57,6 +57,14 @@ func hashModelSeed(model string) uint64 {
 func (*HashEmbedder) Provider() Provider { return ProviderHash }
 func (h *HashEmbedder) Dim() int         { return h.dim }
 func (h *HashEmbedder) Model() string    { return h.model }
+func (h *HashEmbedder) Identity() EmbedderIdentity {
+	return EmbedderIdentity{
+		Provider:      ProviderHash,
+		Model:         h.model,
+		Dim:           h.dim,
+		Preprocessing: PreprocessingHashV1,
+	}
+}
 
 func (h *HashEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	seed := h.seed

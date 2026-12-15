@@ -14,12 +14,17 @@ import (
 // Supported variables:
 //   - BV_SEMANTIC_EMBEDDER: embedding provider (default: "hash")
 //   - BV_SEMANTIC_MODEL: model identifier (provider-specific, optional)
-//   - BV_SEMANTIC_DIM: embedding dimension (default: DefaultEmbeddingDim)
+//   - BV_SEMANTIC_DIM: embedding dimension (provider default if unset/invalid)
+//   - BV_SEMANTIC_ALLOW_NETWORK: explicit opt-in ("1"/"true") for network access
+//   - BV_SEMANTIC_PYTHON: Python executable for python-sentence-transformers
+//   - BV_OPENAI_API_KEY / OPENAI_API_KEY: API key for openai (read only when provider=openai)
+//   - BV_OPENAI_BASE_URL: OpenAI-compatible API base URL (read only when provider=openai)
 func EmbeddingConfigFromEnv() EmbeddingConfig {
 	provider := strings.ToLower(strings.TrimSpace(env.SemanticEmbedder.Get()))
 	cfg := EmbeddingConfig{
-		Provider: Provider(provider),
-		Model:    strings.TrimSpace(env.SemanticModel.Get()),
+		Provider:     Provider(provider),
+		Model:        strings.TrimSpace(env.SemanticModel.Get()),
+		AllowNetwork: env.SemanticAllowNetwork.Bool(),
 	}
 	if dimStr := env.SemanticDim.Get(); dimStr != "" {
 		if dim, err := strconv.Atoi(dimStr); err == nil {
@@ -28,6 +33,16 @@ func EmbeddingConfigFromEnv() EmbeddingConfig {
 	}
 	if cfg.Provider == "" {
 		cfg.Provider = ProviderHash
+	}
+	switch cfg.Provider {
+	case ProviderPythonSentenceTransformers:
+		cfg.PythonBin = strings.TrimSpace(env.SemanticPython.Get())
+	case ProviderOpenAI:
+		cfg.APIKey = strings.TrimSpace(env.SemanticOpenAIAPIKey.Get())
+		if cfg.APIKey == "" {
+			cfg.APIKey = strings.TrimSpace(env.OpenAIAPIKey.Get())
+		}
+		cfg.BaseURL = strings.TrimSpace(env.SemanticOpenAIBaseURL.Get())
 	}
 	return cfg.Normalized()
 }
@@ -39,11 +54,12 @@ func NewEmbedderFromConfig(cfg EmbeddingConfig) (Embedder, error) {
 	case "", ProviderHash:
 		return NewHashEmbedderWithModel(cfg.Dim, cfg.Model), nil
 	case ProviderPythonSentenceTransformers:
-		return nil, fmt.Errorf("semantic embedder %q not implemented (mvp placeholder); set %s=%q for deterministic fallback", cfg.Provider, EnvSemanticEmbedder, ProviderHash)
+		return NewPythonSentenceTransformersEmbedder(cfg)
 	case ProviderOpenAI:
-		return nil, fmt.Errorf("semantic embedder %q not implemented (placeholder); set %s=%q for deterministic fallback", cfg.Provider, EnvSemanticEmbedder, ProviderHash)
+		return NewOpenAIEmbedder(cfg)
 	default:
-		return nil, fmt.Errorf("unknown semantic embedder %q; expected %q", cfg.Provider, ProviderHash)
+		return nil, fmt.Errorf("unknown semantic embedder %q; expected %q, %q, or %q",
+			cfg.Provider, ProviderHash, ProviderPythonSentenceTransformers, ProviderOpenAI)
 	}
 }
 
