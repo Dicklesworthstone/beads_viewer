@@ -2814,6 +2814,14 @@ type Model struct {
 	isGraphView                   bool
 	isActionableView              bool
 	isHistoryView                 bool
+	isTreeView                    bool // True when main issue panel is using collapsible tree presentation (#218)
+	treeDetailsEnabled            bool // True when details are toggled on in tree presentation (#218)
+	treeDetailIssueID             string
+	treeSavedFlatSplit            bool
+	treeSavedFlatSplitOverride    bool
+	treeSavedFlatSplitWant        bool
+	treeSavedFlatShowDetails      bool
+	treeHasSavedFlatLayout        bool
 	showDetails                   bool
 	showHelp                      bool
 	helpScroll                    int // Scroll offset for help overlay
@@ -3683,6 +3691,7 @@ func (m *Model) refilterListSynchronously(filterState list.FilterState, filterTe
 	if !m.selectVisibleListItemByID(selectedID) && len(m.list.VisibleItems()) > 0 {
 		m.list.Select(0)
 	}
+	m.refreshTreeViewIfActive()
 }
 
 // replaceListPresentation installs detached IssueItem values without changing
@@ -6107,7 +6116,8 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.pendingSelectedID = ""
 		}
 		m.updateListDelegate()
-		if m.isSplitView || m.showDetails || (m.effectiveUnderlyingFocus() == focusFlowMatrix && m.flowDetailID != "") {
+		m.refreshTreeViewIfActive()
+		if m.isSplitView || m.showDetails || (m.isTreeView && m.treeDetailsEnabled) || (m.effectiveUnderlyingFocus() == focusFlowMatrix && m.flowDetailID != "") {
 			m.updateViewportContent()
 		}
 		return m, tea.Batch(cmd, m.pendingSemanticFilterCmd())
@@ -6370,6 +6380,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			currentTerm := m.list.FilterInput.Value()
 			if m.semanticSearchEnabled && currentTerm == msg.Term {
 				m.applySemanticScores(msg.Term)
+				m.refreshTreeViewIfActive()
 			}
 		} else if m.semanticSearch != nil {
 			m.semanticSearch.ClearPending()
@@ -6584,7 +6595,10 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if visible := len(m.list.VisibleItems()); visible > 0 && m.list.Index() >= visible {
 			m.list.Select(0)
 		}
-		if m.isSplitView || m.showDetails || (underlyingFocus == focusFlowMatrix && m.flowDetailID != "") {
+		if m.isTreeView || underlyingFocus == focusTree || m.tree.IsBuilt() {
+			m.refreshTreeView()
+		}
+		if m.isSplitView || m.showDetails || (m.isTreeView && m.treeDetailsEnabled) || (underlyingFocus == focusFlowMatrix && m.flowDetailID != "") {
 			m.updateViewportContent()
 		}
 
@@ -7328,7 +7342,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		// If the tree view is active or already built, rebuild it from the new snapshot
 		// while preserving user state (selection + persisted expand/collapse) and repo scope (bv-6n4c).
-		if underlyingFocus == focusTree || m.tree.IsBuilt() {
+		if m.isTreeView || underlyingFocus == focusTree || m.tree.IsBuilt() {
 			m.refreshTreeView()
 		}
 		if underlyingFocus == focusFlowMatrix {
@@ -7346,7 +7360,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.refreshLabelViews(underlyingFocus)
 
 		// Refresh detail pane if visible
-		if m.isSplitView || m.showDetails || (underlyingFocus == focusFlowMatrix && m.flowDetailID != "") {
+		if m.isSplitView || m.showDetails || (m.isTreeView && m.treeDetailsEnabled) || (underlyingFocus == focusFlowMatrix && m.flowDetailID != "") {
 			m.updateViewportContent()
 		}
 		if oldSnapshot != nil && oldSnapshot.hasPooledIssues() {
@@ -7889,7 +7903,10 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if visible := len(m.list.VisibleItems()); visible > 0 && m.list.Index() >= visible {
 			m.list.Select(0)
 		}
-		if m.isSplitView || m.showDetails || (underlyingFocus == focusFlowMatrix && m.flowDetailID != "") {
+		if m.isTreeView || underlyingFocus == focusTree || m.tree.IsBuilt() {
+			m.refreshTreeView()
+		}
+		if m.isSplitView || m.showDetails || (m.isTreeView && m.treeDetailsEnabled) || (underlyingFocus == focusFlowMatrix && m.flowDetailID != "") {
 			m.updateViewportContent()
 		}
 		if oldSnapshot != nil && oldSnapshot.hasPooledIssues() {
@@ -8818,8 +8835,8 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-		// Hybrid search toggle/preset cycle (bv-xbar.6)
-		if m.focused == focusList {
+		// Hybrid search toggle/preset cycle (bv-xbar.6, #218)
+		if m.focused == focusList || m.focused == focusTree {
 			switch msg.String() {
 			case "H":
 				if m.list.FilterState() == list.Filtering {
@@ -8873,6 +8890,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 				}
 				m.updateListDelegate()
+				m.refreshTreeViewIfActive()
 				return m, tea.Batch(cmds...)
 			case "alt+h", "alt+H":
 				m.statusIsError = false
@@ -8902,12 +8920,13 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 				}
 				m.updateListDelegate()
+				m.refreshTreeViewIfActive()
 				return m, tea.Batch(cmds...)
 			}
 		}
 
-		// Semantic search toggle (bv-9gf.3)
-		if msg.String() == "ctrl+s" && m.focused == focusList {
+		// Semantic search toggle (bv-9gf.3, #218)
+		if msg.String() == "ctrl+s" && (m.focused == focusList || m.focused == focusTree) {
 			m.statusIsError = false
 			m.semanticSearchEnabled = !m.semanticSearchEnabled
 			if m.semanticSearchEnabled {
@@ -8951,6 +8970,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 
 			m.updateListDelegate()
+			m.refreshTreeViewIfActive()
 			if pendingCmd := m.pendingSemanticFilterCmd(); pendingCmd != nil {
 				cmds = append(cmds, pendingCmd)
 			}
@@ -9099,6 +9119,17 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 			case "esc":
 				// Escape closes modals and goes back
+				if m.isTreeView && m.focused == focusDetail {
+					if m.treeDetailsSplitActive() {
+						m.focused = focusTree
+					} else {
+						m.treeDetailsEnabled = false
+						m.tree.SetExternalDetailShown(false)
+						m.focused = focusTree
+						m.applyContentSizing()
+					}
+					return m, nil
+				}
 				if m.showDetails && !m.isSplitView {
 					m.showDetails = false
 					m.focused = focusList
@@ -9247,7 +9278,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 						m.statusIsError = false
 						return m, nil
 					}
-					m.focused = focusList
+					m.exitTreeToFlatList()
 					return m, nil
 				}
 				// Close the sprint dashboard if open (bv-161); the global esc
@@ -9285,6 +9316,17 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 
 			case "tab":
+				if m.isTreeView && (m.focused == focusTree || m.focused == focusDetail) {
+					if m.treeDetailsEnabled {
+						if m.focused == focusTree {
+							m.focused = focusDetail
+							m.syncTreeSelectionToDetail(false)
+						} else {
+							m.focused = focusTree
+						}
+					}
+					return m, nil
+				}
 				if m.isSplitView && !m.isBoardView && (m.focused == focusList || m.focused == focusDetail) {
 					if m.focused == focusList {
 						m.focused = focusDetail
@@ -9298,7 +9340,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// divider sits before the detail panel, which grows (#214).
 				if m.focused == focusInsights {
 					m.insightsPanel.WidenDetailPanel()
-				} else if m.isSplitView {
+				} else if m.isSplitView || m.treeDetailsSplitActive() {
 					m.splitPaneRatio -= 0.05
 					if m.splitPaneRatio < 0.2 {
 						m.splitPaneRatio = 0.2
@@ -9311,7 +9353,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// detail panel shrinks (#214).
 				if m.focused == focusInsights {
 					m.insightsPanel.NarrowDetailPanel()
-				} else if m.isSplitView {
+				} else if m.isSplitView || m.treeDetailsSplitActive() {
 					m.splitPaneRatio += 0.05
 					if m.splitPaneRatio > 0.8 {
 						m.splitPaneRatio = 0.8
@@ -9661,15 +9703,18 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.timeTravelMode {
 					m.tree.SetReadOnly(true)
 				}
-				// Tree uses h/l for nav — intercept those.
-				// "g" handled via gg-combo (bv-6fm0): gg jumps to top, single g -> graph.
-				// "b" / "m" toggle Hierarchy <-> Blocking tree mode.
+				// Tree presentation of the main issue list (#218):
+				// - Keeps tree expand/collapse & Hierarchy/Blocking navigation (h/l/arrows/enter/space/X/Z/b/m)
+				// - Shares main-list filtering (o/c/r/L/w/'), search (/), sorting (s/S), details (\, Tab),
+				//   and issue actions (O/C/y/Y/x/W/V/+/-/t/T/n/N/!) without leaving tree presentation.
+				// - "g" handled via gg-combo (bv-6fm0): gg jumps to top, single g -> graph.
 				switch keyStr {
 				case "g":
 					// gg-combo logic (bv-6fm0)
 					if m.pendingComboKey == "g" && m.pendingComboFocus == focusTree && time.Since(m.pendingComboTime) < comboTimeout {
 						// Second g within window: gg-combo (jump to top)
 						m.tree.JumpToTop()
+						m.syncTreeSelectionToDetail(true)
 						m.pendingComboKey = ""
 						m.pendingComboTime = time.Time{}
 						viewToggleHandled = true
@@ -9683,7 +9728,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 				case "h", "l",
 					"j", "k", "left", "right", "up", "down",
-					"home", "G", "end", "o", "X", "Z", "E", "esc",
+					"home", "G", "end", "X", "Z", "E", "esc",
 					"b", "m",
 					"d", "\\", "|", "ctrl+j", "ctrl+k",
 					"enter", " ", "tab",
@@ -9692,6 +9737,41 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.pendingComboKey = ""
 					m = m.handleTreeKeys(msg)
 					viewToggleHandled = true
+				case "o", "c", "r", "s", "S", "n", "N":
+					m.pendingComboKey = ""
+					m, cmd = m.handleListKeys(msg)
+					if cmd != nil {
+						cmds = append(cmds, cmd)
+					}
+					viewToggleHandled = true
+				case "L":
+					// Label picker inside tree presentation (`l` stays expand/move-to-child)
+					m.pendingComboKey = ""
+					scopedIssues := m.candidateScopedIssues()
+					if len(scopedIssues) > 0 {
+						labelExtraction := analysis.ExtractLabels(scopedIssues)
+						labelCounts := extractLabelCounts(labelExtraction.Stats)
+						m.labelPicker.SetLabels(labelExtraction.Labels, labelCounts)
+						m.labelPicker.Reset()
+						m.labelPicker.SetSize(m.width, m.height-1)
+						m.recordSavedViewFocus()
+						m.showLabelPicker = true
+						m.focused = m.restoreTopModalOrListFocus()
+						focusCmd := m.beginEmbeddedTextInputSession(
+							embeddedTextInputLabelPicker,
+							m.labelPicker.Focus(),
+						)
+						cmds = append(cmds, focusCmd, m.pendingSemanticFilterCmd())
+					}
+					viewToggleHandled = true
+				case "/":
+					m.pendingComboKey = ""
+					if m.recipeGroupingActive() {
+						m.listDataGeneration++
+						m.list.SetItems(append([]list.Item(nil), m.recipeListItems...))
+						m.updateSemanticIDs(m.recipeListItems)
+					}
+					// Allow '/' to fall through to m.list.Update(msg) below.
 				case "W":
 					m.pendingComboKey = ""
 					m.handleTreeWhatIfBatchKey()
@@ -9841,7 +9921,11 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				case "Y":
 					return m, m.copyFocusedIssueTrackerCommandCmd()
 				case "W":
-					m.handleListWhatIfBatchKey()
+					if m.isTreeView {
+						m.handleTreeWhatIfBatchKey()
+					} else {
+						m.handleListWhatIfBatchKey()
+					}
 					m.updateViewportContent()
 					return m, nil
 				case "B":
@@ -9994,20 +10078,11 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 
 			case "E":
-				// Toggle hierarchical tree view (bv-gllx)
-				if m.focused == focusTree {
-					m.exitTreeView()
-					m.focused = focusList
+				// Toggle collapsible tree presentation of the main issue panel (#218)
+				if m.isTreeView || m.focused == focusTree {
+					m.exitTreeToFlatList()
 				} else {
-					m.exitInsightsView()
-					m.exitGraphView()
-					m.exitBoardView()
-					m.exitActionableView()
-					m.exitHistoryView()
-					m.isSprintView = false
-					m.showVelocityComparison = false
-					m.refreshTreeView()
-					m.focused = focusTree
+					m.enterTreePresentation()
 				}
 				return m, nil
 
@@ -10247,13 +10322,15 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, m.copyIssueIDByIDCmd(issuePtr.ID)
 
 			case "\\", "|":
-				if m.focused == focusList || m.focused == focusDetail {
+				if m.isTreeView && (m.focused == focusTree || m.focused == focusDetail) {
+					m.toggleTreeDetails()
+				} else if m.focused == focusList || m.focused == focusDetail {
 					m.ToggleSplitView()
 				}
 				return m, nil
 
 			case "+", "-":
-				if m.focused == focusList || m.focused == focusDetail {
+				if m.focused == focusList || m.focused == focusDetail || m.focused == focusTree {
 					action := "accept"
 					if keyStr == "-" {
 						action = "ignore"
@@ -10541,7 +10618,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.ready = true
 		m.applyContentSizing() // also refreshes the pre-rendered sprint dashboard
-		if m.isSplitView {
+		if m.isSplitView || (m.isTreeView && m.treeDetailsEnabled) {
 			m.updateViewportContent()
 		}
 		if m.showHelp {
@@ -10565,9 +10642,14 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	// Update list for navigation, but NOT for WindowSizeMsg
 	// (we handle sizing ourselves to account for header/footer)
-	// Only forward keyboard messages to list when list has focus (bv-hmkz fix)
-	// This prevents j/k keys in detail view from changing list selection
-	if m.focused == focusList {
+	// Only forward keyboard messages to list when list has focus (bv-hmkz fix),
+	// OR when tree presentation is actively using the shared list search pipeline (#218).
+	treeListSearchActive := m.focused == focusTree && (m.list.FilterState() == list.Filtering ||
+		(func() bool {
+			km, ok := msg.(tea.KeyMsg)
+			return ok && km.String() == "/"
+		})())
+	if m.focused == focusList || treeListSearchActive {
 		wasFiltering := m.list.FilterState() != list.Unfiltered
 		if _, isWindowSize := msg.(tea.WindowSizeMsg); !isWindowSize {
 			m.list, cmd = m.list.Update(msg)
@@ -10619,6 +10701,9 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.updateListDelegate()
+		if treeListSearchActive {
+			m.refreshTreeView()
+		}
 	}
 
 	// Update viewport if list selection changed in split view
@@ -12086,59 +12171,63 @@ func (m *Model) handleListWhatIfBatchToggle(sel *model.Issue) {
 	m.statusIsError = false
 }
 
-// handleTreeKeys handles keyboard input when tree view is focused (bv-gllx)
+// handleTreeKeys handles keyboard input when tree view is focused (#218).
 func (m *Model) handleTreeKeys(msg tea.KeyMsg) *Model {
 	switch msg.String() {
 	case "j", "down":
 		m.tree.MoveDown()
+		m.syncTreeSelectionToDetail(true)
 	case "k", "up":
 		m.tree.MoveUp()
+		m.syncTreeSelectionToDetail(true)
 	case "enter", " ":
 		m.tree.ToggleExpand()
+		m.syncTreeSelectionToDetail(false)
 	case "h", "left":
 		m.tree.CollapseOrJumpToParent()
+		m.syncTreeSelectionToDetail(true)
 	case "l", "right":
 		m.tree.ExpandOrMoveToChild()
+		m.syncTreeSelectionToDetail(true)
 	case "home":
 		m.tree.JumpToTop()
+		m.syncTreeSelectionToDetail(true)
 	case "G", "end":
 		m.tree.JumpToBottom()
-	case "o", "X":
+		m.syncTreeSelectionToDetail(true)
+	case "X":
 		m.tree.ExpandAll()
+		m.syncTreeSelectionToDetail(false)
 	case "Z":
 		m.tree.CollapseAll()
+		m.syncTreeSelectionToDetail(true)
 	case "b", "m":
 		m.tree.CycleMode()
+		m.syncTreeSelectionToDetail(true)
 		m.statusMsg = "🌳 Tree mode: " + m.tree.ModeName()
 		m.statusIsError = false
 	case "d", "\\", "|":
-		m.tree.ToggleDetail()
-		if m.tree.IsDetailShown() {
-			detailMode, _, _, _, _ := m.tree.detailLayout()
-			if detailMode == treeDetailHidden {
-				m.statusMsg = "🌳 Tree details enabled (widen terminal to display)"
-			} else {
-				m.statusMsg = "🌳 Tree details shown (d/\\ hide • ctrl+j/k scroll)"
-			}
-		} else {
-			m.statusMsg = "🌳 Tree details hidden"
-		}
-		m.statusIsError = false
+		m.toggleTreeDetails()
 	case "ctrl+j":
-		if m.tree.IsDetailShown() {
+		if m.treeDetailsEnabled {
+			m.viewport.LineDown(3)
+		} else if m.tree.IsDetailShown() {
 			m.tree.DetailScrollDown(3)
 		}
 	case "ctrl+k":
-		if m.tree.IsDetailShown() {
+		if m.treeDetailsEnabled {
+			m.viewport.LineUp(3)
+		} else if m.tree.IsDetailShown() {
 			m.tree.DetailScrollUp(3)
 		}
 	case "ctrl+d", "pgdown":
 		m.tree.PageDown()
+		m.syncTreeSelectionToDetail(true)
 	case "ctrl+u", "pgup":
 		m.tree.PageUp()
+		m.syncTreeSelectionToDetail(true)
 	case "E":
-		m.exitTreeView()
-		m.focused = focusList
+		m.exitTreeToFlatList()
 	case "esc":
 		if m.tree.HasWhatIfBatch() {
 			m.tree.ClearWhatIfBatch()
@@ -12146,23 +12235,14 @@ func (m *Model) handleTreeKeys(msg tea.KeyMsg) *Model {
 			m.statusIsError = false
 			return m
 		}
-		// Return to list view
-		m.exitTreeView()
-		m.focused = focusList
+		// Return to flat list presentation preserving active filters & selection.
+		m.exitTreeToFlatList()
 	case "tab":
-		// Toggle detail panel (sync selection and jump to detail)
-		if selected := m.tree.SelectedIssue(); selected != nil {
-			m.exitTreeView()
-			m.revealRecipeIssue(selected.ID)
-			// Sync detail panel with tree selection
-			m.selectListIssueByID(selected.ID)
-			m.syncListWhatIfBatch()
-			m.updateViewportContent()
+		// When details are enabled, Tab switches focus between the tree and details.
+		// When details are disabled, Tab must not enable them implicitly (#218).
+		if m.treeDetailsEnabled {
 			m.focused = focusDetail
-			if !m.isSplitView {
-				m.showDetails = true
-				m.viewport.GotoTop()
-			}
+			m.syncTreeSelectionToDetail(false)
 		}
 	}
 	return m
@@ -13303,7 +13383,7 @@ func (m *Model) handleRecipePickerKeys(msg tea.KeyMsg) *Model {
 			m.showVelocityComparison = false
 			m.setActiveRecipe(selected)
 			m.applyRecipe(selected)
-			if !m.isBoardView && !m.isGraphView {
+			if !m.isBoardView && !m.isGraphView && !m.isTreeView {
 				m.exitInsightsView()
 				m.exitActionableView()
 				m.exitTreeView()
@@ -13331,6 +13411,182 @@ func (m *Model) restoreFocusFromRepoPicker() focus {
 	return m.validateViewFocus(m.focusBeforeRepoPicker)
 }
 
+func (m *Model) visibleListIssues() []model.Issue {
+	source := m.list.VisibleItems()
+	if m.list.FilterState() == list.Unfiltered && m.recipeGroupingActive() && len(m.recipeListItems) > 0 {
+		source = m.recipeListItems
+	}
+	issues := make([]model.Issue, 0, len(source))
+	for _, raw := range source {
+		if ii, ok := raw.(IssueItem); ok {
+			if live := m.resolveLiveIssue(ii.Issue.ID, nil); live != nil {
+				issues = append(issues, *live)
+			} else {
+				issues = append(issues, ii.Issue)
+			}
+		}
+	}
+	return issues
+}
+
+func (m *Model) treeFilterSummary() string {
+	var parts []string
+	if m.activeRecipe != nil && m.activeRecipe.Name != "" {
+		parts = append(parts, "recipe:"+m.activeRecipe.Name)
+	} else if m.currentFilter != "" && m.currentFilter != "all" {
+		parts = append(parts, m.currentFilter)
+	}
+	if m.workspaceMode && m.activeRepos != nil {
+		parts = append(parts, fmt.Sprintf("repos:%d/%d", len(m.activeRepos), len(m.availableRepos)))
+	}
+	if m.list.FilterState() != list.Unfiltered {
+		if term := strings.TrimSpace(m.list.FilterInput.Value()); term != "" {
+			prefix := "search:"
+			if m.semanticSearchEnabled {
+				prefix = "semantic:"
+			}
+			parts = append(parts, prefix+term)
+		}
+	}
+	if m.sortMode != SortDefault {
+		parts = append(parts, "sort:"+m.sortMode.String())
+	}
+	return strings.Join(parts, " • ")
+}
+
+func (m *Model) treeDetailsSplitActive() bool {
+	return m.isTreeView && m.treeDetailsEnabled && m.width >= SplitViewMinWidth
+}
+
+func (m *Model) syncTreeSelectionToDetail(resetScrollOnChange bool) {
+	if !m.isTreeView {
+		return
+	}
+	selID := ""
+	if sel := m.tree.SelectedIssue(); sel != nil {
+		selID = sel.ID
+	}
+	changed := selID != m.treeDetailIssueID
+	m.treeDetailIssueID = selID
+	if m.treeDetailsEnabled {
+		m.updateViewportContent()
+		if resetScrollOnChange && changed {
+			m.viewport.GotoTop()
+		}
+	}
+}
+
+func (m *Model) enterTreePresentation() {
+	prevSelectedID := m.selectedListIssueID(m.list.FilterState() != list.Unfiltered, m.list.FilterInput.Value())
+
+	// Remember the flat list's exact details layout before switching to tree (#218).
+	m.treeSavedFlatSplit = m.isSplitView
+	m.treeSavedFlatSplitOverride = m.splitViewUserOverride
+	m.treeSavedFlatSplitWant = m.splitViewUserWant
+	m.treeSavedFlatShowDetails = m.showDetails
+	m.treeHasSavedFlatLayout = true
+
+	m.exitInsightsView()
+	m.exitGraphView()
+	m.exitBoardView()
+	m.exitActionableView()
+	m.exitHistoryView()
+	m.isSprintView = false
+	m.showVelocityComparison = false
+
+	// Every transition from flat list to tree hides details unconditionally (#218).
+	m.isTreeView = true
+	m.treeDetailsEnabled = false
+	m.showDetails = false
+	m.treeDetailIssueID = ""
+	m.tree.HideDetail()
+	m.tree.SetExternalDetailShown(false)
+
+	m.refreshTreeView()
+	if prevSelectedID != "" {
+		m.tree.SelectByID(prevSelectedID)
+	}
+	if sel := m.tree.SelectedIssue(); sel != nil {
+		m.treeDetailIssueID = sel.ID
+	}
+	m.focused = focusTree
+	m.applyContentSizing()
+}
+
+func (m *Model) exitTreeToFlatList() {
+	prevSelectedID := ""
+	if sel := m.tree.SelectedIssue(); sel != nil {
+		prevSelectedID = sel.ID
+	}
+
+	m.isTreeView = false
+	m.treeDetailsEnabled = false
+	m.treeDetailIssueID = ""
+	m.tree.ClearWhatIfBatch()
+	m.tree.HideDetail()
+	m.tree.SetExternalDetailShown(false)
+
+	// Restore the flat list's previous details layout (#218).
+	if m.treeHasSavedFlatLayout {
+		m.splitViewUserOverride = m.treeSavedFlatSplitOverride
+		m.splitViewUserWant = m.treeSavedFlatSplitWant
+		if m.width < SplitViewMinWidth {
+			m.isSplitView = false
+		} else {
+			m.isSplitView = m.treeSavedFlatSplit
+		}
+		m.showDetails = m.treeSavedFlatShowDetails && !m.isSplitView
+		m.treeHasSavedFlatLayout = false
+	}
+	if m.showDetails && !m.isSplitView {
+		m.focused = focusDetail
+	} else {
+		m.focused = focusList
+	}
+	if prevSelectedID != "" {
+		m.revealRecipeIssue(prevSelectedID)
+		m.selectVisibleListItemByID(prevSelectedID)
+	}
+	m.applyContentSizing()
+	m.updateViewportContent()
+}
+
+func (m *Model) toggleTreeDetails() {
+	if !m.isTreeView {
+		return
+	}
+	m.treeDetailsEnabled = !m.treeDetailsEnabled
+	m.tree.SetExternalDetailShown(m.treeDetailsEnabled)
+	if m.treeDetailsEnabled {
+		m.treeDetailIssueID = ""
+		if sel := m.tree.SelectedIssue(); sel != nil {
+			m.treeDetailIssueID = sel.ID
+		}
+		if m.width < SplitViewMinWidth {
+			m.focused = focusDetail
+			m.statusMsg = "🌳 Tree details shown (\\ hide • Tab switch pane)"
+		} else {
+			m.statusMsg = "🌳 Tree details shown (\\ hide • Tab switch pane • ctrl+j/k scroll)"
+		}
+		m.applyContentSizing()
+		m.updateViewportContent()
+		m.viewport.GotoTop()
+	} else {
+		if m.focused == focusDetail {
+			m.focused = focusTree
+		}
+		m.statusMsg = "🌳 Tree details hidden"
+		m.applyContentSizing()
+	}
+	m.statusIsError = false
+}
+
+func (m *Model) refreshTreeViewIfActive() {
+	if m.isTreeView || m.focused == focusTree {
+		m.refreshTreeView()
+	}
+}
+
 func (m *Model) refreshTreeView() {
 	if m.timeTravelMode {
 		m.tree.SetReadOnly(true)
@@ -13340,8 +13596,18 @@ func (m *Model) refreshTreeView() {
 	scopeAn, scopeStats, scopeETA := m.activeScopeAnalysis()
 	m.tree.SetTelemetry(scopeAn, scopeStats, scopeETA)
 	m.tree.SetRiskByID(m.activeScopeRiskMap())
-	if m.workspaceMode && m.activeRepos != nil {
-		m.tree.BuildFromIssues(m.repoScopedIssues())
+	m.tree.SetFilterSummary(m.treeFilterSummary(), len(m.issues))
+	m.tree.SetExternalDetailShown(m.isTreeView && m.treeDetailsEnabled)
+
+	// Build the tree from the exact same filtered/searched/sorted issue set as
+	// the main list so flat and tree presentations always share one pipeline (#218).
+	filteredActive := m.activeRecipe != nil ||
+		(m.currentFilter != "" && m.currentFilter != "all") ||
+		m.list.FilterState() != list.Unfiltered ||
+		m.sortMode != SortDefault ||
+		(m.workspaceMode && m.activeRepos != nil)
+	if filteredActive || len(m.list.VisibleItems()) > 0 || len(m.issues) == 0 {
+		m.tree.BuildFromOrderedIssues(m.visibleListIssues())
 	} else if m.snapshot != nil {
 		m.tree.BuildFromSnapshot(m.snapshot)
 	} else {
@@ -13360,7 +13626,14 @@ func (m *Model) refreshTreeView() {
 			m.tree.SetWhatIfBatchResult(nil)
 		}
 	}
-	m.tree.SetSize(m.mainContentWidth(), max(m.height-1, 1))
+	if m.treeDetailsSplitActive() {
+		m.applyContentSizing()
+	} else {
+		m.tree.SetSize(m.mainContentWidth(), max(m.height-1, 1))
+	}
+	if m.isTreeView && m.treeDetailsEnabled {
+		m.syncTreeSelectionToDetail(true)
+	}
 }
 
 func (m *Model) syncSecondaryViewsForRepoScope(targetFocus focus) {
@@ -13371,7 +13644,7 @@ func (m *Model) syncSecondaryViewsForRepoScope(targetFocus focus) {
 	m.syncListWhatIfBatch()
 	m.updateListDelegate()
 
-	if targetFocus == focusTree {
+	if targetFocus == focusTree || m.isTreeView {
 		m.refreshTreeView()
 	}
 	if m.isActionableView || targetFocus == focusActionable {
@@ -13540,7 +13813,7 @@ func (m *Model) handleLabelPickerKeys(msg tea.KeyMsg) (*Model, tea.Cmd) {
 			m.applyFilter()
 			m.statusMsg = fmt.Sprintf("Filtered by label: %s", selected)
 			m.statusIsError = false
-			if !m.isBoardView && !m.isGraphView {
+			if !m.isBoardView && !m.isGraphView && !m.isTreeView {
 				m.exitInsightsView()
 				m.exitActionableView()
 				m.exitTreeView()
@@ -13867,8 +14140,13 @@ func (m *Model) exitActionableView() {
 }
 
 func (m *Model) exitTreeView() {
+	m.isTreeView = false
+	m.treeDetailsEnabled = false
+	m.treeDetailIssueID = ""
+	m.treeHasSavedFlatLayout = false
 	m.tree.ClearWhatIfBatch()
 	m.tree.HideDetail()
+	m.tree.SetExternalDetailShown(false)
 }
 
 func (m *Model) exitHistoryView() {
@@ -14025,7 +14303,7 @@ func (m *Model) validateViewFocus(candidate focus) focus {
 			return candidate
 		}
 	case focusDetail:
-		if (m.isSplitView || m.showDetails) &&
+		if ((m.isTreeView && m.treeDetailsEnabled) || m.isSplitView || m.showDetails) &&
 			!m.isGraphView && !m.isBoardView && !m.isActionableView && !m.isHistoryView && !m.isSprintView {
 			return focusDetail
 		}
@@ -14044,6 +14322,9 @@ func (m *Model) validateViewFocus(candidate focus) focus {
 	}
 	if m.isSprintView {
 		return focusSprint
+	}
+	if m.isTreeView {
+		return focusTree
 	}
 	if m.showDetails && !m.isSplitView {
 		return focusDetail
@@ -14396,17 +14677,22 @@ func (m *Model) renderMainView() (body string, overlay bool) {
 			} else {
 				body = m.flowMatrix.View()
 			}
-		case m.focused == focusTree:
-			// Hierarchical / blocking tree view (bv-gllx). TreeModel.View()
-			// accounts for its own header and scroll indicator within t.height.
+		case m.isTreeView || m.focused == focusTree:
+			// Collapsible tree presentation of the main issue panel (#218).
 			m.tree.SetWorkspaceMode(m.workspaceMode)
 			scopeAn, scopeStats, scopeETA := m.activeScopeAnalysis()
 			m.tree.SetPriorityHints(m.activeScopePriorityHints(), m.showPriorityHints)
 			m.tree.SetTelemetry(scopeAn, scopeStats, scopeETA)
 			m.tree.SetRiskByID(m.activeScopeRiskMap())
 			m.tree.SetReferenceTime(m.analysisReferenceTime())
-			m.tree.SetSize(bodyWidth, max(bodyHeight, 1))
-			body = m.tree.View()
+			m.tree.SetExternalDetailShown(m.isTreeView && m.treeDetailsEnabled)
+			if m.treeDetailsSplitActive() {
+				body = m.renderTreeSplitView(bodyWidth, bodyHeight)
+			} else if m.isTreeView && m.treeDetailsEnabled && m.focused == focusDetail {
+				body = m.viewport.View()
+			} else {
+				body = m.renderTreePane(bodyWidth, max(bodyHeight, 1))
+			}
 		case m.isGraphView:
 			graphAn, _, graphETA := m.activeScopeAnalysis()
 			m.graphView.SetAnalyzer(graphAn, m.analysisReferenceTime)
@@ -14791,6 +15077,69 @@ func (m *Model) renderSplitView() string {
 		Render(m.viewport.View())
 
 	return lipgloss.JoinHorizontal(lipgloss.Top, listView, detailView)
+}
+
+func (m *Model) renderTreePane(width, height int) string {
+	if width < 1 {
+		width = 1
+	}
+	if height < 1 {
+		height = 1
+	}
+	if m.list.FilterState() == list.Filtering && height >= 2 {
+		searchBar := m.list.FilterInput.View()
+		if ansi.StringWidth(searchBar) > width {
+			searchBar = ansi.Truncate(searchBar, width, "")
+		}
+		m.tree.SetSize(width, height-1)
+		return lipgloss.JoinVertical(lipgloss.Left, searchBar, m.tree.View())
+	}
+	m.tree.SetSize(width, height)
+	return m.tree.View()
+}
+
+func (m *Model) renderTreeSplitView(bodyWidth, bodyHeight int) string {
+	var treeStyle, detailStyle lipgloss.Style
+	if m.focused == focusTree {
+		treeStyle = FocusedPanelStyle
+		detailStyle = PanelStyle
+	} else {
+		treeStyle = PanelStyle
+		detailStyle = FocusedPanelStyle
+	}
+
+	availWidth := bodyWidth - 8
+	if availWidth < 10 {
+		availWidth = 10
+	}
+	treeInnerWidth := int(float64(availWidth) * m.splitPaneRatio)
+	detailInnerWidth := availWidth - treeInnerWidth
+	if treeInnerWidth < 4 {
+		treeInnerWidth = 4
+	}
+	if detailInnerWidth < 4 {
+		detailInnerWidth = 4
+	}
+	panelHeight := bodyHeight
+	if panelHeight < 4 {
+		panelHeight = 4
+	}
+	treeInnerHeight := max(panelHeight-2, 1)
+
+	treeContent := m.renderTreePane(treeInnerWidth, treeInnerHeight)
+	treePanel := treeStyle.
+		Width(treeInnerWidth + 2).
+		Height(panelHeight).
+		MaxHeight(panelHeight).
+		Render(treeContent)
+
+	detailPanel := detailStyle.
+		Width(detailInnerWidth + 2).
+		Height(panelHeight).
+		MaxHeight(panelHeight).
+		Render(m.viewport.View())
+
+	return lipgloss.JoinHorizontal(lipgloss.Top, treePanel, detailPanel)
 }
 
 func (m *Model) maxHelpScroll() int {
@@ -16228,7 +16577,23 @@ func (m *Model) renderFooter() string {
 			keyHints = []string{keyStyle.Render("j/k") + " scroll", keyStyle.Render("esc") + " relationships"}
 		}
 	} else if m.focused == focusTree {
-		keyHints = append(keyHints, keyStyle.Render("j/k")+" nav", keyStyle.Render("⏎")+" expand", keyStyle.Render("d/\\")+" details", keyStyle.Render("b/m")+" mode", keyStyle.Render("E")+" close")
+		if m.list.FilterState() == list.Filtering {
+			mode := "fuzzy"
+			if m.semanticSearchEnabled {
+				if m.semanticQueryFailed {
+					mode = "fuzzy (err)"
+				} else {
+					mode = "semantic"
+				}
+			}
+			keyHints = append(keyHints, "type to filter ("+mode+")", keyStyle.Render("⏎")+" apply", keyStyle.Render("esc")+" cancel")
+		} else {
+			keyHints = append(keyHints, keyStyle.Render("j/k")+" nav", keyStyle.Render("⏎")+" expand", keyStyle.Render("\\")+" details")
+			if m.treeDetailsEnabled {
+				keyHints = append(keyHints, keyStyle.Render("tab")+" focus")
+			}
+			keyHints = append(keyHints, keyStyle.Render("/")+" search", keyStyle.Render("b/m")+" mode", keyStyle.Render("E")+" list")
+		}
 	} else if m.isSprintView || m.focused == focusSprint {
 		keyHints = append(keyHints, keyStyle.Render("j/k")+" sprint", keyStyle.Render("ctrl+d/u")+" scroll", keyStyle.Render("⏎")+" jump", keyStyle.Render("P/esc")+" close")
 	} else if m.showVelocityComparison || m.focused == focusVelocityComparison {
@@ -17041,6 +17406,7 @@ func (m *Model) applyFilter() {
 	}
 	m.syncListWhatIfBatch()
 	m.updateListDelegate()
+	m.refreshTreeViewIfActive()
 	m.updateViewportContent()
 }
 
@@ -17481,6 +17847,7 @@ func (m *Model) applyRecipe(r *recipe.Recipe) {
 	}
 	m.syncListWhatIfBatch()
 	m.updateListDelegate()
+	m.refreshTreeViewIfActive()
 	m.updateViewportContent()
 }
 
@@ -17554,7 +17921,22 @@ func (m *Model) applyContentSizing() {
 		m.viewport = viewport.New(contentWidth, bodyHeight)
 		m.viewportContent = ""
 		m.renderer.SetWidthWithTheme(contentWidth, m.theme)
-	} else if m.isSplitView {
+	} else if m.treeDetailsSplitActive() {
+		availWidth := contentWidth - 8
+		if availWidth < 10 {
+			availWidth = 10
+		}
+		treeInnerWidth := int(float64(availWidth) * m.splitPaneRatio)
+		detailInnerWidth := availWidth - treeInnerWidth
+		listHeight := bodyHeight - 4
+		if listHeight < 3 {
+			listHeight = 3
+		}
+		m.list.SetSize(treeInnerWidth, listHeight)
+		m.viewport = viewport.New(detailInnerWidth, bodyHeight-2)
+		m.viewportContent = ""
+		m.renderer.SetWidthWithTheme(detailInnerWidth, m.theme)
+	} else if m.isSplitView && !m.isTreeView {
 		// Calculate dimensions accounting for 2 panels with borders(2)+padding(2) = 4 overhead each
 		// Total overhead = 8
 		availWidth := contentWidth - 8
@@ -17603,7 +17985,16 @@ func (m *Model) applyContentSizing() {
 	m.insightsPanel.SetSize(contentWidth, bodyHeight)
 	m.attentionView.SetSize(contentWidth, bodyHeight)
 	m.flowMatrix.SetSize(contentWidth, bodyHeight)
-	m.tree.SetSize(contentWidth, bodyHeight)
+	if m.treeDetailsSplitActive() {
+		availWidth := contentWidth - 8
+		if availWidth < 10 {
+			availWidth = 10
+		}
+		treeInnerWidth := int(float64(availWidth) * m.splitPaneRatio)
+		m.tree.SetSize(max(treeInnerWidth, 4), max(bodyHeight-2, 1))
+	} else {
+		m.tree.SetSize(contentWidth, bodyHeight)
+	}
 	m.graphView.SetSize(contentWidth, bodyHeight)
 	m.board.SetSize(contentWidth, bodyHeight)
 	m.actionableView.SetSize(contentWidth, m.height-2)
@@ -17617,7 +18008,7 @@ func (m *Model) applyContentSizing() {
 
 // recalculateSplitPaneSizes updates list and viewport dimensions after pane ratio changes
 func (m *Model) recalculateSplitPaneSizes() {
-	if !m.isSplitView {
+	if !m.isSplitView && !m.treeDetailsSplitActive() {
 		return
 	}
 
@@ -17643,6 +18034,9 @@ func (m *Model) recalculateSplitPaneSizes() {
 	}
 
 	m.list.SetSize(listInnerWidth, listHeight)
+	if m.treeDetailsSplitActive() {
+		m.tree.SetSize(max(listInnerWidth, 4), max(bodyHeight-2, 1))
+	}
 	m.viewport = viewport.New(detailInnerWidth, bodyHeight-2)
 	m.viewportContent = ""
 	m.renderer.SetWidthWithTheme(detailInnerWidth, m.theme)
@@ -17818,6 +18212,27 @@ func (m *Model) updateViewportContent() {
 			return
 		}
 		selectedItem = m.itemWithTriage(IssueItem{Issue: *issue})
+	} else if m.isTreeView {
+		sel := m.tree.SelectedIssue()
+		if sel == nil {
+			selectedItem = nil
+		} else {
+			resolved := m.resolveLiveIssue(sel.ID, sel)
+			if resolved == nil {
+				selectedItem = nil
+			} else {
+				item := IssueItem{
+					Issue:      *resolved,
+					DiffStatus: m.getDiffStatus(resolved.ID),
+					RepoPrefix: issueRepoKey(*resolved),
+				}
+				if m.analysis != nil {
+					item.GraphScore = m.analysis.GetPageRankScore(resolved.ID)
+					item.Impact = m.analysis.GetCriticalPathScore(resolved.ID)
+				}
+				selectedItem = m.itemWithTriage(item)
+			}
+		}
 	}
 	if selectedItem == nil {
 		if m.timeTravelMode && m.timeTravelDiff != nil {
@@ -21615,6 +22030,13 @@ func (m *Model) selectedIssueForActionWithReason() (*model.Issue, string) {
 				return iss, ""
 			}
 		}
+		if m.isTreeView {
+			sel := m.tree.SelectedIssue()
+			if sel == nil {
+				return nil, "❌ No issue selected"
+			}
+			return m.resolveLiveIssue(sel.ID, sel), ""
+		}
 	}
 
 	selectedItem := m.list.SelectedItem()
@@ -22357,7 +22779,7 @@ func (m *Model) canScrollShortcutsSidebar(key string) bool {
 		if m.focused == focusBoard && m.board.IsDetailShown() {
 			return false
 		}
-		if m.focused == focusTree && m.tree.IsDetailShown() {
+		if m.focused == focusTree && (m.treeDetailsEnabled || m.tree.IsDetailShown()) {
 			return false
 		}
 		if m.focused == focusInsights && m.insightsPanel.showDetailPanel {

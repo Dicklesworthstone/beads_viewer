@@ -333,11 +333,14 @@ type TreeModel struct {
 	blockingExpanded  map[string]bool
 
 	// Build state
-	built               bool          // Has tree been built?
-	lastHash            string        // Hash of issues for cache invalidation
-	issues              []model.Issue // Cached source issues for mode switching
-	hasParentChildEdges bool          // True when ≥1 parent-child edge exists in issues
-	hasBlockingEdges    bool          // True when ≥1 blocking edge exists in issues
+	built               bool           // Has tree been built?
+	lastHash            string         // Hash of issues for cache invalidation
+	issues              []model.Issue  // Cached source issues for mode switching
+	orderIndex          map[string]int // Optional caller-defined sort ranking (roots & siblings)
+	filterSummary       string         // Active filter/search/sort summary badge (#218)
+	totalSourceCount    int            // Total unfiltered issue count when filterSummary is active
+	hasParentChildEdges bool           // True when ≥1 parent-child edge exists in issues
+	hasBlockingEdges    bool           // True when ≥1 blocking edge exists in issues
 
 	// Optional enrichment telemetry (W28-3 + W33-5)
 	workspaceMode     bool
@@ -360,15 +363,16 @@ type TreeModel struct {
 	whatIfBatchResult *analysis.WhatIfBatchResult
 
 	// Toggleable inline issue details pane (#218)
-	showDetail       bool
-	detailVP         viewport.Model
-	mdRenderer       *MarkdownRenderer
-	detailCache      *treeDetailCache
-	lastDetailID     string
-	lastDetailWidth  int
-	lastDetailDark   bool
-	lastDetailPhase2 bool
-	referenceTime    time.Time
+	showDetail          bool
+	externalDetailShown bool
+	detailVP            viewport.Model
+	mdRenderer          *MarkdownRenderer
+	detailCache         *treeDetailCache
+	lastDetailID        string
+	lastDetailWidth     int
+	lastDetailDark      bool
+	lastDetailPhase2    bool
+	referenceTime       time.Time
 }
 
 type treeDetailLayoutMode int
@@ -554,6 +558,13 @@ func (t *TreeModel) ModeName() string {
 	return "Hierarchy"
 }
 
+// SetFilterSummary records the active main-list filter/search/sort summary
+// shown in the tree header and empty state (#218).
+func (t *TreeModel) SetFilterSummary(summary string, totalSourceCount int) {
+	t.filterSummary = strings.TrimSpace(summary)
+	t.totalSourceCount = totalSourceCount
+}
+
 // SetMode sets the active tree mode and rebuilds while preserving the selected issue ID
 // and each mode's independent expand/collapse state.
 func (t *TreeModel) SetMode(mode TreeViewMode) {
@@ -568,7 +579,8 @@ func (t *TreeModel) SetMode(mode TreeViewMode) {
 	t.lastHash = ""
 	if t.built {
 		issues := t.issues
-		t.Build(issues)
+		orderIndex := t.orderIndex
+		t.buildWithOrder(issues, orderIndex)
 		if prevSelectedID != "" {
 			t.SelectByID(prevSelectedID)
 		}
@@ -608,9 +620,14 @@ func scanTreeEdgePresence(issues []model.Issue) (hasParentChild, hasBlocking boo
 // in strictly O(V + E) nodes by expanding each issue's downstream DAG once and
 // attaching leaf SharedRef nodes on secondary incoming blocking edges.
 func buildBlockingTreeNodes(issues []model.Issue) ([]*IssueTreeNode, map[string]*IssueTreeNode, bool) {
+	return buildBlockingTreeNodesOrdered(issues, nil)
+}
+
+func buildBlockingTreeNodesOrdered(issues []model.Issue, orderIndex map[string]int) ([]*IssueTreeNode, map[string]*IssueTreeNode, bool) {
 	t := TreeModel{
-		mode:     TreeModeBlocking,
-		issueMap: make(map[string]*IssueTreeNode),
+		mode:       TreeModeBlocking,
+		issueMap:   make(map[string]*IssueTreeNode),
+		orderIndex: orderIndex,
 	}
 	if len(issues) == 0 {
 		return nil, t.issueMap, false
@@ -659,6 +676,16 @@ func buildBlockingTreeNodes(issues []model.Issue) ([]*IssueTreeNode, map[string]
 			a, b := list[i], list[j]
 			if a == nil || b == nil {
 				return a != nil
+			}
+			if len(orderIndex) > 0 {
+				aIdx, aOK := orderIndex[a.ID]
+				bIdx, bOK := orderIndex[b.ID]
+				if aOK && bOK && aIdx != bIdx {
+					return aIdx < bIdx
+				}
+				if aOK != bOK {
+					return aOK
+				}
 			}
 			if a.Priority != b.Priority {
 				return a.Priority < b.Priority
@@ -861,8 +888,13 @@ func buildBlockingTreeNodes(issues []model.Issue) ([]*IssueTreeNode, map[string]
 // Those remain view concerns handled by TreeModel (so user state can change without
 // requiring a snapshot rebuild).
 func buildIssueTreeNodes(issues []model.Issue) ([]*IssueTreeNode, map[string]*IssueTreeNode) {
+	return buildIssueTreeNodesOrdered(issues, nil)
+}
+
+func buildIssueTreeNodesOrdered(issues []model.Issue, orderIndex map[string]int) ([]*IssueTreeNode, map[string]*IssueTreeNode) {
 	t := TreeModel{
-		issueMap: make(map[string]*IssueTreeNode),
+		issueMap:   make(map[string]*IssueTreeNode),
+		orderIndex: orderIndex,
 	}
 	if len(issues) == 0 {
 		return nil, t.issueMap
@@ -982,6 +1014,10 @@ func (t *TreeModel) SetSize(width, height int) {
 // Build constructs the tree from issues using the active mode (Hierarchy or Blocking).
 // Implementation for bv-j3ck.
 func (t *TreeModel) Build(issues []model.Issue) {
+	t.buildWithOrder(issues, nil)
+}
+
+func (t *TreeModel) buildWithOrder(issues []model.Issue, orderIndex map[string]int) {
 	// Reset state
 	t.roots = nil
 	t.flatList = nil
@@ -993,6 +1029,7 @@ func (t *TreeModel) Build(issues []model.Issue) {
 	t.viewportOffset = 0
 	t.lastHash = ""
 	t.issues = issues
+	t.orderIndex = orderIndex
 	t.hasParentChildEdges, t.hasBlockingEdges = scanTreeEdgePresence(issues)
 
 	if len(issues) == 0 {
@@ -1001,11 +1038,11 @@ func (t *TreeModel) Build(issues []model.Issue) {
 	}
 
 	if t.mode == TreeModeBlocking {
-		roots, nodeMap, _ := buildBlockingTreeNodes(issues)
+		roots, nodeMap, _ := buildBlockingTreeNodesOrdered(issues, orderIndex)
 		t.roots = roots
 		t.issueMap = nodeMap
 	} else {
-		roots, nodeMap := buildIssueTreeNodes(issues)
+		roots, nodeMap := buildIssueTreeNodesOrdered(issues, orderIndex)
 		t.roots = roots
 		t.issueMap = nodeMap
 	}
@@ -1014,6 +1051,39 @@ func (t *TreeModel) Build(issues []model.Issue) {
 	t.loadState()
 	t.rebuildFlatList()
 	t.built = true
+}
+
+// BuildFromOrderedIssues rebuilds the tree from an explicitly filtered and sorted
+// main-list issue slice (#218). Roots and siblings follow the input slice order
+// without breaking parent-child or blocking relationships, while preserving the
+// current selection, expansion state, and scroll offset when possible.
+func (t *TreeModel) BuildFromOrderedIssues(issues []model.Issue) {
+	prevSelectedID := ""
+	if issue := t.SelectedIssue(); issue != nil {
+		prevSelectedID = issue.ID
+	}
+	prevOffset := t.viewportOffset
+	if t.built {
+		t.captureActiveExpandState()
+	}
+	orderIndex := make(map[string]int, len(issues))
+	for i := range issues {
+		if _, exists := orderIndex[issues[i].ID]; !exists {
+			orderIndex[issues[i].ID] = i
+		}
+	}
+	t.buildWithOrder(issues, orderIndex)
+	if len(t.flatList) > 0 && prevOffset > 0 {
+		if prevOffset >= len(t.flatList) {
+			prevOffset = len(t.flatList) - 1
+		}
+		t.viewportOffset = prevOffset
+	}
+	if prevSelectedID != "" {
+		t.SelectByID(prevSelectedID)
+	} else {
+		t.ensureCursorVisible()
+	}
 }
 
 // BuildFromIssues rebuilds the tree from an explicit issue slice (e.g. repo-scoped
@@ -1181,6 +1251,18 @@ func (t *TreeModel) sortNodes(nodes []*IssueTreeNode) {
 			return a != nil // Non-nil issues first
 		}
 
+		// 0. Explicit caller sort order from shared main-list pipeline (#218)
+		if len(t.orderIndex) > 0 {
+			aIdx, aOK := t.orderIndex[a.ID]
+			bIdx, bOK := t.orderIndex[b.ID]
+			if aOK && bOK && aIdx != bIdx {
+				return aIdx < bIdx
+			}
+			if aOK != bOK {
+				return aOK
+			}
+		}
+
 		// 1. Priority (ascending - P0 first)
 		if a.Priority != b.Priority {
 			return a.Priority < b.Priority
@@ -1291,6 +1373,12 @@ func (t *TreeModel) ShowDetail() {
 func (t *TreeModel) HideDetail() {
 	t.showDetail = false
 	t.ensureCursorVisible()
+}
+
+// SetExternalDetailShown records whether the enclosing Model is displaying the
+// shared issue details pane alongside (or full-screen over) the tree (#218).
+func (t *TreeModel) SetExternalDetailShown(shown bool) {
+	t.externalDetailShown = shown
 }
 
 // IsDetailShown reports whether the user has toggled the inline details pane on.
@@ -1731,8 +1819,10 @@ func (t *TreeModel) renderHeader() string {
 	hintStyle := r.NewStyle().Foreground(t.theme.Muted)
 
 	detailMode, paneWidth, _, _, _ := t.detailLayout()
-	detailHint := " • d/\\: details"
-	if t.showDetail {
+	detailHint := " • \\: details"
+	if t.externalDetailShown {
+		detailHint = " • \\: hide • Tab: focus"
+	} else if t.showDetail {
 		if detailMode == treeDetailHidden {
 			detailHint = " • details hidden (narrow)"
 		} else {
@@ -1741,14 +1831,18 @@ func (t *TreeModel) renderHeader() string {
 	}
 
 	var header string
+	filterPart := ""
+	if t.filterSummary != "" {
+		filterPart = " " + r.NewStyle().Foreground(t.theme.Secondary).Render("["+t.filterSummary+"]")
+	}
 	if t.mode == TreeModeBlocking {
-		header = badgeStyle.Render("Tree [Blocking Chain]") + hintStyle.Render(" — b/m: Hierarchy"+detailHint+" • W: batch What-If")
+		header = badgeStyle.Render("Tree [Blocking Chain]") + filterPart + hintStyle.Render(" — b/m: Hierarchy"+detailHint+" • /: search • s: sort • W: batch What-If")
 	} else {
-		hint := " — b/m: Blocking Tree" + detailHint + " • W: batch What-If"
+		hint := " — b/m: Blocking Tree" + detailHint + " • /: search • s: sort • W: batch What-If"
 		if !t.hasParentChildEdges && len(t.issues) > 0 {
 			hint = " — no parent-child deps (press b/m for Blocking Tree mode" + detailHint + ")"
 		}
-		header = badgeStyle.Render("Tree [Hierarchy]") + hintStyle.Render(hint)
+		header = badgeStyle.Render("Tree [Hierarchy]") + filterPart + hintStyle.Render(hint)
 	}
 	if paneWidth > 0 {
 		header = ansi.Truncate(header, paneWidth, "…")
@@ -1860,13 +1954,25 @@ func (t *TreeModel) renderEmptyState() string {
 
 	var lines []string
 	if t.mode == TreeModeBlocking && len(t.issues) > 0 {
+		title := "Tree View [Blocking Chain]"
+		if t.filterSummary != "" {
+			title += " [" + t.filterSummary + "]"
+		}
 		lines = []string{
-			titleStyle.Render("Tree View [Blocking Chain]"),
+			titleStyle.Render(title),
 			"",
 			mutedStyle.Render("No blocking dependencies found in the current issue set."),
 			mutedStyle.Render("Press b or m to switch to Hierarchy mode."),
 			"",
 			mutedStyle.Render("Press E to return to list view."),
+		}
+	} else if t.filterSummary != "" && t.totalSourceCount > 0 {
+		lines = []string{
+			titleStyle.Render(fmt.Sprintf("Tree View [%s] [%s]", t.ModeName(), t.filterSummary)),
+			"",
+			mutedStyle.Render(fmt.Sprintf("No issues match the current filter/search (0 of %d issues).", t.totalSourceCount)),
+			"",
+			mutedStyle.Render("Press o/c/r/L/w/' to change filters, / to search, or E to switch to flat list."),
 		}
 	} else {
 		lines = []string{

@@ -95,22 +95,28 @@
 |  | `ctrl+k` | Scroll detail up |
 | **tree** | `enter` | Expand/collapse node |
 |  | `space` | Expand/collapse node |
-|  | `h` | Collapse or jump to parent |
-|  | `l` | Expand or move to child |
-|  | `o` | Expand all nodes |
+|  | `h` | Collapse or jump to parent (shadows History) |
+|  | `l` | Expand or move to child (use L for label picker) |
 |  | `X` | Expand all nodes |
 |  | `Z` | Collapse all nodes |
-|  | `d` | Toggle inline details pane |
-|  | `\` | Toggle inline details pane |
+|  | `o` | Filter open issues |
+|  | `c` | Filter closed issues |
+|  | `r` | Filter ready issues |
+|  | `L` | Open label picker |
+|  | `/` | Search issues (fuzzy/semantic) |
+|  | `s` | Cycle sort mode |
+|  | `S` | Apply triage sort recipe |
+|  | `d` | Toggle details pane |
+|  | `\` | Toggle details pane (wide split / narrow full-screen) |
 |  | `ctrl+j` | Scroll details pane down |
 |  | `ctrl+k` | Scroll details pane up |
-|  | `tab` | Open full details (exit tree) |
+|  | `tab` | Switch focus between tree and details (when details shown) |
 |  | `PgUp` | Page up |
 |  | `PgDn` | Page down |
-|  | `b` | Toggle hierarchy / blocking tree mode |
+|  | `b` | Toggle hierarchy / blocking tree mode (shadows Board) |
 |  | `m` | Toggle hierarchy / blocking tree mode |
 |  | `W` | Toggle issue in batch What-If |
-|  | `E` | Exit tree view |
+|  | `E` | Switch between tree and flat list |
 | **actionable** | `W` | Toggle issue in batch What-If |
 |  | `PgUp` | Page up |
 |  | `PgDn` | Page down |

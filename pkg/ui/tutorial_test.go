@@ -1441,14 +1441,15 @@ func TestTutorialTOC24RowWindowingAndContextHelpTreeSprintKeys(t *testing.T) {
 		t.Fatalf("200-row tutorial unexpectedly rendered TOC overflow hints:\n%s", tallView)
 	}
 
-	// Tree context help ('~' on tree) documents "o / X / Z" and "b / m", NOT "o / O" ($EDITOR trap).
+	// Tree context help ('~' on tree) documents "X / Z", "b / m", "\\ / Tab", and shared filters ("o / c / r / L"), NOT "o / O" ($EDITOR trap).
 	treeTut := newTestTutorialModel()
 	treeTut.SetSize(110, 45)
 	treeTut.SetContext("tree")
 	treeTut.SetContextMode(true)
 	treeView := ansi.Strip(treeTut.View())
-	if !strings.Contains(treeView, "o / X / Z") || !strings.Contains(treeView, "b / m") {
-		t.Fatalf("tree context help missing 'o / X / Z' or 'b / m':\n%s", treeView)
+	if !strings.Contains(treeView, "X / Z") || !strings.Contains(treeView, "b / m") ||
+		!strings.Contains(treeView, "\\ / Tab") || !strings.Contains(treeView, "o / c / r / L") {
+		t.Fatalf("tree context help missing '#218' tree presentation keys ('X / Z', 'b / m', '\\ / Tab', 'o / c / r / L'):\n%s", treeView)
 	}
 	if strings.Contains(treeView, "o / O") {
 		t.Fatalf("tree context help retained 'o / O' $EDITOR trap:\n%s", treeView)

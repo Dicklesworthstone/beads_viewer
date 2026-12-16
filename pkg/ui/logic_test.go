@@ -3273,12 +3273,18 @@ func TestRound4FocusValidationAndRecipeTimeTravelRegressions(t *testing.T) {
 					t.Fatalf("%s: expected focus %v, got %v", sv.name, sv.wantFocus, m.focused)
 				}
 
-				// Open RecipePicker ("'") and press Enter on a non-graph list recipe: MUST land on focusList!
+				// Open RecipePicker ("'") and press Enter on a non-graph list recipe:
+				// Tree presentation shares the main-list workflow (#218) so it stays in focusTree;
+				// other secondary views land on focusList.
 				m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("'")})
 				m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-				if m.showRecipePicker || m.focused != focusList || m.savedViewFocus != focusList {
-					t.Fatalf("%s: non-graph Recipe Enter left show=%v focused=%v savedViewFocus=%v (want focusList)",
-						sv.name, m.showRecipePicker, m.focused, m.savedViewFocus)
+				wantAfter := focusList
+				if sv.wantFocus == focusTree {
+					wantAfter = focusTree
+				}
+				if m.showRecipePicker || m.focused != wantAfter || m.savedViewFocus != wantAfter {
+					t.Fatalf("%s: non-graph Recipe Enter left show=%v focused=%v savedViewFocus=%v (want %v)",
+						sv.name, m.showRecipePicker, m.focused, m.savedViewFocus, wantAfter)
 				}
 			})
 		}
@@ -4356,7 +4362,6 @@ func TestWave12TrackBRegressions(t *testing.T) {
 			enter        func(m *Model)
 			expectLocalT bool
 		}{
-			{"focusTree", func(m *Model) { m.Update(keyRune("E")) }, false},
 			{"focusInsights", func(m *Model) { m.Update(keyRune("i")) }, false},
 			{"focusActionable", func(m *Model) { m.Update(keyRune("a")) }, false},
 			{"focusHistory", func(m *Model) { m.Update(keyRune("h")); makeHistoryReportCurrent(m, histReport) }, true},
@@ -13157,9 +13162,15 @@ func TestPass33_And_Wave39_TUI(t *testing.T) {
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("P")}) // back to list
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")}) // tree
 		m.tree.ToggleWhatIfBatch("T-A")
+		// Under #218 Tab does not exit tree or implicitly enable details when hidden;
+		// exiting tree presentation via E clears Tree What-If batch cleanly.
 		m.handleTreeKeys(tea.KeyMsg{Type: tea.KeyTab})
+		if m.focused != focusTree || m.treeDetailsEnabled {
+			t.Fatalf("P33-6 Tree tab with details hidden must stay in focusTree without enabling details")
+		}
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
 		if m.tree.HasWhatIfBatch() {
-			t.Fatalf("P33-6 Tree tab failed to clear Tree What-If batch")
+			t.Fatalf("P33-6 Tree E exit failed to clear Tree What-If batch")
 		}
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
 		m.tree.ToggleWhatIfBatch("T-A")

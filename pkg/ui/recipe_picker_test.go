@@ -313,7 +313,9 @@ func TestRecipePresentationCollapsedCrossViewNavigation(t *testing.T) {
 					if issue := m.tree.SelectedIssue(); issue != nil {
 						selectedID = issue.ID
 					}
-					jump = tea.KeyMsg{Type: tea.KeyTab}
+					// In #218 tree presentation shares the main list; pressing E returns to flat list
+					// revealing the selected collapsed-recipe issue in the list and viewport.
+					jump = tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")}
 				}
 				if selectedID == "" {
 					t.Fatal("positive control has no selectable source issue")

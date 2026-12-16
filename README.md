@@ -1768,14 +1768,21 @@ The tree construction uses a **parent-child only** filter with intelligent root 
 | `Ctrl+D` / `Ctrl+U` | Page down / up (half viewport) |
 | **Expand/Collapse** | |
 | `Enter` / `Space` | Toggle expand/collapse on current node |
-| `l` / `→` | Expand node, or move to first child if already expanded |
-| `h` / `←` | Collapse node, or jump to parent if already collapsed |
-| `o` / `X` | Expand all nodes in the tree |
+| `l` / `→` | Expand node, or move to first child if already expanded *(shadows flat-list `l`; use `L` for label picker in tree)* |
+| `h` / `←` | Collapse node, or jump to parent if already collapsed *(shadows flat-list `h` History toggle)* |
+| `X` | Expand all nodes in the tree *(flat-list `o` stays Open filter)* |
 | `Z` | Collapse all nodes in the tree |
-| **Integration** | |
-| `b` / `m` | Toggle between parent-child hierarchy mode and blocking dependency mode |
-| `Tab` | Sync selection to detail panel (in split view) |
-| `E` / `Esc` | Exit tree view, return to list |
+| **Shared List Workflow** | |
+| `o` / `c` / `r` | Filter open / closed / ready issues without leaving tree presentation |
+| `L` / `w` / `'` | Label picker (`L`), repository scope picker (`w`), recipe picker (`'`) |
+| `/` / `s` / `S` | Fuzzy or semantic search (`/`), cycle sort (`s`), triage recipe (`S`) — roots and siblings follow the active sort order |
+| `O` / `C` / `y` / `Y` / `x` / `W` / `V` | Open in editor, copy markdown/ID/command, export markdown, batch What-If, Cass sessions |
+| **Details & Mode** | |
+| `b` / `m` | Toggle between parent-child hierarchy mode and blocking chain mode *(shadows flat-list `b` Board toggle)* |
+| `\` (or `d`) | Show or hide issue details (side-by-side on wide terminals, full-screen on narrow terminals); entering tree via `E` always starts with details hidden |
+| `Tab` | Switch focus between tree and details when details are shown (no-op when details are hidden) |
+| `Ctrl+j` / `Ctrl+k` | Scroll details pane without moving focus off the tree |
+| `E` / `Esc` | Switch back to flat list, restoring its previous details layout and preserving selection/filters |
 
 ### Use Cases
 

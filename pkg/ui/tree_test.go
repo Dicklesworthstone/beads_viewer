@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/beads_viewer/pkg/model"
+	"github.com/charmbracelet/bubbles/list"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -2436,51 +2437,76 @@ func TestModelTreeDetailPaneKeysAndDecoupledListState(t *testing.T) {
 	origSplit := m.isSplitView
 	origFilter := m.currentFilter
 
-	// Enter Tree View via 'E' -> details start hidden.
+	// Enter Tree View via 'E' -> details ALWAYS start hidden even when flat split view was on (#218).
 	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
 	m = u.(*Model)
-	if m.focused != focusTree {
-		t.Fatalf("expected focusTree after 'E', got %v", m.focused)
+	if m.focused != focusTree || !m.isTreeView {
+		t.Fatalf("expected focusTree + isTreeView after 'E', got focused=%v isTreeView=%v", m.focused, m.isTreeView)
 	}
-	if m.tree.IsDetailShown() {
-		t.Fatal("expected tree details hidden on entering Tree View")
+	if m.treeDetailsEnabled || m.tree.IsDetailShown() {
+		t.Fatal("expected tree details hidden on entering Tree presentation")
 	}
 
-	// Footer advertises d/\ details alongside expand/mode/close.
+	// Tab with details disabled must NOT implicitly enable details (#218).
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = u.(*Model)
+	if m.focused != focusTree || m.treeDetailsEnabled {
+		t.Fatalf("expected Tab with details disabled to be a no-op, got focused=%v details=%v", m.focused, m.treeDetailsEnabled)
+	}
+
+	// Footer advertises \ details alongside expand/mode/list.
 	footerPlain := ansi.Strip(m.renderFooter())
 	if !strings.Contains(footerPlain, "details") || !strings.Contains(footerPlain, "expand") {
 		t.Fatalf("expected tree footer to include details and expand hints, got: %q", footerPlain)
 	}
 
-	// Toggle inline details with 'd' while staying in focusTree.
+	// Toggle details with 'd' (or '\') while staying in focusTree on wide terminal.
 	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("d")})
 	m = u.(*Model)
-	if m.focused != focusTree || !m.tree.IsDetailShown() {
-		t.Fatalf("expected 'd' to open details inside focusTree, got focused=%v shown=%v", m.focused, m.tree.IsDetailShown())
+	if m.focused != focusTree || !m.treeDetailsEnabled {
+		t.Fatalf("expected 'd' to open details inside focusTree, got focused=%v details=%v", m.focused, m.treeDetailsEnabled)
 	}
 	viewWithRoot := ansi.Strip(m.View())
-	if !strings.Contains(viewWithRoot, "DETAILS") || !strings.Contains(viewWithRoot, "Long tree issue description line") {
-		t.Fatalf("expected Tree View render to include T-ROOT details:\n%s", viewWithRoot)
+	if !strings.Contains(viewWithRoot, "Long tree issue description line") {
+		t.Fatalf("expected Tree split render to include T-ROOT details:\n%s", viewWithRoot)
 	}
 
-	// ctrl+j / ctrl+k scrolls tree details even when shortcuts sidebar is open.
+	// ctrl+j / ctrl+k scrolls tree details viewport even when shortcuts sidebar is open.
 	m.showShortcutsSidebar = true
 	if m.canScrollShortcutsSidebar("ctrl+j") || m.canScrollShortcutsSidebar("ctrl+k") {
 		t.Fatal("shortcuts sidebar must not steal ctrl+j/ctrl+k when tree details pane is open")
 	}
 	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlJ})
 	m = u.(*Model)
-	if m.tree.DetailYOffset() <= 0 {
-		t.Fatalf("expected ctrl+j to scroll tree details down, got YOffset=%d", m.tree.DetailYOffset())
+	if m.viewport.YOffset <= 0 {
+		t.Fatalf("expected ctrl+j to scroll tree details down, got YOffset=%d", m.viewport.YOffset)
 	}
 	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlK})
 	m = u.(*Model)
-	if m.tree.DetailYOffset() != 0 {
-		t.Fatalf("expected ctrl+k to scroll tree details back to 0, got YOffset=%d", m.tree.DetailYOffset())
+	if m.viewport.YOffset != 0 {
+		t.Fatalf("expected ctrl+k to scroll tree details back to 0, got YOffset=%d", m.viewport.YOffset)
 	}
 	m.showShortcutsSidebar = false
 
-	// Navigate down with 'j' -> details update to T-CHILD while staying in focusTree.
+	// When details are enabled, Tab switches focus between focusTree and focusDetail without leaving tree.
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = u.(*Model)
+	if !m.isTreeView || m.focused != focusDetail {
+		t.Fatalf("expected Tab with details enabled to focus detail pane inside tree, got isTreeView=%v focused=%v", m.isTreeView, m.focused)
+	}
+	// Details scroll independently when focused.
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+	m = u.(*Model)
+	if m.viewport.YOffset <= 0 || m.tree.GetSelectedID() != "T-ROOT" {
+		t.Fatalf("expected j in focusDetail to scroll details independently (y=%d, sel=%q)", m.viewport.YOffset, m.tree.GetSelectedID())
+	}
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = u.(*Model)
+	if !m.isTreeView || m.focused != focusTree {
+		t.Fatalf("expected second Tab to return focus to focusTree, got isTreeView=%v focused=%v", m.isTreeView, m.focused)
+	}
+
+	// Navigate down with 'j' -> details follow cursor to T-CHILD while staying in focusTree.
 	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
 	m = u.(*Model)
 	if m.focused != focusTree || m.tree.GetSelectedID() != "T-CHILD" {
@@ -2491,45 +2517,329 @@ func TestModelTreeDetailPaneKeysAndDecoupledListState(t *testing.T) {
 		t.Fatalf("expected details pane to follow cursor to T-CHILD:\n%s", viewWithChild)
 	}
 
-	// Toggle off with '\' and back on with '\' (zero collision with list split state).
+	// Toggle off with '\' and back on with '\' (zero collision with flat-list split state).
 	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("\\")})
 	m = u.(*Model)
-	if m.focused != focusTree || m.tree.IsDetailShown() {
-		t.Fatalf("expected '\\' to hide tree details inside focusTree, got focused=%v shown=%v", m.focused, m.tree.IsDetailShown())
+	if m.focused != focusTree || m.treeDetailsEnabled {
+		t.Fatalf("expected '\\' to hide tree details inside focusTree, got focused=%v details=%v", m.focused, m.treeDetailsEnabled)
 	}
 	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("\\")})
 	m = u.(*Model)
-	if m.focused != focusTree || !m.tree.IsDetailShown() {
-		t.Fatalf("expected second '\\' to reopen tree details inside focusTree, got focused=%v shown=%v", m.focused, m.tree.IsDetailShown())
+	if m.focused != focusTree || !m.treeDetailsEnabled {
+		t.Fatalf("expected second '\\' to reopen tree details inside focusTree, got focused=%v details=%v", m.focused, m.treeDetailsEnabled)
 	}
 
-	// Exiting Tree View via 'E' hides tree details and leaves flat list state untouched.
+	// Exiting Tree presentation via 'E' hides tree details and restores flat list layout & selection.
 	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
 	m = u.(*Model)
-	if m.focused != focusList || m.tree.IsDetailShown() {
-		t.Fatalf("expected 'E' to exit to focusList and hide tree details, got focused=%v shown=%v", m.focused, m.tree.IsDetailShown())
+	if m.focused != focusList || m.isTreeView || m.treeDetailsEnabled {
+		t.Fatalf("expected 'E' to exit to focusList and hide tree details, got focused=%v isTree=%v details=%v", m.focused, m.isTreeView, m.treeDetailsEnabled)
 	}
 	if m.isSplitView != origSplit || m.currentFilter != origFilter {
 		t.Fatalf("flat list state mutated after tree details session: split=%v (want %v) filter=%q (want %q)",
 			m.isSplitView, origSplit, m.currentFilter, origFilter)
 	}
 
-	// Re-entering Tree View via 'E' starts with details hidden; Tab still jumps to focusDetail cleanly.
+	// Re-entering Tree via 'E' starts with details hidden again; Tab stays a no-op until details are enabled.
 	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
 	m = u.(*Model)
-	if m.focused != focusTree || m.tree.IsDetailShown() {
-		t.Fatalf("expected clean tree-only re-entry, got focused=%v shown=%v", m.focused, m.tree.IsDetailShown())
+	if m.focused != focusTree || m.treeDetailsEnabled {
+		t.Fatalf("expected clean tree-only re-entry, got focused=%v details=%v", m.focused, m.treeDetailsEnabled)
 	}
 	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
 	m = u.(*Model)
-	if m.focused != focusDetail {
-		t.Fatalf("expected Tab in tree to preserve full-detail jump (focusDetail), got %v", m.focused)
+	if m.focused != focusTree || m.treeDetailsEnabled {
+		t.Fatalf("expected Tab to remain no-op when details hidden, got focused=%v details=%v", m.focused, m.treeDetailsEnabled)
 	}
 
-	// Verify keybindings registry documents new Tree keys cleanly.
-	for _, key := range []string{"d", "\\", "ctrl+j", "ctrl+k", "tab"} {
+	// Verify keybindings registry documents unified Tree keys cleanly.
+	for _, key := range []string{"d", "\\", "ctrl+j", "ctrl+k", "tab", "o", "c", "r", "L", "/", "s", "S"} {
 		if !m.keyRegistry.HasBinding(focusTree, key) {
 			t.Errorf("expected keyRegistry to document focusTree binding %q", key)
 		}
+	}
+}
+
+// TestTreeMainListPresentationUnification verifies all #218 acceptance criteria:
+// shared filtering/search/sorting, flat<->tree state & selection preservation,
+// missing-parent root promotion, Hierarchy + Blocking Chain modes, narrow full-screen
+// details, resize visibility, actions, and reload removal without stale details.
+func TestTreeMainListPresentationUnification(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	issues := []model.Issue{
+		{
+			ID: "EPIC-CLOSED", Title: "Closed Parent Epic", Status: model.StatusClosed,
+			Priority: 0, IssueType: model.TypeEpic, SourceRepo: "repo-a",
+			Labels: []string{"backend"}, CreatedAt: now.Add(-48 * time.Hour), UpdatedAt: now.Add(-48 * time.Hour),
+			Description: "Closed parent epic details",
+		},
+		{
+			ID: "TASK-OPEN-LOW", Title: "Open Child Low Priority", Status: model.StatusOpen,
+			Priority: 3, IssueType: model.TypeTask, SourceRepo: "repo-a",
+			Labels: []string{"backend"}, CreatedAt: now.Add(-24 * time.Hour), UpdatedAt: now.Add(-1 * time.Hour),
+			Description: "Low priority open child details",
+			Dependencies: []*model.Dependency{
+				{IssueID: "TASK-OPEN-LOW", DependsOnID: "EPIC-CLOSED", Type: model.DepParentChild},
+			},
+		},
+		{
+			ID: "TASK-OPEN-HIGH", Title: "Open Child High Priority", Status: model.StatusOpen,
+			Priority: 1, IssueType: model.TypeTask, SourceRepo: "repo-a",
+			Labels: []string{"frontend"}, CreatedAt: now.Add(-12 * time.Hour), UpdatedAt: now.Add(-10 * time.Hour),
+			Description: "High priority open child details",
+			Dependencies: []*model.Dependency{
+				{IssueID: "TASK-OPEN-HIGH", DependsOnID: "EPIC-CLOSED", Type: model.DepParentChild},
+				{IssueID: "TASK-OPEN-HIGH", DependsOnID: "TASK-OPEN-LOW", Type: model.DepBlocks},
+			},
+		},
+		{
+			ID: "TASK-OTHER-REPO", Title: "Separate Repo Task", Status: model.StatusOpen,
+			Priority: 2, IssueType: model.TypeTask, SourceRepo: "repo-b",
+			Labels: []string{"backend"}, CreatedAt: now.Add(-6 * time.Hour), UpdatedAt: now.Add(-2 * time.Hour),
+			Description: "Other repo details",
+		},
+	}
+
+	m := NewModel(issues, nil, "")
+	defer m.Stop()
+	u, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	m = u.(*Model)
+
+	// 1. Flat -> Tree hides details unconditionally even when flat split view is active;
+	// selection transfers from flat list to tree.
+	if !m.isSplitView {
+		t.Fatal("expected flat list split view enabled at 140 cols")
+	}
+	m.selectVisibleListItemByID("TASK-OPEN-HIGH")
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
+	m = u.(*Model)
+	if !m.isTreeView || m.focused != focusTree || m.treeDetailsEnabled {
+		t.Fatalf("expected tree presentation with details hidden, got isTree=%v focused=%v details=%v",
+			m.isTreeView, m.focused, m.treeDetailsEnabled)
+	}
+	if got := m.tree.GetSelectedID(); got != "TASK-OPEN-HIGH" {
+		t.Fatalf("expected selection preserved across flat->tree, got %q", got)
+	}
+
+	// 2. Filter open ('o') without leaving tree: closed parent EPIC-CLOSED must NOT reappear;
+	// its matching children become roots!
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("o")})
+	m = u.(*Model)
+	if !m.isTreeView || m.focused != focusTree || m.currentFilter != "open" {
+		t.Fatalf("expected 'o' filter inside tree, got isTree=%v focused=%v filter=%q",
+			m.isTreeView, m.focused, m.currentFilter)
+	}
+	if _, found := m.tree.issueMap["EPIC-CLOSED"]; found {
+		t.Fatal("filtered-out closed parent must not reappear in tree")
+	}
+	if _, found := m.tree.issueMap["TASK-OPEN-HIGH"]; !found {
+		t.Fatal("matching child TASK-OPEN-HIGH must appear as a root when parent is filtered out")
+	}
+	if len(m.tree.roots) != 3 {
+		t.Fatalf("expected 3 open root issues (matching flat list), got %d", len(m.tree.roots))
+	}
+	// Flat and tree must contain the exact same matching issue ID set.
+	if len(m.visibleListIssues()) != len(m.tree.issueMap) {
+		t.Fatalf("flat count (%d) != tree count (%d)", len(m.visibleListIssues()), len(m.tree.issueMap))
+	}
+
+	// 3. Ready filter ('r') excludes blocked TASK-OPEN-HIGH without leaving tree.
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
+	m = u.(*Model)
+	if !m.isTreeView || m.focused != focusTree || m.currentFilter != "ready" {
+		t.Fatalf("expected 'r' filter inside tree, got isTree=%v focused=%v filter=%q",
+			m.isTreeView, m.focused, m.currentFilter)
+	}
+	if _, blockedStillPresent := m.tree.issueMap["TASK-OPEN-HIGH"]; blockedStillPresent {
+		t.Fatal("blocked issue must be excluded under ready filter in tree")
+	}
+
+	// 4. Label picker ('L') filters by label without leaving tree.
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("L")})
+	m = u.(*Model)
+	if !m.showLabelPicker {
+		t.Fatal("expected 'L' in tree to open label picker")
+	}
+	// Pick first label and press Enter -> stays in focusTree!
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = u.(*Model)
+	if m.showLabelPicker || !m.isTreeView || m.focused != focusTree || !strings.HasPrefix(m.currentFilter, "label:") {
+		t.Fatalf("expected label filter applied inside tree, got picker=%v isTree=%v focused=%v filter=%q",
+			m.showLabelPicker, m.isTreeView, m.focused, m.currentFilter)
+	}
+
+	// 5. Reset to open filter and verify shared sort ('s') orders roots/siblings without breaking hierarchy.
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("o")})
+	m = u.(*Model)
+	// Cycle sort mode until SortUpdated so TASK-OPEN-LOW (most recently updated) comes before TASK-OPEN-HIGH.
+	for range 12 {
+		if m.sortMode == SortUpdated {
+			break
+		}
+		u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+		m = u.(*Model)
+	}
+	if m.sortMode != SortUpdated {
+		t.Fatalf("failed to cycle to SortUpdated in tree, got %v", m.sortMode)
+	}
+	if len(m.tree.roots) < 2 || m.tree.roots[0].Issue.ID != "TASK-OPEN-LOW" {
+		t.Fatalf("expected SortUpdated root order to put most-recently-updated TASK-OPEN-LOW first, got %v",
+			m.tree.roots[0].Issue.ID)
+	}
+
+	// 6. Blocking Chain mode ('b') works on the same filtered/sorted set.
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("b")})
+	m = u.(*Model)
+	if m.tree.Mode() != TreeModeBlocking || !m.isTreeView || m.focused != focusTree {
+		t.Fatalf("expected Blocking Chain mode in tree, got mode=%v isTree=%v focused=%v",
+			m.tree.Mode(), m.isTreeView, m.focused)
+	}
+	if len(m.tree.roots) == 0 || m.tree.roots[0].Issue.ID != "TASK-OPEN-LOW" {
+		t.Fatalf("expected TASK-OPEN-LOW as blocking root in Blocking Chain mode, got roots=%d", len(m.tree.roots))
+	}
+	// Toggle back to Hierarchy mode.
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("m")})
+	m = u.(*Model)
+	if m.tree.Mode() != TreeModeHierarchy {
+		t.Fatalf("expected Hierarchy mode after 'm', got %v", m.tree.Mode())
+	}
+
+	// 7. Shared search ('/') filters tree live and clears cleanly.
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	m = u.(*Model)
+	if m.list.FilterState() != list.Filtering {
+		t.Fatalf("expected '/' in tree to enter list.Filtering, got %v", m.list.FilterState())
+	}
+	m.refilterListSynchronously(list.FilterApplied, "Separate Repo", "")
+	if len(m.tree.issueMap) != 1 || m.tree.issueMap["TASK-OTHER-REPO"] == nil {
+		t.Fatalf("expected shared search to narrow tree to TASK-OTHER-REPO, got %d nodes", len(m.tree.issueMap))
+	}
+	// Empty search result renders clear active filter/search empty state.
+	m.refilterListSynchronously(list.FilterApplied, "zzzz-no-such-issue", "")
+	emptyView := ansi.Strip(m.View())
+	if !strings.Contains(emptyView, "No issues match") {
+		t.Fatalf("expected clear empty-result message in tree view:\n%s", emptyView)
+	}
+	m.clearListFuzzyFilter()
+	m.applyFilter()
+
+	// 8. Details toggle on narrow terminal shows full-screen details, scrolls independently,
+	// preserves tree expansion & scroll position, Tab switches focus, and reload removal clears stale details!
+	u, _ = m.Update(tea.WindowSizeMsg{Width: 60, Height: 24})
+	m = u.(*Model)
+	m.tree.SelectByID("TASK-OTHER-REPO")
+	origOffset := m.tree.viewportOffset
+	origExpanded := m.tree.collectExpandOverrides()
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("\\")})
+	m = u.(*Model)
+	if !m.treeDetailsEnabled || m.focused != focusDetail {
+		t.Fatalf("expected narrow '\\' to enable full-screen details and focusDetail, got details=%v focused=%v",
+			m.treeDetailsEnabled, m.focused)
+	}
+	narrowDetailView := ansi.Strip(m.View())
+	if !strings.Contains(narrowDetailView, "Separate Repo Task") || !strings.Contains(narrowDetailView, "TASK-OTHER-REPO") {
+		t.Fatalf("expected narrow full-screen details for TASK-OTHER-REPO:\n%s", narrowDetailView)
+	}
+	// Scroll full-screen details to bottom -> description appears independently of tree scroll.
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("G")})
+	m = u.(*Model)
+	if !strings.Contains(ansi.Strip(m.viewport.View()), "Other repo details") {
+		t.Fatalf("expected scrolled narrow full-screen details to include description:\n%s", ansi.Strip(m.viewport.View()))
+	}
+	if m.tree.viewportOffset != origOffset || len(m.tree.collectExpandOverrides()) != len(origExpanded) {
+		t.Fatalf("reading/toggling details mutated tree scroll (%d vs %d) or expansion", m.tree.viewportOffset, origOffset)
+	}
+	// Tab switches back to tree on narrow terminal while keeping details enabled.
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = u.(*Model)
+	if m.focused != focusTree || !m.treeDetailsEnabled {
+		t.Fatalf("expected Tab on narrow terminal to switch to focusTree keeping details enabled, got focused=%v details=%v",
+			m.focused, m.treeDetailsEnabled)
+	}
+
+	// 9. Existing issue actions (Batch What-If 'W', copy ID 'y') operate on the selected tree issue.
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("W")})
+	m = u.(*Model)
+	if !m.tree.IsInWhatIfBatch("TASK-OTHER-REPO") {
+		t.Fatal("expected 'W' in tree presentation to toggle selected issue into Batch What-If")
+	}
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("W")})
+	m = u.(*Model)
+
+	// 10. Simulate reload removing the selected issue TASK-OTHER-REPO: details must NOT stay stale!
+	kept := make([]model.Issue, 0, len(m.issues))
+	for _, iss := range m.issues {
+		if iss.ID != "TASK-OTHER-REPO" {
+			kept = append(kept, iss)
+		}
+	}
+	m.issues = kept
+	m.issueMap = make(map[string]*model.Issue, len(m.issues))
+	for i := range m.issues {
+		m.issueMap[m.issues[i].ID] = &m.issues[i]
+	}
+	m.applyFilter()
+	if strings.Contains(ansi.Strip(m.viewportContent), "TASK-OTHER-REPO") || strings.Contains(ansi.Strip(m.viewport.View()), "Other repo details") {
+		t.Fatalf("stale details persisted after selected issue was removed on reload (selected=%q):\n%s",
+			m.tree.GetSelectedID(), ansi.Strip(m.viewport.View()))
+	}
+
+	// 11. Workspace repo scope filter ('w') works inside tree presentation without leaving tree.
+	m.workspaceMode = true
+	m.availableRepos = []string{"repo-a", "repo-b"}
+	m.activeRepos = map[string]bool{"repo-a": true}
+	m.syncSecondaryViewsForRepoScope(m.focused)
+	if !m.isTreeView || m.focused != focusTree {
+		t.Fatalf("expected repo scope sync to preserve tree presentation, got isTree=%v focused=%v", m.isTreeView, m.focused)
+	}
+	for id := range m.tree.issueMap {
+		if m.issueMap[id].SourceRepo != "repo-a" {
+			t.Fatalf("repo filter leaked non-repo-a issue %q into tree", id)
+		}
+	}
+	m.activeRepos = nil
+	m.workspaceMode = false
+	m.applyFilter()
+
+	// 11b. Semantic/hybrid search toggles (ctrl+s / H) work while focused on tree without leaving tree.
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlS})
+	m = u.(*Model)
+	if !m.isTreeView || m.focused != focusTree {
+		t.Fatalf("expected ctrl+s to keep tree presentation active, got isTree=%v focused=%v", m.isTreeView, m.focused)
+	}
+	if m.semanticSearch != nil && !m.semanticSearchEnabled {
+		t.Fatalf("expected ctrl+s in tree presentation to toggle semantic search on (status=%q)", m.statusMsg)
+	}
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("H")})
+	m = u.(*Model)
+	if !m.isTreeView || m.focused != focusTree {
+		t.Fatalf("expected 'H' to keep tree presentation active, got isTree=%v focused=%v", m.isTreeView, m.focused)
+	}
+	if m.semanticSearch != nil && !m.semanticHybridEnabled {
+		t.Fatalf("expected 'H' in tree presentation to toggle hybrid search on (status=%q)", m.statusMsg)
+	}
+	// Toggle semantic search back off cleanly.
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlS})
+	m = u.(*Model)
+
+	// 12. Switch back to flat list with 'E' at wide size -> restores original split layout and preserves filter/sort.
+	prevViewportWidth := m.viewport.Width
+	u, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	m = u.(*Model)
+	if m.treeDetailsEnabled && m.viewport.Width == prevViewportWidth && prevViewportWidth != 0 {
+		t.Fatalf("expected wide resize with tree details enabled to resize viewport (still %d)", m.viewport.Width)
+	}
+	if m.tree.GetSelectedID() == "" {
+		t.Fatal("expected tree selection to remain valid and visible after resize")
+	}
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
+	m = u.(*Model)
+	if m.isTreeView || m.focused != focusList || !m.isSplitView {
+		t.Fatalf("expected 'E' to restore flat split view, got isTree=%v focused=%v isSplitView=%v",
+			m.isTreeView, m.focused, m.isSplitView)
+	}
+	if m.currentFilter != "open" || m.sortMode != SortUpdated {
+		t.Fatalf("expected filter/sort preserved when returning to flat list, got filter=%q sort=%v",
+			m.currentFilter, m.sortMode)
 	}
 }
