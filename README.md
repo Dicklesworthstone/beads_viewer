@@ -93,6 +93,12 @@ This source path builds a verified checkout of the requested tag with that tag's
 
 Vendoring covers the Go module dependencies, not the compiler. The source installer in this checkout selects the requested tag's `toolchain` directive, or its exact `go` version when no separate toolchain is declared, subject to the security floors: older declarations use Go 1.26.11, and Go 1.27.0–1.27.3 declarations use Go 1.27.4. It verifies the compiler recorded in the built executable before installation. Go may need to download that compiler, so a source build can require network access even with vendored dependencies; `go version -m` on the installed executable reports the compiler actually used. The security-update source requires Go 1.26.11 or later.
 
+### Companion skill
+
+The [beads-bv skill](https://jeffreys-skills.md/skills/beads-bv?utm_source=github&utm_campaign=beads_viewer) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to pick the next task, find bottlenecks and track dependencies with bv and br.
+It needs a paid subscription; bv works without it.
+
 ---
 
 ## Beads Data Sources (`.beads/beads.db` and JSONL)
