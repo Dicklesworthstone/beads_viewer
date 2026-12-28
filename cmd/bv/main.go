@@ -14397,6 +14397,10 @@ func robotNetworkStatsSchema() map[string]interface{} {
 			"density":         map[string]interface{}{"type": "number"},
 			"isolated_nodes":  map[string]interface{}{"type": "integer"},
 			"largest_cluster": map[string]interface{}{"type": "integer"},
+			"bulk_commits_skipped": map[string]interface{}{
+				"type":        "integer",
+				"description": "Commits correlated with more than 64 beads, which add no shared-commit or shared-file edges; omitted when zero",
+			},
 		},
 	}
 }

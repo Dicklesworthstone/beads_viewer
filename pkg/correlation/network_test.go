@@ -2,6 +2,9 @@ package correlation
 
 import (
 	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -954,5 +957,136 @@ func TestNetworkBuilder_EdgeDependencyClustersDisjointBeads(t *testing.T) {
 	}
 	if !foundDepEdge {
 		t.Fatalf("expected weight-1 EdgeDependency in network edges, got %+v", withDeps.Edges)
+	}
+}
+
+// bulkTestHistory is a bead history with one commit per (sha, files) pair.
+func bulkTestHistory(id string, commits ...CorrelatedCommit) BeadHistory {
+	return BeadHistory{BeadID: id, Title: id, Status: "open", Commits: commits}
+}
+
+func bulkTestCommit(sha string, files ...string) CorrelatedCommit {
+	commit := CorrelatedCommit{SHA: sha}
+	for _, f := range files {
+		commit.Files = append(commit.Files, FileChange{Path: f})
+	}
+	return commit
+}
+
+func bulkTestReport(histories map[string]BeadHistory) *HistoryReport {
+	return &HistoryReport{
+		GeneratedAt: time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC),
+		DataHash:    "bulk",
+		Histories:   histories,
+		CommitIndex: BuildCommitIndex(histories),
+	}
+}
+
+// edgeSummary lists edges as "from|to|type|weight|details" for exact comparison.
+func edgeSummary(edges []NetworkEdge) []string {
+	out := make([]string, 0, len(edges))
+	for _, e := range edges {
+		out = append(out, fmt.Sprintf("%s|%s|%s|%d|%s", e.FromBead, e.ToBead, e.EdgeType, e.Weight, strings.Join(e.Details, ",")))
+	}
+	sort.Strings(out)
+	return out
+}
+
+// A commit correlated with 1,616 beads (the #224 shape: a tracker cleanup that
+// also touched a source file) must link none of them, while the ordinary
+// commits and files those beads share still link them.
+func TestBuildAt_BulkCommitLinksNoBeads(t *testing.T) {
+	cleanup := "src/cleanup.go"
+	histories := make(map[string]BeadHistory)
+	for i := 0; i < 1612; i++ {
+		id := fmt.Sprintf("bk-%04d", i)
+		histories[id] = bulkTestHistory(id, bulkTestCommit("bulk000000", cleanup))
+	}
+	// a and b share two ordinary commits besides the bulk one.
+	histories["a"] = bulkTestHistory("a", bulkTestCommit("bulk000000", cleanup),
+		bulkTestCommit("c1aaaaaaaa", "src/x.go"), bulkTestCommit("c2aaaaaaaa", "src/x.go"))
+	histories["b"] = bulkTestHistory("b", bulkTestCommit("bulk000000", cleanup),
+		bulkTestCommit("c1aaaaaaaa", "src/x.go"), bulkTestCommit("c2aaaaaaaa", "src/x.go"))
+	// c is in the bulk commit too, but also touched the bulk commit's file in
+	// an ordinary commit, as did d: that file still links c and d.
+	histories["c"] = bulkTestHistory("c", bulkTestCommit("bulk000000", cleanup), bulkTestCommit("c3cccccccc", cleanup))
+	histories["d"] = bulkTestHistory("d", bulkTestCommit("c4dddddddd", cleanup))
+
+	network := NewNetworkBuilder(bulkTestReport(histories)).BuildAt(time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC))
+
+	want := []string{
+		"a|b|shared_commit|2|c1aaaaa,c2aaaaa",
+		"a|b|shared_file|1|src/x.go",
+		"c|d|shared_file|1|src/cleanup.go",
+	}
+	got := edgeSummary(network.Edges)
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		if len(got) > 10 {
+			got = append(got[:10], fmt.Sprintf("... %d edges in all", len(network.Edges)))
+		}
+		t.Fatalf("edges:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if network.Stats.BulkCommitsSkipped != 1 {
+		t.Fatalf("BulkCommitsSkipped = %d, want 1", network.Stats.BulkCommitsSkipped)
+	}
+	if len(network.Clusters) != 1 || strings.Join(network.Clusters[0].BeadIDs, ",") != "a,b" {
+		t.Fatalf("clusters = %+v, want the one cluster a,b", network.Clusters)
+	}
+	if sub := network.GetSubNetwork("a", 2); sub.Stats.BulkCommitsSkipped != 1 {
+		t.Fatalf("subnetwork BulkCommitsSkipped = %d, want 1", sub.Stats.BulkCommitsSkipped)
+	}
+	if node := network.Nodes["bk-0000"]; node == nil || node.FileCount != 1 || node.CommitCount != 1 {
+		t.Fatalf("bulk-only bead keeps its own commit and file counts, got %+v", node)
+	}
+}
+
+// The limit is inclusive: a commit shared by exactly bulkCommitBeadLimit beads
+// links every pair, and one more bead makes it a bulk commit that links none.
+func TestBuildAt_BulkCommitLimitIsInclusive(t *testing.T) {
+	build := func(n int) *ImpactNetwork {
+		histories := make(map[string]BeadHistory)
+		for i := 0; i < n; i++ {
+			id := fmt.Sprintf("w-%03d", i)
+			histories[id] = bulkTestHistory(id, bulkTestCommit("wide000000", "src/w.go"))
+		}
+		return NewNetworkBuilder(bulkTestReport(histories)).BuildAt(time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC))
+	}
+
+	atLimit := build(bulkCommitBeadLimit)
+	pairs := bulkCommitBeadLimit * (bulkCommitBeadLimit - 1) / 2
+	counts := map[NetworkEdgeType]int{}
+	for _, e := range atLimit.Edges {
+		counts[e.EdgeType]++
+	}
+	if counts[EdgeSharedCommit] != pairs || counts[EdgeSharedFile] != pairs || atLimit.Stats.BulkCommitsSkipped != 0 {
+		t.Fatalf("at the limit: %d commit edges, %d file edges, %d skipped; want %d, %d, 0",
+			counts[EdgeSharedCommit], counts[EdgeSharedFile], atLimit.Stats.BulkCommitsSkipped, pairs, pairs)
+	}
+
+	over := build(bulkCommitBeadLimit + 1)
+	if len(over.Edges) != 0 || over.Stats.BulkCommitsSkipped != 1 {
+		t.Fatalf("over the limit: %d edges, %d skipped; want 0, 1", len(over.Edges), over.Stats.BulkCommitsSkipped)
+	}
+}
+
+// Members listed only by the commit index count too, so an index that names
+// more beads than their histories do cannot reintroduce the pairwise blow-up.
+func TestBuildAt_BulkCommitCountsCommitIndexMembers(t *testing.T) {
+	histories := map[string]BeadHistory{
+		"p": bulkTestHistory("p", bulkTestCommit("idx0000000", "src/p.go")),
+		"q": bulkTestHistory("q", bulkTestCommit("idx0000000", "src/p.go")),
+	}
+	members := []string{"p", "q"}
+	for i := 0; i < bulkCommitBeadLimit; i++ {
+		id := fmt.Sprintf("n-%03d", i)
+		histories[id] = bulkTestHistory(id)
+		members = append(members, id)
+	}
+	report := bulkTestReport(histories)
+	report.CommitIndex["idx0000000"] = members
+
+	network := NewNetworkBuilder(report).BuildAt(time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC))
+	if len(network.Edges) != 0 || network.Stats.BulkCommitsSkipped != 1 {
+		t.Fatalf("got %v and %d skipped; want no edges and 1 skipped", edgeSummary(network.Edges), network.Stats.BulkCommitsSkipped)
 	}
 }

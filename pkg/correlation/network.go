@@ -110,7 +110,20 @@ type NetworkStats struct {
 	Density        float64 `json:"density"`         // edges / max_possible_edges
 	IsolatedNodes  int     `json:"isolated_nodes"`  // Nodes with no connections
 	LargestCluster int     `json:"largest_cluster"` // Size of largest cluster
+	// BulkCommitsSkipped counts commits correlated with more than
+	// bulkCommitBeadLimit beads; they add no shared-commit or shared-file edges.
+	BulkCommitsSkipped int `json:"bulk_commits_skipped,omitempty"`
 }
+
+// bulkCommitBeadLimit is the most beads one commit may be correlated with and
+// still link them to each other. A commit correlated with more, such as a
+// tracker cleanup that rewrites hundreds of rows next to a small code change,
+// says nothing about which of those beads belong together, while pairing all n
+// of them costs n(n-1)/2 edges per edge type: about 1.3 million each for one
+// 1,612-bead commit, which held the TUI for most of a minute (#224). Such a
+// commit therefore adds no shared-commit edges, and the files it touched add no
+// shared-file edges for beads that touched them only through it.
+const bulkCommitBeadLimit = 64
 
 // NetworkBuilder constructs an impact network from correlation data.
 type NetworkBuilder struct {
@@ -218,11 +231,13 @@ func (nb *NetworkBuilder) BuildAt(now time.Time) *ImpactNetwork {
 		network.Nodes[beadID] = node
 	}
 
+	bulk := nb.bulkCommits(network)
+
 	// Build edges from shared commits
-	nb.addSharedCommitEdges(network)
+	nb.addSharedCommitEdges(network, bulk)
 
 	// Build edges from shared files
-	nb.addSharedFileEdges(network)
+	nb.addSharedFileEdges(network, bulk)
 
 	// Build edges from explicit blocking dependencies
 	nb.addDependencyEdges(network)
@@ -243,8 +258,45 @@ func (nb *NetworkBuilder) BuildAt(now time.Time) *ImpactNetwork {
 
 	// Calculate statistics
 	nb.calculateStats(network)
+	network.Stats.BulkCommitsSkipped = len(bulk)
 
 	return network
+}
+
+// bulkCommits returns the commits correlated with more than
+// bulkCommitBeadLimit distinct beads of the network, counting a bead whether
+// its history lists the commit or the report's commit index does.
+func (nb *NetworkBuilder) bulkCommits(network *ImpactNetwork) map[string]struct{} {
+	members := make(map[string]map[string]struct{})
+	add := func(sha, beadID string) {
+		if _, ok := network.Nodes[beadID]; !ok {
+			return
+		}
+		set := members[sha]
+		if set == nil {
+			set = make(map[string]struct{})
+			members[sha] = set
+		}
+		set[beadID] = struct{}{}
+	}
+	for beadID, commits := range nb.beadCommits {
+		for sha := range commits {
+			add(sha, beadID)
+		}
+	}
+	for sha, beadIDs := range nb.report.CommitIndex {
+		for _, beadID := range beadIDs {
+			add(sha, beadID)
+		}
+	}
+
+	bulk := make(map[string]struct{})
+	for sha, set := range members {
+		if len(set) > bulkCommitBeadLimit {
+			bulk[sha] = struct{}{}
+		}
+	}
+	return bulk
 }
 
 // recomputeNodeDegrees resets and recounts every node's simple-graph Degree
@@ -318,8 +370,9 @@ func latestHistoryActivity(history BeadHistory) time.Time {
 	return latest
 }
 
-// addSharedCommitEdges adds edges for beads that share commits.
-func (nb *NetworkBuilder) addSharedCommitEdges(network *ImpactNetwork) {
+// addSharedCommitEdges adds edges for beads that share commits other than the
+// bulk ones.
+func (nb *NetworkBuilder) addSharedCommitEdges(network *ImpactNetwork, bulk map[string]struct{}) {
 	// Build commit -> beads index
 	commitToBeads := make(map[string][]string)
 	for sha, beadIDs := range nb.report.CommitIndex {
@@ -333,6 +386,9 @@ func (nb *NetworkBuilder) addSharedCommitEdges(network *ImpactNetwork) {
 
 	for sha, beadIDs := range commitToBeads {
 		if len(beadIDs) < 2 {
+			continue
+		}
+		if _, skip := bulk[sha]; skip {
 			continue
 		}
 
@@ -371,8 +427,9 @@ func (nb *NetworkBuilder) addSharedCommitEdges(network *ImpactNetwork) {
 	}
 }
 
-// addSharedFileEdges adds edges for beads that touch the same files.
-func (nb *NetworkBuilder) addSharedFileEdges(network *ImpactNetwork) {
+// addSharedFileEdges adds edges for beads that touch the same files. A bead
+// that touched a file only through bulk commits does not count for it.
+func (nb *NetworkBuilder) addSharedFileEdges(network *ImpactNetwork, bulk map[string]struct{}) {
 	// Track edges we've already added (to avoid duplicates and combine with commit edges)
 	edgeSet := make(map[networkEdgeKey]struct{})
 	edgeWeights := make(map[networkEdgeKey]int)
@@ -380,6 +437,9 @@ func (nb *NetworkBuilder) addSharedFileEdges(network *ImpactNetwork) {
 
 	// For each file, find all beads that touched it
 	for filePath, refs := range nb.fileIndex.FileToBeads {
+		if len(bulk) > 0 {
+			refs = refsOutsideBulkCommits(refs, bulk)
+		}
 		if len(refs) < 2 {
 			continue
 		}
@@ -412,6 +472,27 @@ func (nb *NetworkBuilder) addSharedFileEdges(network *ImpactNetwork) {
 			Details:  details,
 		})
 	}
+}
+
+// refsOutsideBulkCommits returns, in order, the references that reach their
+// file through at least one commit that is not bulk. A reference that carries
+// no commit SHA is kept, since nothing ties it to a bulk commit. The input
+// slice is shared with the file index and is not modified.
+func refsOutsideBulkCommits(refs []BeadReference, bulk map[string]struct{}) []BeadReference {
+	kept := make([]BeadReference, 0, len(refs))
+	for _, ref := range refs {
+		if len(ref.CommitSHAs) == 0 {
+			kept = append(kept, ref)
+			continue
+		}
+		for _, sha := range ref.CommitSHAs {
+			if _, isBulk := bulk[sha]; !isBulk {
+				kept = append(kept, ref)
+				break
+			}
+		}
+	}
+	return kept
 }
 
 // addDependencyEdges adds edges for explicit blocking dependencies.
@@ -901,6 +982,8 @@ func (network *ImpactNetwork) GetSubNetwork(beadID string, depth int) *ImpactNet
 	nb := &NetworkBuilder{report: nil}
 	nb.recomputeNodeDegrees(subNetwork)
 	nb.calculateStats(subNetwork)
+	// The copied edges were built without the bulk commits; say so here too.
+	subNetwork.Stats.BulkCommitsSkipped = network.Stats.BulkCommitsSkipped
 
 	return subNetwork
 }
