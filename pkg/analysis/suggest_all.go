@@ -97,11 +97,9 @@ func GenerateAllSuggestionsAt(issues []model.Issue, config SuggestAllConfig, dat
 		// Prevent out-of-scope boundary nodes from exhausting per-detector caps
 		// before FilterSuggestionsByCandidates runs (non-positive caps still disable
 		// the sub-detector per sub-detector contract).
+		// The dependency detector applies the candidate filter itself.
 		if dupsCfg.MaxSuggestions > 0 {
 			dupsCfg.MaxSuggestions = math.MaxInt
-		}
-		if depsCfg.MaxSuggestions > 0 {
-			depsCfg.MaxSuggestions = math.MaxInt
 		}
 		if labelsCfg.MaxTotalSuggestions > 0 {
 			labelsCfg.MaxTotalSuggestions = math.MaxInt
@@ -125,17 +123,22 @@ func GenerateAllSuggestionsAt(issues []model.Issue, config SuggestAllConfig, dat
 	}
 
 	if config.EnableDependencies && (config.FilterType == "" || config.FilterType == SuggestionMissingDependency) {
-		if depsCfg.MaxSuggestions > 0 {
-			depsCfg.MaxSuggestions = math.MaxInt
+		// The candidate filter and the cycle check against earlier accepted
+		// suggestions run while the detector walks its ranked matches, so it
+		// stops at the cap instead of building and cycle-checking every match
+		// first. Truncating after the full filter gave the same suggestions,
+		// at a cost that grew with the square of the match count.
+		cycleFree := newCycleFreeDependencies(issues)
+		admit := func(fromID, toID string) bool {
+			if config.CandidateIDs != nil && !suggestionMatchesCandidates(Suggestion{
+				Type: SuggestionMissingDependency, TargetBead: fromID, RelatedBead: toID,
+			}, config.CandidateIDs) {
+				return false
+			}
+			return cycleFree.accept(fromID, toID)
 		}
-		dependencies := DetectMissingDependencies(issues, depsCfg)
-		if config.CandidateIDs != nil {
-			dependencies = FilterSuggestionsByCandidates(dependencies, config.CandidateIDs)
-		}
-		dependencies = GetCycleFreeSuggestions(issues, dependencies)
-		if config.Dependencies.MaxSuggestions > 0 && len(dependencies) > config.Dependencies.MaxSuggestions {
-			dependencies = dependencies[:config.Dependencies.MaxSuggestions]
-		}
+		depsCfg.MaxSuggestions = config.Dependencies.MaxSuggestions
+		dependencies := detectMissingDependencies(issues, depsCfg, admit)
 		allSuggestions = append(allSuggestions, dependencies...)
 	}
 

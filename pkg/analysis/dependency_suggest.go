@@ -62,6 +62,14 @@ type DependencyMatch struct {
 // DetectMissingDependencies analyzes issues for potential missing dependencies
 // Optimized with inverted index to avoid O(N^2) comparisons.
 func DetectMissingDependencies(issues []model.Issue, config DependencySuggestionConfig) []Suggestion {
+	return detectMissingDependencies(issues, config, nil)
+}
+
+// detectMissingDependencies is DetectMissingDependencies with an optional
+// admit check. Matches are offered to admit in final order, after the existing
+// cycle check; only admitted matches become suggestions and count toward
+// MaxSuggestions, so the scan stops as soon as enough are admitted.
+func detectMissingDependencies(issues []model.Issue, config DependencySuggestionConfig, admit func(fromID, toID string) bool) []Suggestion {
 	if len(issues) < 2 || config.MaxSuggestions <= 0 {
 		return nil
 	}
@@ -254,6 +262,9 @@ func DetectMissingDependencies(issues []model.Issue, config DependencySuggestion
 		}
 		gen++
 		if canReachBlockingIndex(blockingAdj, toIdx, fromIdx, visitedGen, gen) {
+			continue
+		}
+		if admit != nil && !admit(match.From, match.To) {
 			continue
 		}
 		sug := NewSuggestion(

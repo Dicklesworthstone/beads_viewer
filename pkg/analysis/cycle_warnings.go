@@ -453,6 +453,25 @@ func GetCycleFreeSuggestions(issues []model.Issue, suggestions []Suggestion) []S
 		return nil
 	}
 
+	filter := newCycleFreeDependencies(issues)
+	out := make([]Suggestion, 0, len(suggestions))
+	for _, sug := range suggestions {
+		if sug.Type != SuggestionMissingDependency || filter.accept(sug.TargetBead, sug.RelatedBead) {
+			out = append(out, sug)
+		}
+	}
+	return out
+}
+
+// cycleFreeDependencies accepts proposed dependencies one at a time, in the
+// caller's order, refusing any that would close a blocking cycle with the
+// issues' own blocking edges or with a dependency it accepted earlier.
+type cycleFreeDependencies struct {
+	adj     map[string][]string
+	visited map[string]bool
+}
+
+func newCycleFreeDependencies(issues []model.Issue) *cycleFreeDependencies {
 	adj := make(map[string][]string, len(issues))
 	for _, issue := range issues {
 		for _, dep := range issue.Dependencies {
@@ -462,48 +481,41 @@ func GetCycleFreeSuggestions(issues []model.Issue, suggestions []Suggestion) []S
 			adj[issue.ID] = append(adj[issue.ID], dep.DependsOnID)
 		}
 	}
+	return &cycleFreeDependencies{adj: adj, visited: make(map[string]bool, len(issues))}
+}
 
-	visited := make(map[string]bool, len(issues))
-	canReach := func(start, goal string) bool {
-		if start == goal {
-			return true
-		}
-		clear(visited)
-		stack := []string{start}
-		visited[start] = true
-		for len(stack) > 0 {
-			curr := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			for _, next := range adj[curr] {
-				if next == goal {
-					return true
-				}
-				if !visited[next] {
-					visited[next] = true
-					stack = append(stack, next)
-				}
-			}
-		}
+// accept reports whether fromID may depend on toID and, when it may, records
+// that dependency for later checks. A missing ID cannot form a cycle.
+func (c *cycleFreeDependencies) accept(fromID, toID string) bool {
+	if fromID == "" || toID == "" {
+		return true
+	}
+	if c.canReach(toID, fromID) {
 		return false
 	}
+	c.adj[fromID] = append(c.adj[fromID], toID)
+	return true
+}
 
-	out := make([]Suggestion, 0, len(suggestions))
-	for _, sug := range suggestions {
-		if sug.Type != SuggestionMissingDependency {
-			out = append(out, sug)
-			continue
-		}
-		fromID := sug.TargetBead
-		toID := sug.RelatedBead
-		if fromID == "" || toID == "" {
-			out = append(out, sug)
-			continue
-		}
-		if canReach(toID, fromID) {
-			continue
-		}
-		adj[fromID] = append(adj[fromID], toID)
-		out = append(out, sug)
+func (c *cycleFreeDependencies) canReach(start, goal string) bool {
+	if start == goal {
+		return true
 	}
-	return out
+	clear(c.visited)
+	stack := []string{start}
+	c.visited[start] = true
+	for len(stack) > 0 {
+		curr := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, next := range c.adj[curr] {
+			if next == goal {
+				return true
+			}
+			if !c.visited[next] {
+				c.visited[next] = true
+				stack = append(stack, next)
+			}
+		}
+	}
+	return false
 }

@@ -3,6 +3,8 @@ package analysis
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"math/rand"
 	"sort"
 	"strings"
 	"testing"
@@ -1068,5 +1070,151 @@ func TestGenerateAllSuggestionsAt_FiltersCycleFormingSuggestionsWithoutCandidate
 	}
 	if len(set.Suggestions) != 1 {
 		t.Fatalf("expected valid cycle-free suggestion (e.g. C -> A or C -> B) to fill MaxSuggestions=1 slot, got %+v", set.Suggestions)
+	}
+}
+
+// referenceDependencySuggestions is the dependency pipeline before the cap
+// moved into the detector: every match, then the candidate filter, then the
+// cycle filter, then the cap.
+func referenceDependencySuggestions(issues []model.Issue, cfg SuggestAllConfig) []Suggestion {
+	depsCfg := cfg.Dependencies
+	if depsCfg.MaxSuggestions > 0 {
+		depsCfg.MaxSuggestions = math.MaxInt
+	}
+	deps := DetectMissingDependencies(issues, depsCfg)
+	if cfg.CandidateIDs != nil {
+		deps = FilterSuggestionsByCandidates(deps, cfg.CandidateIDs)
+	}
+	deps = GetCycleFreeSuggestions(issues, deps)
+	if cfg.Dependencies.MaxSuggestions > 0 && len(deps) > cfg.Dependencies.MaxSuggestions {
+		deps = deps[:cfg.Dependencies.MaxSuggestions]
+	}
+	return deps
+}
+
+func dependencySuggestionKeys(suggestions []Suggestion) []string {
+	keys := make([]string, 0, len(suggestions))
+	for _, sug := range suggestions {
+		if sug.Type == SuggestionMissingDependency {
+			keys = append(keys, fmt.Sprintf("%s->%s@%.3f", sug.TargetBead, sug.RelatedBead, sug.Confidence))
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// randomSuggestionIssues builds issues whose titles share a small vocabulary,
+// so most pairs match, with blocking edges in both age directions so that a
+// later match can close a cycle through an earlier accepted suggestion.
+func randomSuggestionIssues(rng *rand.Rand, n int) []model.Issue {
+	words := []string{"cache", "router", "parser", "worker", "schema", "ledger", "socket", "buffer", "token", "queue"}
+	pick := func() string {
+		out := make([]string, 4)
+		for i := range out {
+			out[i] = words[rng.Intn(len(words))]
+		}
+		return strings.Join(out, " ")
+	}
+	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	issues := make([]model.Issue, n)
+	for i := range issues {
+		id := fmt.Sprintf("R%02d", i)
+		status := model.StatusOpen
+		if rng.Intn(6) == 0 {
+			status = model.StatusClosed
+		}
+		issues[i] = model.Issue{
+			ID: id, Title: pick(), Description: pick(), Status: status,
+			Priority:  rng.Intn(4),
+			CreatedAt: base.Add(time.Duration(rng.Intn(n)) * time.Hour),
+			Labels:    []string{words[rng.Intn(3)]},
+			Origin:    suggestionTestOrigin(id),
+		}
+	}
+	for k := 0; k < n; k++ {
+		from, to := rng.Intn(n), rng.Intn(n)
+		if from == to {
+			continue
+		}
+		kind := model.DepBlocks
+		if rng.Intn(4) == 0 {
+			kind = model.DepRelated
+		}
+		issues[from].Dependencies = append(issues[from].Dependencies,
+			&model.Dependency{IssueID: issues[from].ID, DependsOnID: issues[to].ID, Type: kind})
+	}
+	return issues
+}
+
+func TestGenerateAllSuggestionsAt_DependencyCapMatchesFullFilter(t *testing.T) {
+	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+	grownGraphRejections := 0
+	for seed := int64(1); seed <= 60; seed++ {
+		rng := rand.New(rand.NewSource(seed))
+		issues := randomSuggestionIssues(rng, 20+rng.Intn(25))
+		for _, limit := range []int{1, 3, 20} {
+			for _, scoped := range []bool{false, true} {
+				cfg := DefaultSuggestAllConfig()
+				cfg.EnableDuplicates, cfg.EnableLabels, cfg.EnableCycles = false, false, false
+				cfg.Dependencies.MinConfidence = 0.1
+				cfg.Dependencies.MaxSuggestions = limit
+				if scoped {
+					cfg.CandidateIDs = map[string]bool{}
+					for _, iss := range issues {
+						if rng.Intn(10) < 7 {
+							cfg.CandidateIDs[iss.ID] = true
+						}
+					}
+				}
+				want := dependencySuggestionKeys(referenceDependencySuggestions(issues, cfg))
+				got := dependencySuggestionKeys(GenerateAllSuggestionsAt(issues, cfg, "cap-hash", now).Suggestions)
+				if strings.Join(got, " ") != strings.Join(want, " ") {
+					t.Fatalf("seed %d limit %d scoped %v:\n got %v\nwant %v", seed, limit, scoped, got, want)
+				}
+				// Count cases where the check against accepted suggestions,
+				// not the issues' own edges, rejected a match.
+				if !scoped && limit == 20 {
+					depsCfg := cfg.Dependencies
+					depsCfg.MaxSuggestions = math.MaxInt
+					all := DetectMissingDependencies(issues, depsCfg)
+					if len(GetCycleFreeSuggestions(issues, all)) < len(all) {
+						grownGraphRejections++
+					}
+				}
+			}
+		}
+	}
+	if grownGraphRejections == 0 {
+		t.Fatal("no seed made an accepted suggestion reject a later one; the comparison does not cover that check")
+	}
+}
+
+func TestDetectMissingDependencies_StopsOnceCapIsAdmitted(t *testing.T) {
+	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	issues := make([]model.Issue, 30)
+	for i := range issues {
+		id := fmt.Sprintf("S%02d", i)
+		issues[i] = model.Issue{
+			ID: id, Title: fmt.Sprintf("Shared cache invalidation coordinator %d", i),
+			Status: model.StatusOpen, CreatedAt: base.Add(time.Duration(i) * time.Hour),
+			Origin: suggestionTestOrigin(id),
+		}
+	}
+	cfg := DefaultDependencySuggestionConfig()
+	cfg.MaxSuggestions = 5
+	if all := len(referenceDependencySuggestions(issues, SuggestAllConfig{Dependencies: DependencySuggestionConfig{
+		MinKeywordOverlap: cfg.MinKeywordOverlap, ExactMatchBonus: cfg.ExactMatchBonus,
+		LabelOverlapBonus: cfg.LabelOverlapBonus, MinConfidence: cfg.MinConfidence,
+		MaxSuggestions: math.MaxInt, IgnoreExistingDeps: true,
+	}})); all < 100 {
+		t.Fatalf("fixture has only %d matches; it must have far more than the cap", all)
+	}
+	calls := 0
+	got := detectMissingDependencies(issues, cfg, func(string, string) bool {
+		calls++
+		return calls > 3 // refuse the first three
+	})
+	if len(got) != 5 || calls != 8 {
+		t.Fatalf("got %d suggestions after %d admit calls, want 5 after 8", len(got), calls)
 	}
 }
