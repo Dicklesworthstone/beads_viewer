@@ -204,8 +204,31 @@ github_api_get() {
     fi
 }
 
+# latest_release_from_website prints the newest release in the API's format, but
+# without the API, which refuses an address after 60 anonymous requests an hour.
+# The website redirects to the release's tag, and the release's checksums.txt,
+# which the install requires anyway, names its archives.
+latest_release_from_website() {
+    local repo_url="https://github.com/${REPO_OWNER}/${REPO_NAME}"
+    local release_url tag checksums name assets=""
+
+    command -v curl >/dev/null 2>&1 || return 1
+    release_url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$repo_url/releases/latest" 2>/dev/null) || return 1
+    tag="${release_url##*/releases/tag/}"
+    [[ "$tag" =~ ^v[0-9][0-9A-Za-z.-]*$ ]] || return 1
+    checksums=$(curl -fsSL "$repo_url/releases/download/$tag/checksums.txt" 2>/dev/null) || return 1
+    while read -r _ name; do
+        name="${name#\*}"
+        [[ "$name" =~ ^[0-9A-Za-z._-]+$ ]] || continue
+        assets+="${assets:+,}{\"name\":\"$name\",\"browser_download_url\":\"$repo_url/releases/download/$tag/$name\"}"
+    done <<< "$checksums"
+    [ -n "$assets" ] || return 1
+    printf '{"tag_name":"%s","assets":[%s]}\n' "$tag" "$assets"
+}
+
 get_latest_release() {
-    github_api_get "https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest"
+    github_api_get "https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest" \
+        || latest_release_from_website
 }
 
 get_release_by_tag() {

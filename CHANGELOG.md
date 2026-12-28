@@ -45,6 +45,8 @@ the latest tag, including installer changes usable with already released binarie
 
 ## Unreleased
 
+- **`install.sh` no longer needs GitHub's API to find the newest release.** The API refuses an address after 60 anonymous requests an hour, and then the installer stopped with "Pre-built binary install failed". It now takes the release from github.com and its `checksums.txt`, and still checks the archive against that file. Installer change only, usable with released binaries.
+
 ---
 
 ## v0.30.0 — 2026-12-14

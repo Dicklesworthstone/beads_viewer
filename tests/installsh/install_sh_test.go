@@ -127,6 +127,41 @@ func TestSelectReleaseAssetBackendsAgree(t *testing.T) {
 	}
 }
 
+// GitHub's API refuses an address after 60 anonymous requests an hour, and a
+// machine that installs many tools at once gets there. The website still names
+// the newest release then, and checksums.txt its archives.
+func TestLatestReleaseWithoutTheAPI(t *testing.T) {
+	const curlStub = `
+curl() {
+    case " $* " in
+        *api.github.com*) return 22 ;;
+        *"/releases/latest "*) printf '%s' "$RELEASE_URL" ;;
+        *"/releases/download/v9.9.9/checksums.txt "*) printf '%s' "$CHECKSUMS" ;;
+        *) echo "unexpected request: $*" >&2; return 22 ;;
+    esac
+}`
+	const repo = "https://github.com/Dicklesworthstone/beads_viewer/releases/"
+	const checksums = "aa11  bv_9.9.9_darwin_arm64.tar.gz\nbb22 *bv_9.9.9_linux_amd64.tar.gz\ncc33  bv_9.9.9_windows_amd64.zip\n"
+	cases := []struct {
+		name, releaseURL, checksums, want string
+		code                              int
+	}{
+		{"release", repo + "tag/v9.9.9", checksums, "v9.9.9\n" + repo + "download/v9.9.9/bv_9.9.9_linux_amd64.tar.gz\nbv_9.9.9_linux_amd64.tar.gz\n", 0},
+		{"no release yet", repo[:len(repo)-1], checksums, "", 1},
+		{"unusable tag", repo + `tag/v9"x`, checksums, "", 1},
+		{"no archives", repo + "tag/v9.9.9", "<html>\n", "", 1},
+	}
+	for backend, setup := range backends(t) {
+		for _, tc := range cases {
+			out, stderr, code := runInstallFunc(t, []string{"RELEASE_URL=" + tc.releaseURL, "CHECKSUMS=" + tc.checksums},
+				setup+curlStub, `release=$(get_latest_release) || exit 1; printf '%s' "$release" | select_release_asset linux_amd64`, "")
+			if out != tc.want || code != tc.code {
+				t.Errorf("%s/%s: got (%q, exit %d), want (%q, exit %d); stderr=%s", backend, tc.name, out, code, tc.want, tc.code, stderr)
+			}
+		}
+	}
+}
+
 // A machine with jq but no python must use jq; one with neither must say that
 // either tool would do.
 func TestEnsureJSONToolFallsBackToJQ(t *testing.T) {
